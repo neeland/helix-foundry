@@ -80,14 +80,21 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 	if req.GetNoConnectors() && len(req.GetConnectorIds()) > 0 {
 		return nil, status.Error(codes.InvalidArgument, "connector_ids must be empty with no_connectors")
 	}
-	switch name := req.GetSample(); {
-	case name == "":
-	case name != sample.Acme:
-		return nil, status.Errorf(codes.InvalidArgument, "no sample is called %q", name)
-	case len(req.GetConnectorIds()) != 1 || len(req.GetDocumentSetIds()) != 1 || len(req.GetEventSources()) > 0:
-		return nil, status.Error(codes.InvalidArgument, "a sample is drafted from its database and its documents: name its one connector and its one document set, and no event source")
-	case req.GetLoadWhenReady():
-		return nil, status.Error(codes.InvalidArgument, "load_when_ready is for a first draft of your own data, not the sample: leave it unset")
+	// The sample, when the request names one: Acme Corp, or a curated sample
+	// of this install (sample.SamplesDirEnv).
+	var drafted sample.Info
+	if name := req.GetSample(); name != "" {
+		if drafted, err = sample.Describe(name); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "no sample is called %q", name)
+		}
+		switch {
+		case drafted.Documents && (len(req.GetConnectorIds()) != 1 || len(req.GetDocumentSetIds()) != 1 || len(req.GetEventSources()) > 0):
+			return nil, status.Error(codes.InvalidArgument, "a sample is drafted from its database and its documents: name its one connector and its one document set, and no event source")
+		case !drafted.Documents && (len(req.GetConnectorIds()) != 1 || len(req.GetDocumentSetIds()) > 0 || len(req.GetEventSources()) > 0):
+			return nil, status.Error(codes.InvalidArgument, "this sample is drafted from its database alone: name its one connector, and no document set or event source")
+		case req.GetLoadWhenReady():
+			return nil, status.Error(codes.InvalidArgument, "load_when_ready is for a first draft of your own data, not the sample: leave it unset")
+		}
 	}
 	if req.GetLoadWhenReady() {
 		if _, write := actor(ctx).Scope(ws); !write.Allows(o.ProjectID) {
@@ -228,7 +235,7 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 		gen.Input.Documents = append(gen.Input.Documents, foundrymodel.OntologyGenerationDocument{ID: f.ID, SetID: f.SetID})
 	}
 	if name := req.GetSample(); name != "" {
-		for _, t := range sample.Tables {
+		for _, t := range drafted.Tables {
 			if !slices.ContainsFunc(gen.Input.Tables, func(g foundrymodel.OntologyGenerationTable) bool { return g.Table == t }) {
 				return nil, status.Errorf(codes.FailedPrecondition, "the sample's table %s isn't synced: wait for its database's first sync", t)
 			}
@@ -291,7 +298,7 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 	// Waits on the title model at most ontologygen.TitleTimeout, and never
 	// fails the generation. A sample's title is its draft's.
 	if gen.Input.Sample != "" {
-		if err := s.deps.DB.SetOntologyGenerationTitle(ctx, gen.ID, sample.Title); err != nil {
+		if err := s.deps.DB.SetOntologyGenerationTitle(ctx, gen.ID, drafted.Title); err != nil {
 			log.From(ctx).Warn("title ontology generation failed", "generation", gen.ID, "err", err)
 		}
 	} else if gen.Goal != nil {

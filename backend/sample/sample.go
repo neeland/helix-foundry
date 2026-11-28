@@ -147,12 +147,13 @@ var placeholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 // Draft returns the sample's agent_bundle Definition for one workspace:
 // sources are its tables' source ids by name
 // (ontologyagent.TableSourceID), set the id of the set that holds its
-// documents. It fails for another sample, or when a table is missing.
+// documents. A name other than Acme is a curated sample (curated.go). It
+// fails for a sample that doesn't exist, or when a table is missing.
 //
 //	def, err := sample.Draft("acme", map[string]string{"accounts": "src_…", …}, "01J…")
 func Draft(name string, sources map[string]string, set string) (json.RawMessage, error) {
 	if name != Acme {
-		return nil, fmt.Errorf("no sample is called %q", name)
+		return curatedDraft(name, sources, set)
 	}
 	pairs := []string{"{{set}}", set}
 	for _, t := range Tables {

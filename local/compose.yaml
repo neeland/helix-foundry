@@ -154,7 +154,9 @@ services:
       # nor on a server taking one call at a time). false turns it off.
       HELIX_FOUNDRY__REVIEWS__ADVISE__ENABLED: ${FOUNDRY_REVIEW_ADVICE:-true}
       HELIX_FOUNDRY__REVIEWS__ADVISE__MONTHLY_USD: ${FOUNDRY_REVIEW_ADVICE_MONTHLY_USD:-10}
-    volumes: ["work:/work", "secrets:/secrets:ro"]
+    # samples: curated ready-made drafts (backend/sample/curated.go), one
+    # <name>.json each, read from FOUNDRY_SAMPLES_DIR or local/samples.
+    volumes: ["work:/work", "secrets:/secrets:ro", "${FOUNDRY_SAMPLES_DIR:-./samples}:/etc/foundry/samples:ro"]
     # As the chart's pods: time for a load or question in flight to finish or
     # be handed back uncounted (the graph worker waits up to about 115 s).
     stop_grace_period: 2m
