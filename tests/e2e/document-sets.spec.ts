@@ -1,11 +1,12 @@
-import { readFileSync } from "node:fs";
 import type { Page } from "@playwright/test";
 import {
+  CONTRACT,
   choose,
   createdOntology,
   dataTree,
   expect,
   file,
+  makeContractsCurrent,
   mock,
   signIn,
   signInToNewWorkspace,
@@ -13,6 +14,7 @@ import {
   test,
   uploadCard,
   uploadInData,
+  chooseKeyForm,
 } from "./support/mock";
 
 // Documents in the Data explorer: sets as folders (new, renamed in place,
@@ -30,9 +32,6 @@ import {
 
 const O = "/ontology/ont_acme_contracts",
   R = "/ontology/ont_acme_renewals";
-const CONTRACT = readFileSync(
-  new URL("../../mock/fixtures/contract.md", import.meta.url),
-);
 // A set on the Data page: what it holds and which ontologies read it.
 const card = (page: Page, name: string) =>
   page
@@ -46,18 +45,6 @@ const row = (page: Page, name: string) =>
     .getByRole("grid", { name: "Documents" })
     .getByRole("row")
     .filter({ hasText: name });
-
-// Makes the contracts draft (version 3) current: its scope and route read
-// General.
-async function makeContractsCurrent(page: Page) {
-  await page.goto(`${O}/versions/ver_seed_3`);
-  await page.getByRole("button", { name: "Make current" }).click();
-  await page
-    .getByRole("dialog", { name: "Make version 3 current?" })
-    .getByRole("button", { name: "Make current" })
-    .click();
-  await expect(page.getByText("Version 3 is now current.")).toBeVisible();
-}
 
 // Loads an ontology's current version from its overview, to the end.
 async function load(page: Page, o: string, dialog: string) {
@@ -345,6 +332,7 @@ test("makes General for a workspace's first upload in the Data tree, after an on
   await page.getByRole("button", { name: "Add data" }).first().click();
   const connect = page.locator("dialog[open]");
   await connect.getByRole("button", { name: "Stripe", exact: true }).click();
+  await chooseKeyForm(connect);
   await connect
     .getByLabel("Restricted API key")
     .fill("sk_test_51E2eFirstOntology");
@@ -684,6 +672,65 @@ test("shows a version's sources: tables and document routes per type and link", 
   ).toContainText("Identifier · email");
 });
 
+// Contract 4.20.0's routes found in sample documents and 4.19.0's kinds of
+// reason for what a draft left out, in words, never their codes.
+test("says a route was found in sample documents, and why a draft left things out", async ({
+  page,
+}) => {
+  await mock.configure({ ontologyStepMs: 300 });
+  await signIn(page);
+  await uploadInData(page, [file("contract.md", CONTRACT)]);
+  // From General's documents alone.
+  await page.goto(
+    `${O}/generate?connectors=&sets=set_acme_general&goal=${encodeURIComponent("Contracts, without renewals")}`,
+  );
+  await page.getByRole("button", { name: "Generate", exact: true }).click();
+  await expect(page).toHaveURL(/\/generations\/gen_/);
+  const review = page.getByRole("link", { name: /Review version 4/ });
+  await expect(review).toBeVisible({ timeout: 15_000 });
+  await review.click();
+
+  await page.getByRole("tab", { name: /^Sources/ }).click();
+  const head = page
+    .getByRole("table", { name: "Sources" })
+    .getByRole("row")
+    .first();
+  await expect(head.getByRole("columnheader")).toHaveText([
+    "Type or link",
+    /Documents · General.*contracts/,
+    /^Documents · GeneralFound in sample documentsWhy: 3 of 4 sample documents of General state a Contract’s notice period, which no route asked for\.$/,
+  ]);
+  await expect(head).not.toContainText(/probe/i);
+
+  await page.getByRole("tab", { name: /^Questions/ }).click();
+  const left = page.getByRole("list", { name: "Left out" });
+  await expect(left.getByRole("listitem")).toHaveText([
+    "Not checked yet General (document set): the turn’s budget ran out first.The agent ran out of budget before it looked at this. Generating again can pick it up.",
+    "Asked to leave out Contract.renewal_terms: The goal leaves renewals out.Someone asked to leave it out: “Contracts, without renewals”.",
+    "Already read elsewhere Contract.term_months: Stated again in later amendments.Its documents state Contract’s term months, which the route reading General already reads from other documents.",
+  ]);
+  await expect(left).not.toContainText(
+    /not_assessed|user_asked|documents_state|Not assessed/,
+  );
+  // Only what wasn't checked, on asking.
+  await page.getByRole("radio", { name: "Not checked yet (1)" }).click();
+  await expect(left.getByRole("listitem")).toHaveCount(1);
+  await expect(left).toContainText("Not checked yet");
+  await page.getByRole("radio", { name: "All (3)" }).click();
+  await expect(left.getByRole("listitem")).toHaveCount(3);
+
+  // The Edit tab names the route by what found it, not its made-up name.
+  await page.getByRole("tab", { name: /^Edit/ }).click();
+  await page.getByLabel("Item to edit").click();
+  await expect(
+    page.getByRole("listbox").getByRole("option", {
+      name: "Document route · found in sample documents of General",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.getByRole("listbox")).not.toContainText(/probe/i);
+});
+
 test("opens a property's quote on its span; reads only its version's sets", async ({
   page,
 }) => {
@@ -717,7 +764,7 @@ test("opens a property's quote on its span; reads only its version's sets", asyn
   ).toBeVisible({ timeout: 20_000 });
 
   // The ontology's documents are its sets': not Other's.
-  await page.goto(`${O}/documents`);
+  await page.goto(`${O}/connections`);
   await expect(row(page, "contract.md")).toContainText("Needs review · 1");
   await expect(row(page, "notes.md")).toHaveCount(0);
 
@@ -803,7 +850,11 @@ test("stores a document of a set its version reads but no route names", async ({
   await page
     .getByRole("link", { name: /Review version 4/ })
     .click({ timeout: 15_000 });
-  await expect(page.getByText("Reads Other")).toBeVisible();
+  // It was given Other and routes none of it: its header no longer says
+  // it reads the set.
+  await expect(
+    page.getByText("Reads none of its 1 document set"),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Make current" }).click();
   await page
     .getByRole("dialog", { name: "Make version 4 current?" })
@@ -821,7 +872,19 @@ test("stores a document of a set its version reads but no route names", async ({
   await expect(
     page.getByRole("status").filter({ hasText: "Loaded" }).first(),
   ).toBeVisible({ timeout: 20_000 });
-  await page.goto(`${O}/documents`);
+  // The load says what it made of the set, not only that a document is in.
+  const unread = page
+    .getByRole("status")
+    .filter({ hasText: "1 document set, 0 read into the graph" });
+  await expect(unread).toContainText(
+    "Its one document was not read for names and facts. 1 document in Other is stored and searchable, but no route of this version reads that set, so nothing from it is in the graph: to read it, generate a version whose goal covers it.",
+  );
+  const details = page.locator(".hf-panel").filter({ hasText: "Load ID" });
+  await expect(details).toContainText("Documents read for facts");
+  await expect(details.getByText("0 of 1", { exact: true })).toBeVisible();
+  await expect(details).toContainText("Not read by this version");
+  await unread.getByRole("link", { name: "See what wasn’t read" }).click();
+  await expect(page).toHaveURL(/\/connections\?.*status=out_of_scope/);
   await expect(row(page, "notes.md")).toContainText("Not read by its version");
   await row(page, "notes.md").getByRole("link", { name: "notes.md" }).click();
   await expect(

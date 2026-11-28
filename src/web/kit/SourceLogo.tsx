@@ -23,6 +23,8 @@ const logoFiles: Record<string, string> = {
   slack: "slack",
   notion: "notion",
   google: "google",
+  databuddy: "databuddy",
+  attio: "attio",
   stripe: "stripe",
   s3: "s3",
   postgres: "postgresql",
@@ -41,6 +43,8 @@ const labels: Record<string, string> = {
   slack: "Slack",
   notion: "Notion",
   google: "Google Workspace",
+  databuddy: "Databuddy",
+  attio: "Attio",
   stripe: "Stripe",
   s3: "Amazon S3",
   events: "API source",
@@ -54,6 +58,7 @@ const labels: Record<string, string> = {
   api: "Ingestion API",
   pipeline: "Pipeline output",
 };
+// Kinds without a logo file draw these.
 const generic: Record<string, LucideIcon> = {
   events: Braces,
   neo4j: Waypoints,
@@ -83,9 +88,11 @@ const darkLogos = new Set([
   "granola",
   "slack",
   "notion",
+  "databuddy",
+  "attio",
 ]);
 /** The URL of a logo file in public/connectors, in the page's theme. */
-export const logoUrl = (file: string, theme: Theme) =>
+const logoUrl = (file: string, theme: Theme) =>
   `/connectors/${file}${theme === "dark" && darkLogos.has(file) ? "-dark" : ""}.svg`;
 
 // Normalises connector names and kinds ("PostgreSQL", "Stripe") to a key.
@@ -106,6 +113,20 @@ export function connectorKey(...candidates: unknown[]): string {
 export const connectorLabel = (key: string) =>
   labels[connectorKey(key)] || key.charAt(0).toUpperCase() + key.slice(1);
 
+/** A source's mark in the page's theme: its logo's URL when it has one (a
+ *  wordmark for MySQL), else the generic icon that stands for it. Every
+ *  logo the site draws comes from here. */
+export function sourceMark(source: string, theme: Theme) {
+  const key = connectorKey(source),
+    file = logoFiles[key];
+  return {
+    key,
+    url: file ? logoUrl(file, theme) : undefined,
+    wordmark: key === "mysql",
+    Icon: generic[key] || Database,
+  };
+}
+
 export function SourceLogo({
   source,
   size = 20,
@@ -118,17 +139,14 @@ export function SourceLogo({
   showLabel?: boolean;
   className?: string;
 }) {
-  const theme = useCurrentTheme();
-  const key = connectorKey(source),
-    file = logoFiles[key],
-    label = connectorLabel(key),
-    Icon = generic[key] || Database;
+  const { key, url, wordmark, Icon } = sourceMark(source, useCurrentTheme()),
+    label = connectorLabel(key);
   const logo = (
     <span
       className={cx(
         "hf-logo",
-        key === "mysql" && "is-wordmark",
-        !file && "is-generic",
+        wordmark && "is-wordmark",
+        !url && "is-generic",
         !showLabel && className,
       )}
       style={{ width: size, height: size }}
@@ -136,8 +154,8 @@ export function SourceLogo({
       role={showLabel ? undefined : "img"}
       aria-label={showLabel ? undefined : label}
     >
-      {file ? (
-        <img src={logoUrl(file, theme)} alt="" />
+      {url ? (
+        <img src={url} alt="" />
       ) : (
         <Icon size={Math.round(size * 0.6)} aria-hidden />
       )}
@@ -150,36 +168,5 @@ export function SourceLogo({
     </span>
   ) : (
     logo
-  );
-}
-
-// Overlapping logos, e.g. every connector in a workspace.
-export function SourceStack({
-  sources,
-  max = 5,
-  size = 22,
-}: {
-  sources: string[];
-  max?: number;
-  size?: number;
-}) {
-  const unique = [...new Set(sources.map((s) => connectorKey(s)))];
-  const shown = unique.slice(0, max),
-    rest = unique.length - shown.length;
-  return (
-    <span
-      className="hf-logo-stack"
-      role="img"
-      aria-label={unique.map(connectorLabel).join(", ")}
-    >
-      {shown.map((s) => (
-        <SourceLogo key={s} source={s} size={size} />
-      ))}
-      {rest > 0 && (
-        <span className="hf-logo hf-logo-more" style={{ height: size }}>
-          +{rest}
-        </span>
-      )}
-    </span>
   );
 }

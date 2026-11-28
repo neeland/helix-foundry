@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { STAR_ASK } from "@/shared/github-star";
 import type { OntologyGeneration } from "@/shared/wfe";
 import { GOAL_APPROACH, GOAL_FORMAT } from "@/web/areas/ontology/goal-prompt";
 import {
@@ -79,7 +80,7 @@ describe("onboardingPrompt without an ontology", () => {
   it("says where things stand: no ontology, every connector and set by id, the kinds left", () => {
     expect(text).toContain("- Workspace: “Acme” (`ws1`).\n- No ontology yet.");
     expect(text).toContain("**Shop** (PostgreSQL, id `c1`), 1 table:");
-    expect(text).toContain("**General** (id `s1`), 1 document.\n- terms.md");
+    expect(text).toContain("**General** (id `s1`), 1 document.\n- `terms.md`");
     expect(text).toContain(
       "### Also connected\n\n- Billing (Stripe, id `c2`), not synced yet\n",
     );
@@ -90,8 +91,8 @@ describe("onboardingPrompt without an ontology", () => {
 
   it("gives the rules for acting through the MCP", () => {
     for (const rule of [
-      "`helix_prepare_foundry_operation`",
-      "`helix_execute_foundry_operation` with the same three",
+      "`helix_foundry_prepare_operation`",
+      "`helix_foundry_execute_operation` with the same three",
       "within 5 minutes",
       "Never retry an execute",
       "Never ask me for credentials",
@@ -139,7 +140,7 @@ describe("onboardingPrompt without an ontology", () => {
       "whether to connect sources, upload documents or both: either is enough on its own.",
     );
     expect(text).not.toContain("drafts from synced tables, at least one");
-    expect(text).toContain("`helix_foundry_connector_link`");
+    expect(text).toContain("`helix_foundry_connect`");
     expect(text).toContain(
       '`create_document_set`, target `ontology:ws1/<ontology id>`, payload `{"name": "<name>", "description": "<what its documents hold>"}`',
     );
@@ -155,10 +156,11 @@ describe("onboardingPrompt without an ontology", () => {
       ".ndjson",
       ".parquet",
       ".pdf",
+      ".vtt",
     ])
       expect(text).toContain(`\`${ext}\``);
     expect(text).toContain(
-      "at most 1 MiB for Markdown, MDX and text, and 3 MiB for the others",
+      "at most 1 MiB for Markdown, MDX, text and WebVTT, and 3 MiB for the others",
     );
     expect(text).toContain(
       "Helix reads a PDF’s text once, after its upload; a scanned PDF has no text to read.",
@@ -186,7 +188,7 @@ describe("onboardingPrompt without an ontology", () => {
       'or from documents alone `{"goal": "<the goal>", "no_connectors": true, "document_set_ids": ["<set id>"]}`',
     );
     expect(text).toContain(
-      "a synced table, an API source whose table has rows or, for extraction, whose `event_source.extraction.documents` is above 0, a table file Helix has read, or a set holding Markdown, MDX, text or a PDF Helix has read",
+      "a synced table, an API source whose table has rows or, for extraction, whose `event_source.extraction.documents` is above 0, a table file Helix has read, or a set holding Markdown, MDX, text, a WebVTT transcript or a PDF Helix has read",
     );
   });
 
@@ -205,6 +207,20 @@ describe("onboardingPrompt without a workspace", () => {
     origin: "https://foundry.example.com",
     mcpUrl: "https://mcp.example.com/mcp",
     workspace: null,
+  });
+
+  it("tags its sign-up link with where it is read", () => {
+    for (const via of ["foundry_new", "llms_txt"] as const)
+      expect(
+        onboardingPrompt({
+          origin: "https://foundry.example.com",
+          mcpUrl: "https://mcp.example.com/mcp",
+          via,
+          workspace: null,
+        }),
+      ).toContain(
+        `sign up at https://foundry.example.com/login?utm_source=${via}&utm_medium=agent&utm_campaign=setup myself`,
+      );
   });
 
   it("defaults to Helix Cloud, and follows the skill once signed in", () => {
@@ -227,7 +243,10 @@ describe("onboardingPrompt without a workspace", () => {
     );
     expect(text).toContain("`claude --continue`, `codex resume --last`");
     expect(text).toContain(
-      "Then call `helix_list_workspaces` and use my workspace: the only one, or ask me which. Its `id` is the `<workspace id>` below.",
+      "Then call `helix_list_workspaces` and use my workspace: the only one, or ask me which. If I want a new one, or it lists none, make it with `helix_create_workspace`",
+    );
+    expect(text).toContain(
+      '`{"name": "<its name>", "client_token": "<a new UUID>"}`), which comes with Foundry’s free Helix plan. Its `id` is the `<workspace id>` below.',
     );
     expect(text).toContain("`identity_not_found`");
   });
@@ -236,6 +255,12 @@ describe("onboardingPrompt without a workspace", () => {
     expect(text).toContain("### If I don’t have one yet");
     expect(text).toContain(
       "unless I’d rather sign up at https://foundry.example.com/login myself",
+    );
+    expect(text).toContain(
+      "give me or open that link exactly as written, its query included.",
+    );
+    expect(text).toContain(
+      "give me the link it makes exactly as it is, with nothing added or taken out",
     );
     expect(text).toContain("your sandbox is a one-month trial");
     // Agent registration beside the MCP, its token bound to it.
@@ -310,7 +335,7 @@ describe("onboardingPrompt without a workspace", () => {
     expect(text).toContain("target `workspace:<workspace id>`");
     expect(text).toContain("target `ontology:<workspace id>/<ontology id>`");
     expect(text).toContain(
-      '`{"workspace_id": "<workspace id>", "kind": "<kind>"}`',
+      '`{"workspace_id": "<workspace id>", "kind": "<kind>"}`. If its `sign_in` is true, add `"client_token": "<a new UUID>"`',
     );
     expect(text).toContain(
       "Give me https://foundry.example.com/settings/billing?workspace=<workspace id> to upgrade",
@@ -341,6 +366,230 @@ describe("onboardingPrompt without a workspace", () => {
   });
 });
 
+describe("onboardingPrompt's connectors that sign in", () => {
+  const text = onboardingPrompt(input());
+  // The JSON payloads the prompt hands a tool, parsed.
+  const payloads = (out: string, tool: string) =>
+    [
+      ...out.matchAll(new RegExp(`\`${tool}\` with \`(\\{[^\`]+\\})\``, "g")),
+    ].map((m) => JSON.parse(m[1]!));
+  // Every workspace payload in the prompt, the per-kind examples among them.
+  const examples = (out: string) =>
+    [...out.matchAll(/`(\{"workspace_id": [^`]+\})`/g)].map((m) =>
+      JSON.parse(m[1]!),
+    );
+
+  // The prompt can't know whether the stamp offers signing in, or to whom:
+  // the agent reads it per kind, and one tool connects either way.
+  it("decides per kind from list_connector_kinds' sign_in", () => {
+    expect(text).toContain(
+      "Read the kinds with `helix_foundry_list_connector_kinds`. Each kind’s `sign_in` says whether I connect it by signing in at its provider",
+    );
+    expect(text).toContain("read it every time and never assume it.");
+    expect(text).toContain(
+      "2. If its result has no `sign_in_id`, its `url` opens the kind’s form: give it to me, and I enter the credentials there, in my browser.",
+    );
+    expect(text).toContain(
+      "3. If it has a `sign_in_id`, I sign in at the provider.",
+    );
+    expect(text).not.toContain("helix_foundry_connector_link");
+    expect(text).not.toContain("helix_foundry_start_sign_in");
+  });
+
+  it("connects, opens a sign-in's link and waits for it", () => {
+    // A token and a name are a sign-in's: where the kind doesn't sign in,
+    // the tool's schema takes neither.
+    expect(payloads(text, "helix_foundry_connect")).toContainEqual({
+      workspace_id: "ws1",
+      kind: "<kind>",
+    });
+    expect(text).toContain(
+      'If its `sign_in` is true, add `"client_token": "<a new UUID>"`, and `"name": "<name>"` for a name other than the kind’s.',
+    );
+    expect(text).toContain(
+      "Open its `url` in my browser (`open <url>` on macOS, `xdg-open <url>` on Linux), or give it to me.",
+    );
+    expect(text).toContain(
+      "I click its Connect button, then authorize Helix Foundry at the provider. Only I can, until its `expires_at`.",
+    );
+    expect(payloads(text, "helix_foundry_get_sign_in")).toEqual([
+      { workspace_id: "ws1", sign_in_id: "<its sign_in_id>", wait: true },
+    ]);
+    expect(text).toContain("again until its `sign_in.done` is true");
+    expect(text).toContain(
+      '`helix_foundry_get_sign_in`, `helix_foundry_get_sync`, `helix_foundry_get_generation` and `helix_foundry_get_load` take `"wait": true`',
+    );
+  });
+
+  it("follows each outcome: the first sync, another try, GitHub's install link", () => {
+    expect(text).toContain(
+      "- `connected`: its `connector` is the new connector. Follow its first sync, below.",
+    );
+    expect(text).toContain(
+      "- `declined`, `failed` or `expired`: tell me, and ask whether to try again. Until `expires_at` the same `url` works",
+    );
+    expect(text).toContain(
+      "Once it has expired, or failed with `settings_invalid`, start a new sign-in.",
+    );
+    expect(text).toContain(
+      "For GitHub, give me its `install_url` too, which installs the Helix Foundry GitHub App",
+    );
+    // Both ways in end at the same first sync.
+    expect(text).toContain(
+      "Then follow its first sync. It starts within a minute or so",
+    );
+    expect(text.split("If a sync fails, tell me its `error`")).toHaveLength(2);
+  });
+
+  // Signing a connector in again keeps its name and settings: the MCP
+  // refuses name and repos with connector_id.
+  it("offers to sign a broken connector in again, with its connector_id alone", () => {
+    expect(text).toContain(
+      "`helix_foundry_list_connectors` shows its `account.state` as `needs_sign_in`, with why in `account.broken`, and `sync_connector` fails with `account_needs_sign_in`.",
+    );
+    expect(text).toContain("offer to sign it in again");
+    const again = payloads(text, "helix_foundry_connect").find(
+      (p) => p.connector_id,
+    );
+    expect(again).toEqual({
+      workspace_id: "ws1",
+      kind: "<its kind>",
+      connector_id: "<its id>",
+      client_token: "<a new UUID>",
+    });
+    for (const setting of ["name", "repos", "project_id"])
+      expect(again).not.toHaveProperty(setting);
+    expect(text).toContain(
+      "and nothing else: it keeps its name and settings, and the tool refuses `name`, `repos` and `project_id` with `connector_id`.",
+    );
+    expect(text).toContain(
+      "- `account_needs_sign_in`: from `sync_connector`, the connector’s account needs signing in again",
+    );
+  });
+
+  // Which kinds sign in depends on the stamp and the user: the prompt names
+  // none as the ones that do, only the settings two kinds take.
+  it("names no fixed list of kinds that sign in", () => {
+    expect(text).not.toMatch(/GitHub (or|and) Linear/);
+    expect(text).not.toContain("Linear");
+    expect(text).not.toContain("Connect with GitHub");
+    expect(text).toContain(
+      "Its other settings start at the kind’s defaults, which I change on the connector’s page, except for two kinds whose settings you ask me for first when their `sign_in` is true:",
+    );
+  });
+
+  it("gives GitHub's repositories and PostHog US Cloud's project", () => {
+    expect(examples(text)).toContainEqual({
+      workspace_id: "ws1",
+      kind: "github",
+      repos: ["<owner>/<repository>"],
+      client_token: "<a new UUID>",
+    });
+    expect(examples(text)).toContainEqual({
+      workspace_id: "ws1",
+      kind: "posthog",
+      project_id: "<project id>",
+      client_token: "<a new UUID>",
+    });
+    // Each kind's settings are its own: PostHog's carry no repos, and only
+    // PostHog's carry a project.
+    const settings = examples(text).filter(
+      (p) => "repos" in p || "project_id" in p,
+    );
+    expect(settings.map((p) => p.kind)).toEqual(["github", "posthog"]);
+    expect(text).toContain(
+      "PostHog: signing in reads PostHog US Cloud only, so ask me which PostHog I use.",
+    );
+    expect(text).toContain(
+      'For PostHog EU Cloud or a self-hosted PostHog, `{"workspace_id": "ws1", "kind": "posthog", "with_key": true}`: it connects through its form, with its key.',
+    );
+  });
+
+  // Pipes' PostHog provider has no region: signing in is US Cloud's alone,
+  // so no payload carries one, on the landing page's prompt either.
+  it("sends no region in any payload", () => {
+    const landing = onboardingPrompt({
+      origin: "https://foundry.example.com",
+      mcpUrl: "https://mcp.example.com/mcp",
+      workspace: null,
+    });
+    for (const out of [text, landing]) {
+      const all = examples(out);
+      expect(all.length).toBeGreaterThan(0);
+      for (const payload of all) expect(payload).not.toHaveProperty("region");
+      expect(out).not.toContain('"region"');
+      expect(out).not.toContain("`region`");
+    }
+  });
+
+  it("says what Google Workspace and Notion read once signed in, one line each", () => {
+    expect(text).toContain(
+      "\n\nWhere Google Workspace signs in, it reads as me, and its directory only if I’m a Google admin. Where Notion signs in, it reads only the pages I choose on Notion’s screen.\n\n",
+    );
+  });
+
+  it("keeps the credentials rule, and holds no credential", () => {
+    expect(text).toContain(
+      "- Never ask me for credentials, keys or passwords in the chat. A connector’s credentials go only into Foundry, in my browser, through its link.\n",
+    );
+    for (const secret of ["ghp_", "github_pat_", "lin_api_", "hx_ev_"])
+      expect(text).not.toContain(secret);
+  });
+
+  // The rule holds wherever the setup is, since the connect step may be
+  // past: an ontology waiting for its load still has a connector to fix.
+  it("keeps signing in again among the rules once the data step is past", () => {
+    const later = onboardingPrompt(
+      input({ ontology: ontology({ step: "load", state: "todo" }) }),
+    );
+    expect(later).not.toContain("#### Connect a source");
+    expect(payloads(later, "helix_foundry_connect")).toEqual([
+      {
+        workspace_id: "ws1",
+        kind: "<its kind>",
+        connector_id: "<its id>",
+        client_token: "<a new UUID>",
+      },
+    ]);
+  });
+
+  it("reads the same on the landing page, without a workspace", () => {
+    const landing = onboardingPrompt({
+      origin: "https://foundry.example.com",
+      mcpUrl: "https://mcp.example.com/mcp",
+      workspace: null,
+    });
+    const starts = payloads(landing, "helix_foundry_connect");
+    expect(starts).toHaveLength(2);
+    expect(starts).toContainEqual({
+      workspace_id: "<workspace id>",
+      kind: "<kind>",
+    });
+    expect(starts).toContainEqual({
+      workspace_id: "<workspace id>",
+      kind: "<its kind>",
+      connector_id: "<its id>",
+      client_token: "<a new UUID>",
+    });
+    expect(payloads(landing, "helix_foundry_get_sign_in")).toEqual([
+      {
+        workspace_id: "<workspace id>",
+        sign_in_id: "<its sign_in_id>",
+        wait: true,
+      },
+    ]);
+    expect(landing).toContain(
+      "- `helix_foundry_list_connector_kinds`: the kinds it can connect, which need Foundry Pro, and which I connect by signing in (`sign_in`).",
+    );
+    expect(landing).toContain(
+      "- `helix_foundry_list_connectors`: its connectors and API sources, with their synced tables, and any whose `account` needs signing in again.",
+    );
+    expect(landing).toContain(
+      "target `connector:<workspace id>/<connector id>`",
+    );
+  });
+});
+
 describe("onboardingPrompt with a workspace", () => {
   it("leaves out sign-up and running it on my computer", () => {
     const text = onboardingPrompt(input());
@@ -359,12 +608,36 @@ describe("onboardingPrompt's review, load and failures", () => {
       "and the goal it was drafted from with `helix_foundry_get_generation` (its `generation_id`).",
     );
     expect(text).toContain(
-      "If I want changes, ask me what, write the new goal with me, and generate again",
+      "or want other changes, write the new goal with me, my answers in it in plain words, and generate again",
     );
     expect(text).toContain(
       "ask me whether to make it current and load it: a load spends from the workspace’s monthly budget.",
     );
     expect(text).toContain("It spends on models: say so");
+  });
+
+  // A caller told only "it loaded" can't see what wasn't read: the prompt has
+  // the agent read the draft's questions and what it left out before a
+  // load, and report the load's own counts after.
+  it("reports a draft's open questions and unread sets, and a load's document counts", () => {
+    for (const line of [
+      "a question’s `default` is the agent’s suggestion, not something I decided, so don’t report it as done.",
+      "what it left out and why, the definition’s `left_out`.",
+      "the document sets it was given but doesn’t read, `document_reads.unread_set_ids`",
+      "write the new goal with me, my answers in it in plain words, and generate again",
+      "how many it read of how many (`read` of `total`), how many its version doesn’t read (`not_read_by_version`",
+      "one about a synced table also has the table’s `connector_id` and `table`, so name the table, not the id.",
+      'An entry’s `because`, when set, is the kind of reason: `"not_assessed"` (not checked yet',
+      "`user_asked` (I asked to leave it out: `said` quotes my words) or `documents_state`",
+      "Say which in plain words, never the code;",
+      "its fact writes (`facts_written`: a fact counts once for each document that states it, so it is not the number of facts in the graph)",
+      "its values written (`values_written`: property values the documents stated, counted the same way)",
+      "the reviews the documents left (`left_for_review`: counted as the load wrote each document, so it is not the number still open)",
+      "the names it matched to no one record (`names_unresolved`: they are among those reviews, so don’t add the two)",
+      "If `documents` is absent though the version was given document sets, say the counts aren’t available, not that nothing was left unread.",
+      "A job’s `progress` counts a document as done whether or not it was read",
+    ])
+      expect(text).toContain(line);
   });
 
   it("prepares one operation at a time, and says what every code means", () => {
@@ -454,7 +727,7 @@ describe("onboardingPrompt with API sources", () => {
       "Left out, it reads none; `connector_ids` never names one.",
     );
     expect(text).toContain(
-      "Left out, it’s every connector but the API sources (so only when they hold 50 tables or fewer).",
+      "List each one: left out, it’s every connector but the API sources.",
     );
     expect(text).toContain(
       'or from an API source alone `{"goal": "<the goal>", "no_connectors": true, "event_sources": [{"connector_id": "<API source id>", "mode": "structured"}]}`, or by extraction',
@@ -710,6 +983,28 @@ describe("onboardingPrompt for an ontology under way", () => {
     expect(text).not.toContain("`generate_ontology`, target");
   });
 
+  it("has the agent ask me the questions a draft waits on, never answering them", () => {
+    const text = onboardingPrompt(
+      input({
+        ontology: ontology({
+          step: "draft",
+          state: "waiting",
+          generation: generation(),
+        }),
+      }),
+    );
+    expect(text).toContain(
+      "asked questions about its first draft, generation `g1`, and waits for my answers.",
+    );
+    expect(steps(text)[0]).toBe("Generate a draft");
+    expect(text).toContain("Never answer for me.");
+    expect(text).toContain("`answer_generation_questions`, target");
+    expect(text).toContain(
+      '"round": <its question_round>, "answers": [{"question_id": "<id>", "options": ["<each label I chose>"]',
+    );
+    expect(text).not.toContain("`generate_ontology`, target");
+  });
+
   it("says why the last draft failed, and starts over at the data", () => {
     const failed = (error?: string) =>
       onboardingPrompt(
@@ -801,5 +1096,81 @@ describe("onboardingPrompt for an ontology under way", () => {
     expect(steps(text)).toEqual(["Hand it back"]);
     expect(text).toContain("`explore_url`");
     expect(text).toContain("`ask_url`");
+    // Last, a star on GitHub, only if the user says yes.
+    expect(text.trimEnd().endsWith(STAR_ASK)).toBe(true);
+    expect(STAR_ASK).toContain(
+      "Only if I say yes, run `gh api -X PUT user/starred/helixdb/helix-foundry`",
+    );
+    expect(STAR_ASK).toContain("https://github.com/helixdb/helix-foundry");
+  });
+});
+
+describe("local onboarding through MCP", () => {
+  const text = onboardingPrompt({
+    ...input(),
+    local: true,
+    origin: "http://localhost:3000",
+    mcpUrl: "http://localhost:8081/mcp",
+  });
+  it("uses the local owner and the full connector/document workflow", () => {
+    expect(text).toContain("http://localhost:8081/mcp");
+    expect(text).toContain("FOUNDRY_LOCAL_TOKEN");
+    expect(text).toContain("helix_list_workspaces");
+    expect(text).toContain("helix_foundry_prepare_operation");
+    expect(text).toContain("helix_foundry_execute_operation");
+    expect(text).toContain("helix_foundry_complete_document_upload");
+    expect(text).toContain("generate_ontology");
+    expect(text).toContain("create_load");
+    expect(text).toContain("helix_foundry_ask");
+    expect(text).toContain(
+      "consumption alone does not prove execution succeeded",
+    );
+    expect(text).not.toContain("create_event_source");
+    expect(text).not.toContain("Helix subscription");
+    expect(text).not.toContain("helix_get_started");
+    expect(text).not.toContain("sign in as me");
+    expect(text.endsWith(STAR_ASK)).toBe(true);
+  });
+  it("says what the local tools answer and where a moved MCP is", () => {
+    expect(text).toContain("FOUNDRY_MCP_PORT");
+    expect(text).toContain("git pull and then docker compose up -d --wait");
+    expect(text).not.toContain("compose.mcp.yaml");
+    expect(text).toContain("helix_foundry_list_connectors");
+    expect(text).toContain(
+      "fails with failed_precondition: prepare it again with the same operation, target and payload",
+    );
+  });
+});
+
+describe("the landing prompt's Run it on my computer", () => {
+  const text = onboardingPrompt({
+    origin: "https://foundry.helix-db.com",
+    mcpUrl: "https://mcp.helix-db.com/mcp",
+    workspace: null,
+  });
+  const section = text.slice(text.indexOf("## Run it on my computer"));
+  it("takes the local MCP only where the release serves it", () => {
+    // The pinned images have none until a release moves them.
+    // Asked inside the container, so an image without one never shows its
+    // probes on the host.
+    expect(section).toContain(
+      "docker compose exec -T foundry curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/mcp",
+    );
+    expect(section).toContain(
+      "If it does: it is published on this computer at `http://localhost:8081/mcp`",
+    );
+    expect(section).not.toContain("compose.mcp.yaml");
+    expect(section).toContain("Connect to it");
+    expect(section).toContain("If not: I do the setup in Foundry’s pages");
+  });
+  it("says what to do when the MCP's port is taken, which only it needs", () => {
+    expect(section).toContain("FOUNDRY_MCP_PORT");
+    expect(section).toContain("ports 3000, 8333 and 8081 are free");
+  });
+  it("asks for a star once, when the ontology is handed back", () => {
+    expect(text.split(STAR_ASK)).toHaveLength(2);
+    expect(text.indexOf(STAR_ASK)).toBeLessThan(
+      text.indexOf("## Run it on my computer"),
+    );
   });
 });

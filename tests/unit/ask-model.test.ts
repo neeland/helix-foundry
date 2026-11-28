@@ -22,6 +22,8 @@ import {
   citedEntities,
   NOTHING_KNOWN,
   draftGoal,
+  gapDraft,
+  startQuestions,
   graphQuery,
   knownOf,
   parseAskEvent,
@@ -31,6 +33,7 @@ import {
   plainText,
   queryText,
   questionFocus,
+  questionValidAt,
   questionView,
   reduceEvents,
   refusalText,
@@ -40,6 +43,7 @@ import {
   stepInput,
   threadGroups,
   threadsOf,
+  todayUtc,
   toolLabel,
   type AskStep,
   type CitationContext,
@@ -136,7 +140,7 @@ describe("the event reducer", () => {
         ev(3, result("a", "e1", "1 Customer: Globex")),
         ev(1, { event: "started", model: "claude-sonnet-5-5" }),
         ev(2, call("a", "find_entities", { type: "Customer" })),
-        ev(4, call("b", "query", INVOICES)),
+        ev(4, call("b", "query", { query: INVOICES })),
       ],
     });
     expect(s.lastSeq).toBe(4);
@@ -153,6 +157,41 @@ describe("the event reducer", () => {
           evidenceId: "e1",
         },
       },
+      {
+        callId: "b",
+        tool: "query",
+        input: { query: INVOICES },
+        query: INVOICES,
+      },
+    ]);
+  });
+
+  it("reads a query, or its return, a model wrote as a string of its JSON", () => {
+    const { return: ret, ...rest } = INVOICES;
+    const s = reduceEvents(EMPTY_STREAM, {
+      events: [
+        ev(1, call("a", "query", { query: JSON.stringify(INVOICES) })),
+        ev(
+          2,
+          call("b", "query", {
+            query: { ...rest, return: JSON.stringify(ret) },
+          }),
+        ),
+        ev(3, call("c", "query", { query: "{not json" })),
+      ],
+    });
+    expect(s.steps.map((st) => st.query)).toEqual([
+      INVOICES,
+      INVOICES,
+      undefined,
+    ]);
+  });
+
+  it("reads a query call stored before 4.31.0, its input the query itself", () => {
+    const s = reduceEvents(EMPTY_STREAM, {
+      events: [ev(1, call("b", "query", INVOICES))],
+    });
+    expect(s.steps).toEqual([
       { callId: "b", tool: "query", input: INVOICES, query: INVOICES },
     ]);
   });
@@ -214,7 +253,7 @@ describe("the event reducer", () => {
         ev(2, { event: "mystery" }),
         ev(3, { event: "tool_call", tool: "query" }),
         ev(4, failed("x", "query: failed", "too_broad: more than 20,000")),
-        ev(5, call("q", "query", { start: {} })),
+        ev(5, call("q", "query", { query: { start: {} } })),
         ev(6, call("z", "answer", { blocks: [], citations: [] })),
         ev(7, ended("z", "answer: ended the question")),
       ],
@@ -232,7 +271,7 @@ describe("the event reducer", () => {
         },
       },
       // A query input that isn't a typed query keeps its JSON only.
-      { callId: "q", tool: "query", input: { start: {} } },
+      { callId: "q", tool: "query", input: { query: { start: {} } } },
       {
         callId: "z",
         tool: "answer",
@@ -271,7 +310,7 @@ describe("the event reducer", () => {
   it("gives a second result of one call id its own step", () => {
     const s = reduceEvents(EMPTY_STREAM, {
       events: [
-        ev(1, call("a", "query", INVOICES)),
+        ev(1, call("a", "query", { query: INVOICES })),
         ev(2, result("a", "e1", "first")),
         ev(3, result("a", "e2", "second")),
       ],
@@ -287,7 +326,7 @@ describe("the event reducer", () => {
         ev(1, { event: "started", model: "claude-sonnet-5-5" }),
         ev(2, call("a", "describe_type")),
         ev(3, result("a", "e1", "describe_type: Customer")),
-        ev(4, call("b", "query", INVOICES)),
+        ev(4, call("b", "query", { query: INVOICES })),
         ev(5, "not json"),
       ],
     });
@@ -327,9 +366,9 @@ describe("the event reducer", () => {
   it("shows a read the model repeats as a repeat of the step that recorded it", () => {
     const s = reduceEvents(EMPTY_STREAM, {
       events: [
-        ev(1, call("a", "query", INVOICES)),
+        ev(1, call("a", "query", { query: INVOICES })),
         ev(2, result("a", "e1", "query: 3 of 40 rows")),
-        ev(3, call("b", "query", INVOICES)),
+        ev(3, call("b", "query", { query: INVOICES })),
         ev(4, result("b", "e1", "query: as e1")),
       ],
     });
@@ -434,6 +473,8 @@ describe("the event reducer", () => {
     expect(toolLabel("helix_query")).toBe("Queried the graph directly");
     expect(toolLabel("history_of")).toBe("Read the history");
     expect(toolLabel("changes")).toBe("Read the changes");
+    expect(toolLabel("search_sections")).toBe("Searched documents");
+    expect(toolLabel("read_section")).toBe("Read a document section");
     expect(toolLabel("new_tool")).toBe("new tool");
     expect(toolLabel("")).toBe("A result");
   });
@@ -573,6 +614,52 @@ describe("step inputs and entity names", () => {
     for (const s of [by("identifier"), by("text"), by("name", false)])
       expect(knownOf([s], []).name(order)).toBe("ord 0000002");
     expect(NOTHING_KNOWN.name(order)).toBe("ord 0000002");
+  });
+
+  it("describes a document search and a section read in words, never by JSON", () => {
+    const say = (s: AskStep) => stepInput(s, known);
+    expect(
+      say(
+        step("search_sections", {
+          text: "Acme",
+          or: ["Globex", " ", 3],
+          scope: { sets: "all" },
+        }),
+      ),
+    ).toBe("“Acme” or “Globex”, in every document set");
+    expect(
+      say(
+        step("search_sections", { text: "renewal", scope: { set: "Notes" } }),
+      ),
+    ).toBe("“renewal”, in the Notes documents");
+    expect(
+      say(
+        step("search_sections", {
+          text: "late",
+          scope: { entities: ["n1", "n9"] },
+        }),
+      ),
+    ).toBe("“late”, in documents naming DocOrder ORD-0000002, an entity");
+    expect(
+      say(
+        step("search_sections", {
+          text: "late",
+          scope: { documents: ["d1", "d2"] },
+        }),
+      ),
+    ).toBe("“late”, in 2 documents");
+    // A scope it doesn't know says nothing of where; nothing at all, nothing.
+    expect(
+      say(step("search_sections", { text: "late", scope: { shelves: 1 } })),
+    ).toBe("“late”");
+    expect(say(step("search_sections", { scope: { sets: "all" } }))).toBe(
+      "In every document set",
+    );
+    expect(say(step("search_sections", {}))).toBeUndefined();
+    expect(say(step("read_section", { doc_id: "d1", section: 0 }))).toBe(
+      "Section 1 of a document",
+    );
+    expect(say(step("read_section", { doc_id: "d1" }))).toBeUndefined();
   });
 
   it("describes each tool's input in words, never by handle or JSON", () => {
@@ -1164,6 +1251,16 @@ describe("the query renderer", () => {
     expect(t.path).toBe(
       'Customer@0 (cus_1, cus_2) matching "acme" where closed_at is empty and email is set and name contains "Corp" and name starts with "Glo" and since < today-30d and tier >= 2 and vip != true ← billed_to ← Invoice → billed_to → Customer@2 where x = null',
     );
+    // Keys' plain values, as the engine takes them since 4.26.0.
+    expect(
+      queryText({
+        start: {
+          type: "Flight",
+          keys: ["AA 100", { number: "BA 1", day: "2026-03-14" }],
+        },
+        return: { count: {} },
+      }).path,
+    ).toBe("Flight (AA 100, BA 1/2026-03-14)");
     expect(t.filters).toEqual([]);
     expect(t.returns).toBe("Count of distinct Customer@2");
     // A count at the last position, as the model may write it.
@@ -1216,6 +1313,105 @@ describe("the query renderer", () => {
         return: { rows: { columns: [{ at: 3 }] } },
       }).returns,
     ).toBe("Rows: position 3");
+  });
+
+  it("reads and parses a number computed from two props (contract 4.26.0)", () => {
+    const tickets: OntologyQuery = {
+      start: { type: "Ticket" },
+      return: {
+        aggregate: {
+          fn: "avg",
+          at: 0,
+          expr: { days_between: ["opened_at", "closed_at"] },
+          group_by: { at: 0, prop: "priority" },
+          limit: 20,
+        },
+      },
+    };
+    expect(contractErrors("read_request#/$defs/Query", tickets)).toEqual([]);
+    expect(queryText(tickets).returns).toBe(
+      "Average of Ticket: days from opened_at to closed_at by Ticket.priority",
+    );
+    expect(parseQuery(tickets)?.return).toEqual(tickets.return);
+    // The slowest deals: a computed column and order, as the engine echoes
+    // them (a column's `prop` written null beside its `expr`).
+    const slowest = {
+      start: { type: "Deal" },
+      return: {
+        rows: {
+          columns: [
+            { at: 0, prop: null },
+            { at: 0, prop: null, expr: { diff: ["closed_on", "opened_on"] } },
+            { at: 0, prop: null, expr: { ratio: ["won", "quoted"] } },
+          ],
+          order_by: {
+            at: 0,
+            expr: { days_between: ["opened_on", "closed_on"] },
+            desc: true,
+          },
+          limit: 10,
+        },
+      },
+    };
+    expect(contractErrors("read_request#/$defs/Query", slowest)).toEqual([]);
+    const parsed = parseQuery(slowest);
+    expect(parsed?.return).toEqual({
+      rows: {
+        columns: [
+          { at: 0 },
+          { at: 0, expr: { diff: ["closed_on", "opened_on"] } },
+          { at: 0, expr: { ratio: ["won", "quoted"] } },
+        ],
+        order_by: {
+          at: 0,
+          expr: { days_between: ["opened_on", "closed_on"] },
+          desc: true,
+        },
+        limit: 10,
+      },
+    });
+    expect(queryText(parsed!).returns).toBe(
+      "Rows: Deal, Deal: closed_on − opened_on, Deal: won ÷ quoted · sorted by Deal: days from opened_on to closed_on, highest first · at most 10",
+    );
+    // An expression the engine doesn't have, of other than two props, or
+    // beside a prop, is no query; so is an aggregate of neither.
+    for (const bad of [
+      { aggregate: { fn: "avg", at: 0, expr: { product: ["a", "b"] } } },
+      { aggregate: { fn: "avg", at: 0, expr: { ratio: ["a"] } } },
+      { aggregate: { fn: "avg", at: 0, expr: { ratio: ["a", 2] } } },
+      {
+        aggregate: {
+          fn: "avg",
+          at: 0,
+          expr: { diff: ["a", "b"], ratio: ["a", "b"] },
+        },
+      },
+      {
+        aggregate: { fn: "avg", at: 0, prop: "a", expr: { diff: ["a", "b"] } },
+      },
+      { aggregate: { fn: "avg", at: 0 } },
+      { rows: { columns: [{ at: 0, expr: { sum: ["a", "b"] } }] } },
+      { rows: { columns: [{ at: 0, prop: "a", expr: { diff: ["a", "b"] } }] } },
+    ]) {
+      const q = { start: { type: "A" }, return: bad };
+      expect(parseQuery(q), JSON.stringify(bad)).toBe(undefined);
+      expect(
+        contractErrors("read_request#/$defs/Query", q).length,
+        JSON.stringify(bad),
+      ).toBeGreaterThan(0);
+    }
+    // An order of a malformed expression is no order.
+    expect(
+      parseQuery({
+        start: { type: "A" },
+        return: {
+          rows: {
+            columns: [{ at: 0 }],
+            order_by: { at: 0, expr: { diff: "a" } },
+          },
+        },
+      })?.return,
+    ).toEqual({ rows: { columns: [{ at: 0 }], order_by: null } });
   });
 
   it("parses typed queries and refuses what isn't one", () => {
@@ -1524,8 +1720,8 @@ describe("results", () => {
     });
   });
 
-  // A recorded version (the engine's Target::Version). The vendored contract
-  // predates it, so these are held to its shape here, not to the schema.
+  // A recorded version (the engine's Target::Version); its valid time is in
+  // ask-valid-time.test.ts.
   it("parses a version of each kind and refuses a malformed one", () => {
     const e = { type: "Customer", id: "cus_1" },
       msa = { type: "Contract", id: "msa" },
@@ -1794,7 +1990,7 @@ describe("citations", () => {
       "Contract Master services agreement signed_with Customer Globex Corporation",
       "co signed: Customer Globex Corporation, Contract Master services agreement (derived)",
       "A break of credit_limit: Customer Globex Corporation",
-      `As recorded ${formatDate("2026-10-03T09:14:07Z")}: the tier of Customer Globex Corporation`,
+      `As recorded ${formatDate("2026-10-03T09:14:07Z", true, "UTC")}: the tier of Customer Globex Corporation`,
       // A page that can't name it keeps its key.
       "Customer cus_2",
     ]);
@@ -1865,9 +2061,9 @@ describe("citations", () => {
           "the tier of Customer cus_1",
           "Contract MSA signed_with Customer cus_1",
           "a break of credit_limit",
-        ].map((what) => `As recorded ${formatDate(at)}: ${what}`),
+        ].map((what) => `As recorded ${formatDate(at, true, "UTC")}: ${what}`),
       );
-      // The reader's own clock and words, not the engine's text.
+      // In UTC and in words, not the engine's text.
       expect(citationText(ofEntity, ctx)).not.toContain(at);
     });
 
@@ -1979,33 +2175,56 @@ describe("questions and threads", () => {
       error: "The model declined to answer.",
       result: failure,
     });
-    // Helix's Claude's model failures read as they did before contract
-    // 4.0.0 split them out of model_failed: the WFE's lowercase words for
-    // each say it is unavailable.
-    const house = "the model could not be reached; ask again";
-    for (const reason of [
-      "model_failed",
-      "model_auth",
-      "model_permission",
-      "model_not_found",
-      "model_rate_limited",
-      "model_quota",
-      "model_unsupported",
-      "model_truncated",
-      "model_malformed",
-      "model_timeout",
+    // Helix's Claude's model failures say what failed, in the WFE's
+    // lowercase words made a sentence: a provider still busy, one that
+    // stopped responding, a request it rejected (Helix's bug), Helix's model
+    // account.
+    for (const [reason, house, shown] of [
+      [
+        "model_failed",
+        "the model provider is busy; try again in a minute",
+        "The model provider is busy; try again in a minute.",
+      ],
+      [
+        "model_rate_limited",
+        "the model provider is busy; try again in a minute",
+        "The model provider is busy; try again in a minute.",
+      ],
+      [
+        "model_timeout",
+        "the model provider stopped responding; ask again",
+        "The model provider stopped responding; ask again.",
+      ],
+      [
+        "model_unsupported",
+        "Helix sent the model a request it rejected. That's a bug in Helix, not your question; on-call has been told",
+        "Helix sent the model a request it rejected. That's a bug in Helix, not your question; on-call has been told.",
+      ],
+      [
+        "model_quota",
+        "Helix's model account can't take questions right now; on-call has been told, so try again later",
+        "Helix's model account can't take questions right now; on-call has been told, so try again later.",
+      ],
     ] as const) {
       const r = { ...failure, reason };
       expect(
         questionView(
           q({ status: "failed", error: house, resultJson: JSON.stringify(r) }),
         ),
-      ).toEqual({
-        kind: "failed",
-        error: "The model couldn’t be reached, after retries.",
-        result: r,
-      });
+      ).toEqual({ kind: "failed", error: shown, result: r });
     }
+    // With no words of the WFE's, the reason's own text: a call that stopped
+    // responding, tried again, says so as the WFE does.
+    const quiet = { ...failure, reason: "model_timeout" } as const;
+    expect(
+      questionView(
+        q({ status: "failed", error: "", resultJson: JSON.stringify(quiet) }),
+      ),
+    ).toEqual({
+      kind: "failed",
+      error: "The model provider stopped responding; ask again.",
+      result: quiet,
+    });
     // A workspace's own provider's are the WFE's full sentences, shown as
     // written: they name the provider, and may start with a model's name.
     const auth = { ...failure, reason: "model_auth" } as const;
@@ -2039,6 +2258,20 @@ describe("questions and threads", () => {
       error:
         "Claude refused the API key. An owner can enter a new one in Settings › AI models.",
       result: auth,
+    });
+    // A custom server's timeout names its host, lowercase, as written.
+    expect(
+      questionView(
+        q({
+          status: "failed",
+          error: "llm.example.com stopped responding; ask again.",
+          resultJson: JSON.stringify(quiet),
+        }),
+      ),
+    ).toEqual({
+      kind: "failed",
+      error: "llm.example.com stopped responding; ask again.",
+      result: quiet,
     });
     expect(
       questionView(
@@ -2143,6 +2376,35 @@ describe("questions and threads", () => {
     expect(questionFocus(q({ focusJson: '["Customer","cus_1"]' }))).toBe(
       undefined,
     );
+  });
+
+  // A thread's follow-ups are asked as of its last question's day, as they
+  // are about its last question's focus; a value that isn't a day is none.
+  it("reads the day a thread is answered as of from its last question", () => {
+    const [thread] = threadsOf([
+      q({
+        id: "q2",
+        threadId: "q1",
+        validAt: "2026-03-01",
+        createdAt: "2026-11-18T10:01:00Z",
+      }),
+      q({
+        id: "q1",
+        threadId: "q1",
+        validAt: "2026-03-01",
+        createdAt: "2026-11-18T10:00:00Z",
+      }),
+    ]);
+    expect(questionValidAt(thread!.questions.at(-1))).toBe("2026-03-01");
+    expect(questionValidAt(q({}))).toBe(undefined);
+    expect(questionValidAt(undefined)).toBe(undefined);
+    for (const validAt of ["", "March", "2026-3-1", "2026-03-01T00:00:00Z"])
+      expect(questionValidAt(q({ validAt }))).toBe(undefined);
+  });
+
+  it("dates today in UTC, the latest day a question is asked as of", () => {
+    expect(todayUtc(new Date("2026-11-18T23:30:00-05:00"))).toBe("2026-11-19");
+    expect(todayUtc(new Date("2026-11-18T00:00:00Z"))).toBe("2026-11-18");
   });
 });
 
@@ -2375,5 +2637,155 @@ describe("workedFor", () => {
     expect(workedFor(undefined, at(0))).toBe("");
     expect(workedFor("not a time", at(0))).toBe("");
     expect(workedFor(at(1000), at(0))).toBe("");
+  });
+});
+
+describe("startQuestions", () => {
+  it("starts from the version's competency questions", () => {
+    expect(startQuestions({ id: "v3", definition: contractsBundle })).toEqual({
+      source: "competency",
+      questions: [
+        "Which customers are under contract, and which contracts are they signed with?",
+        "What is each customer under contract billed?",
+      ],
+    });
+  });
+
+  it("derives safe questions from a schema without any: counts, then the most linked types' links", () => {
+    expect(
+      startQuestions({
+        id: "v1",
+        format: "ONTOLOGY_FORMAT_FOUNDRY_V1",
+        definition: {
+          entities: [
+            { name: "Invoice" },
+            { name: "Customer" },
+            { name: "Note" },
+          ],
+          relationships: [
+            { name: "billed_to", from: "Invoice", to: "Customer" },
+            { name: "about", from: "Note", to: "Invoice" },
+            { name: "mentions", from: "Note", to: "Customer" },
+            // A link to its own type says nothing about another.
+            { name: "replaces", from: "Invoice", to: "Invoice" },
+            // A link to a type the version lacks is left out.
+            { name: "owes", from: "Invoice", to: "Ghost" },
+          ],
+        },
+      }),
+    ).toEqual({
+      source: "schema",
+      questions: [
+        "How many records of each type does this load hold?",
+        "Which Invoice records have the most Note records linked to them?",
+        "Which Customer records have the most Invoice records linked to them?",
+        "Which Customer records have the most Note records linked to them?",
+      ],
+    });
+  });
+
+  it("counts the most linked type when there is no link, and an agent draft's types without questions", () => {
+    expect(
+      startQuestions({
+        id: "v",
+        format: "ONTOLOGY_FORMAT_AGENT_BUNDLE",
+        definition: {
+          format: "agent_bundle",
+          ontology_toml:
+            'version = "draft"\n\n[types.Customer]\nprops = { id = "string" }\nkey = ["id"]\n',
+        },
+      }),
+    ).toEqual({
+      source: "schema",
+      questions: [
+        "How many records of each type does this load hold?",
+        "How many Customer records are there?",
+      ],
+    });
+  });
+
+  it("has none for a version not read, or one without a type", () => {
+    expect(startQuestions(undefined)).toBe(undefined);
+    expect(startQuestions(null)).toBe(undefined);
+    expect(
+      startQuestions({ id: "v", format: "ONTOLOGY_FORMAT_FOUNDRY_V1" }),
+    ).toBe(undefined);
+  });
+});
+
+describe("gapDraft", () => {
+  const declined = (
+    kind: Parameters<typeof gapDraft>[1]["kind"],
+    gap = "A **signed_by** link from Contract to the Person who signed it.",
+    reason = "No link records who signed it.",
+  ): Parameters<typeof gapDraft>[1] => ({
+    status: "cannot_answer",
+    ...(kind ? { kind } : {}),
+    gap,
+    reason,
+    queries: [],
+    usage: USAGE,
+  });
+
+  it("adds the link a question lacked, named from its gap", () => {
+    expect(
+      gapDraft(" Who signed it? ", declined("undeclared_relation")),
+    ).toEqual({
+      kind: "undeclared_relation",
+      name: "signed_by",
+      label: "Add signed_by to the ontology",
+      goal: "Add the signed_by link to the ontology, so it can answer: “Who signed it?”\nWhat’s missing: A signed_by link from Contract to the Person who signed it.\nWhy it couldn’t: No link records who signed it.",
+    });
+  });
+
+  it("adds a property, named in backticks or not named at all", () => {
+    expect(
+      gapDraft(
+        "Q",
+        declined(
+          "undeclared_property",
+          "The `noticePeriod` of a contract.",
+          "",
+        ),
+      ),
+    ).toEqual({
+      kind: "undeclared_property",
+      name: "noticePeriod",
+      label: "Add noticePeriod to the ontology",
+      goal: "Add the noticePeriod property to the ontology, so it can answer: “Q”\nWhat’s missing: The noticePeriod of a contract.",
+    });
+    // Backticks around words aren't a name.
+    expect(
+      gapDraft(
+        "Q",
+        declined("undeclared_property", "The `notice period` of a contract."),
+      ),
+    ).toMatchObject({
+      label: "Add the missing property to the ontology",
+      goal: expect.stringMatching(/^Add the missing property to the ontology/),
+    });
+    expect(gapDraft("Q", declined("undeclared_relation", "", ""))).toEqual({
+      kind: "undeclared_relation",
+      label: "Add the missing link to the ontology",
+      goal: "Add the missing link to the ontology, so it can answer: “Q”",
+    });
+  });
+
+  it("keeps the goal within Generate's limit", () => {
+    const goal = gapDraft(
+      "x".repeat(5000),
+      declined("undeclared_relation"),
+    )!.goal;
+    expect([...goal]).toHaveLength(2000);
+  });
+
+  it("offers nothing for a gap in the data, or one of unknown kind", () => {
+    for (const kind of [
+      "uncovered",
+      "after_as_of",
+      "absent",
+      undefined,
+    ] as const)
+      expect(gapDraft("Q", declined(kind))).toBe(undefined);
   });
 });

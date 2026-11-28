@@ -1,15 +1,17 @@
-import { readFileSync } from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 import {
   choose,
+  chooseDatabase,
   createdOntology,
   expect,
-  explorer,
+  file,
   finishOntology,
   mock,
+  reviewOntology,
   signIn,
   startOntology,
   test,
+  uploadAndLoadContract,
 } from "./support/mock";
 
 // An ontology's records, by type, beside the Explorer's graph, and the
@@ -22,55 +24,6 @@ import {
 
 const O = "/ontology/ont_acme_contracts",
   X = "/explore/ont_acme_contracts";
-const CONTRACT = readFileSync(
-  new URL("../../mock/fixtures/contract.md", import.meta.url),
-);
-
-async function makeCurrent(page: Page, version: 1 | 3) {
-  await page.goto(`${O}/versions/ver_seed_${version}`);
-  await page.getByRole("button", { name: "Make current" }).click();
-  await page
-    .getByRole("dialog", { name: `Make version ${version} current?` })
-    .getByRole("button", { name: "Make current" })
-    .click();
-  await expect(
-    page.getByText(`Version ${version} is now current.`),
-  ).toBeVisible();
-}
-
-// Uploads the seeded contract (and any other markdown documents), then
-// loads version 3 and waits for the end.
-async function load(page: Page, more: { name: string; text: string }[] = []) {
-  await page.goto("/data");
-  const files = [
-    { name: "contract.md", buffer: CONTRACT },
-    ...more.map((d) => ({ name: d.name, buffer: Buffer.from(d.text) })),
-  ];
-  await explorer(page)
-    .getByLabel("Choose documents")
-    .setInputFiles(files.map((f) => ({ ...f, mimeType: "text/markdown" })));
-  for (const f of files)
-    await expect(
-      page
-        .getByRole("list", { name: "Uploads" })
-        .getByRole("listitem", { name: f.name }),
-    ).toContainText("Uploaded");
-  await makeCurrent(page, 3);
-  await page.goto(O);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Version 3 isn’t loaded yet" })
-    .getByRole("button", { name: "Load data" })
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
-  await expect(page).toHaveURL(/\/loads\/load_/);
-  await expect(
-    page.getByRole("status").filter({ hasText: "Loaded" }).first(),
-  ).toBeVisible({ timeout: 20_000 });
-}
 
 // Where the Explorer's bar sits: its title, the Ontology and Load pickers
 // and the Graph/Records switch.
@@ -91,7 +44,6 @@ async function headerBoxes(page: Page) {
     .evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
   return {
     title: await box(page.getByRole("heading", { level: 1, name: "Explorer" })),
-    ontology: await box(pickerOf("Ontology")),
     picker: await box(picker),
     select: await box(picker.getByRole("combobox")),
     switch: await box(page.getByRole("radiogroup", { name: "View" })),
@@ -119,11 +71,12 @@ test("pages, searches, sorts and filters records, and opens one in the graph", a
       .getByRole("complementary", { name: "Explorer panel" })
       .getByRole("region", { name: "Load" }),
   ).toContainText("Nothing loaded yet");
-  await load(page);
+  await uploadAndLoadContract(page);
 
-  // From the Explorer's graph, the switch opens Records.
+  // From the Explorer's graph (the ontology's Explorer link), the switch
+  // opens Records.
   await page
-    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("complementary", { name: "Ontologies" })
     .getByRole("link", { name: "Explorer" })
     .click();
   const graph = await headerBoxes(page);
@@ -247,6 +200,34 @@ test("pages, searches, sorts and filters records, and opens one in the graph", a
   await page.goto(`${X}/records?type=Customer&field=currency`);
   await expect(page.getByText("1–50 of 64")).toBeVisible();
   await expect(firstRow(page, "Customer")).toContainText("Globex Corporation");
+  // A datetime filter is Helix's DateTime of the instant, however it is
+  // written, to the millisecond.
+  for (const [value, key] of [
+    ["2026-01-05T09:00:00Z", "in_1001"],
+    ["2026-01-05T10:00:00.000%2B01:00", "in_1001"],
+    ["2026-01-06T16:00:00.000Z", "in_1002"],
+    ["2026-01-06%2016:00:00.0009Z", "in_1002"],
+  ]) {
+    await page.goto(
+      `${X}/records?type=Invoice&field=created_at&value=${value}`,
+    );
+    await expect(grid(page, "Invoice").getByRole("row")).toHaveCount(2);
+    await expect(firstRow(page, "Invoice")).toContainText(key!);
+    await expect(page.getByText("1–1 of 1")).toBeVisible();
+  }
+  await page.goto(
+    `${X}/records?type=Invoice&field=created_at&value=2026-01-05`,
+  );
+  await expect(
+    page.getByText(
+      "Enter a date and time, such as 2026-03-14T09:30:00Z (kept to the millisecond).",
+    ),
+  ).toBeVisible();
+  // Sorted by its instant, the first invoice first, the last last.
+  await page.goto(`${X}/records?type=Invoice&sort=created_at`);
+  await expect(firstRow(page, "Invoice")).toContainText("in_1001");
+  await page.goto(`${X}/records?type=Invoice&sort=created_at&dir=desc`);
+  await expect(firstRow(page, "Invoice")).toContainText("in_1065");
   await page.goto(`${X}/records?type=Customer`);
 
   // Open a record: its props, its links by name, and where it comes from.
@@ -328,7 +309,7 @@ test("pages, searches, sorts and filters records, and opens one in the graph", a
 test("names what a load holds by the load's version", async ({ page }) => {
   await mock.configure({ loadStepMs: 200 });
   await signIn(page);
-  await load(page);
+  await uploadAndLoadContract(page);
 
   // Version 3 names customers by their company and invoices by their key.
   await page.goto(X);
@@ -354,7 +335,13 @@ test("names what a load holds by the load's version", async ({ page }) => {
 
   // Making version 1 current changes no load: the load still reads by the
   // version it wrote, in the graph and in Records.
-  await makeCurrent(page, 1);
+  await page.goto(`${O}/versions/ver_seed_1`);
+  await page.getByRole("button", { name: "Make current" }).click();
+  await page
+    .getByRole("dialog", { name: "Make version 1 current?" })
+    .getByRole("button", { name: "Make current" })
+    .click();
+  await expect(page.getByText("Version 1 is now current.")).toBeVisible();
   await page.goto(`${X}?node=${link}`);
   await expect(inspector.locator(".ex-subject-title")).toHaveText("Hooli Inc", {
     timeout: 15_000,
@@ -387,53 +374,32 @@ test("names what a load holds by the load's version", async ({ page }) => {
   await expect(grid(page, "Customer").getByRole("row")).toHaveCount(2);
 });
 
-test("falls back to raw labels with no current version", async ({ page }) => {
+test("says to finish setting up with no current version", async ({ page }) => {
   // A new ontology on the team's own database: no version names anything.
   await signIn(page);
-  await startOntology(page, "Orders");
-  await page.getByRole("radio", { name: "orders in Production" }).check();
+  await startOntology(page);
+  await reviewOntology(page, "Orders");
+  await chooseDatabase(page, "orders in Production");
   await finishOntology(page);
   await createdOntology(page);
   await page
-    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("complementary", { name: "Ontologies" })
     .getByRole("link", { name: "Explorer" })
     .click();
   await page.getByRole("radio", { name: "Records" }).click();
-  // Nothing is loaded: Records says to finish setting it up, and the team's
-  // own data is Other data, whose graph Records opens.
+  // Nothing is loaded: Records says to finish setting it up.
   await expect(
     page.getByRole("main").getByRole("link", { name: "Finish setting up" }),
   ).toBeVisible();
-  await page.goto(`${new URL(page.url()).pathname}?load=other`);
-  await expect(page.getByText("No version is current yet")).toBeVisible();
-  await page.getByRole("link", { name: "Open the graph" }).click();
-  await expect(page).toHaveURL(/\?load=other$/);
-
-  // The graph keeps the explorer's own captions and every property.
-  await expect(
-    page.getByRole("application", {
-      name: "Graph of orders: 7 nodes, 4 edges",
-    }),
-  ).toBeVisible({ timeout: 15_000 });
-  const jump = page.getByRole("combobox", { name: "Jump to a node" });
-  await jump.fill("Grace");
-  await page
-    .getByRole("option", { name: /Grace Hopper/ })
-    .first()
-    .click();
-  await expect(page.locator(".ex-canvas [aria-live=polite]")).toHaveText(
-    "Selected Account: Grace Hopper",
-  );
-  await expect(
-    page.getByRole("complementary", { name: "Inspector" }),
-  ).toContainText("account_id");
 });
 
-test("says when it couldn't read the current version, and reads it again", async ({
+test("says when it couldn't read the load's version, and reads it again", async ({
   page,
 }) => {
   const version =
-    "**/papi/v1/workspaces/ws_acme/foundry/ontologies/ont_acme_contracts/versions/ver_seed_1";
+    "**/papi/v1/workspaces/ws_acme/foundry/ontologies/ont_acme_contracts/versions/ver_seed_3";
+  await signIn(page);
+  await uploadAndLoadContract(page);
   await page.route(version, (route) =>
     route.fulfill({
       status: 503,
@@ -441,18 +407,16 @@ test("says when it couldn't read the current version, and reads it again", async
       body: JSON.stringify({ code: 14, message: "upstream connect error" }),
     }),
   );
-  await signIn(page);
-  // Other data: with nothing loaded, the default reads no version.
-  await page.goto(`${X}/records?load=other`);
+  await page.goto(`${X}/records`);
   // Not "names no types": a failed read says so, and offers Retry.
-  await expect(page.getByText("Couldn’t read the current version")).toBeVisible(
-    { timeout: 10_000 },
-  );
+  await expect(page.getByText("Couldn’t read the load’s version")).toBeVisible({
+    timeout: 10_000,
+  });
   await expect(page.getByText("upstream connect error")).toBeVisible();
   await expect(page.getByText("names no types")).toHaveCount(0);
   await page.unroute(version);
   await page.getByRole("button", { name: "Retry" }).click();
-  await expect(page.getByText("Nothing loaded yet")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Types" })).toBeVisible();
 });
 
 test("says how many more quotes a document has than the drawer shows", async ({
@@ -461,10 +425,10 @@ test("says how many more quotes a document has than the drawer shows", async ({
   await mock.configure({ loadStepMs: 200 });
   await signIn(page);
   // Notes that name Initech five times, over two sections.
-  await load(page, [
-    {
-      name: "notes.md",
-      text: [
+  await uploadAndLoadContract(page, [
+    file(
+      "notes.md",
+      [
         "# Initech call notes",
         "",
         "Initech LLC called on Monday. Initech asked about the renewal.",
@@ -474,7 +438,7 @@ test("says how many more quotes a document has than the drawer shows", async ({
         "Initech agreed to the terms. Initech paid the first invoice.",
         "",
       ].join("\n"),
-    },
+    ),
   ]);
   await page.goto(`${X}/records?type=Customer&q=initech`);
   await firstRow(page, "Customer").click();

@@ -1,14 +1,31 @@
-import { Suspense } from "react";
+import {
+  Suspense,
+  lazy,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Link, useLocation } from "react-router-dom";
-import { Search, Settings, X } from "lucide-react";
-import { SkeletonText, cx } from "../kit";
+import { Bot, Search, Settings, X } from "lucide-react";
+import { SkeletonText, cx, useStoredState } from "../kit";
 import { paths } from "../paths";
-import { useWorkspace, type ShellUser, type ShellWorkspace } from "../ui";
+import {
+  canManage,
+  useWorkspace,
+  type ShellUser,
+  type ShellWorkspace,
+} from "../ui";
 import { AccountMenu } from "../areas/workspace/account-menu";
+import { useWatchedJobs } from "../areas/ontology/use-watched-jobs";
+import { FeedbackButton } from "./feedback";
 import { WorkspaceSwitcher } from "../areas/workspace/switcher";
 import {
   activeSection,
   childActive,
+  footNav,
+  granteeNav,
+  navSection,
   onboardingNav,
   primaryNav,
   sectionSidebars,
@@ -16,7 +33,30 @@ import {
 } from "./nav";
 import { useShell } from "./context";
 import { ChromeBoundary } from "./ErrorBoundary";
-import { ariaShortcut, shortcut } from "./shortcut";
+import {
+  SECTION_MIN_HEIGHT,
+  SECTION_OFFSET_KEY,
+  clampSectionOffset,
+  maxSectionOffset,
+  storedSectionOffset,
+} from "./section-offset";
+import {
+  ariaAssistantShortcut,
+  ariaShortcut,
+  assistantShortcut,
+  shortcut,
+} from "./shortcut";
+
+// The generations and loads this browser started, followed from any page
+// (the Ontology area's), above Feedback: its code loads once there is one.
+// Then, for owners and admins, the nudge to the load with the most cards to
+// decide (the Reviews area's).
+const JobDock = lazy(() =>
+  import("../areas/ontology/job-dock").then((m) => ({ default: m.JobDock })),
+);
+const ReviewNudge = lazy(() =>
+  import("../areas/reviews/nudge").then((m) => ({ default: m.ReviewNudge })),
+);
 
 // Settings sits beside the user in the footer rather than in the section list.
 export function SettingsLink() {
@@ -76,7 +116,7 @@ function NavLinks({
   onNavigate?: () => void;
 }) {
   const { pathname } = useLocation(),
-    section = activeSection(pathname);
+    section = navSection(activeSection(pathname));
   return (
     <ul className="hf-nav-list" aria-label={label}>
       {items.map((n) => {
@@ -116,12 +156,92 @@ function NavLinks({
   );
 }
 
+// What the open section shows under the sections, with the line above it a
+// handle: a pointer, a finger or the keys move it, between right under the
+// sections and what the content keeps (section-offset.ts). What was chosen
+// stays stored while a short window can't give it, so a taller one has it back.
+function SectionSplit({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  const split = useRef<HTMLDivElement>(null),
+    [stored, setStored] = useStoredState(SECTION_OFFSET_KEY, ""),
+    [room, setRoom] = useState(0),
+    [drag, setDrag] = useState<{ y: number; from: number } | null>(null),
+    max = maxSectionOffset(room),
+    offset = clampSectionOffset(storedSectionOffset(stored), room),
+    move = (to: number) => setStored(String(clampSectionOffset(to, room)));
+  // The offset is the split's own top padding, so its height doesn't follow it.
+  useLayoutEffect(() => {
+    const el = split.current!;
+    setRoom(el.clientHeight);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setRoom(el.clientHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div
+      ref={split}
+      className="hf-sidebar-split"
+      style={{ minHeight: SECTION_MIN_HEIGHT, paddingTop: offset }}
+    >
+      <div
+        role="separator"
+        className={cx("hf-sidebar-handle", drag && "is-dragging")}
+        aria-orientation="horizontal"
+        aria-label={`Resize ${label}`}
+        aria-valuemin={0}
+        aria-valuemax={max}
+        aria-valuenow={offset}
+        tabIndex={0}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          setDrag({ y: event.clientY, from: offset });
+        }}
+        onPointerMove={(event) => {
+          if (drag) move(drag.from + event.clientY - drag.y);
+        }}
+        onLostPointerCapture={() => setDrag(null)}
+        onDoubleClick={() => setStored("")}
+        onKeyDown={(event) => {
+          const step = event.shiftKey ? 64 : 16,
+            to =
+              event.key === "ArrowUp"
+                ? offset - step
+                : event.key === "ArrowDown"
+                  ? offset + step
+                  : event.key === "Home"
+                    ? 0
+                    : event.key === "End"
+                      ? max
+                      : null;
+          if (to === null) return;
+          event.preventDefault();
+          move(to);
+        }}
+      />
+      <section className="hf-sidebar-section" aria-label={label}>
+        {children}
+      </section>
+    </div>
+  );
+}
+
 // The sidebar, on every page beside the page (and in a phone's drawer where
 // the open section has no panel: Rail.tsx): the mark and search, the
 // workspace, the sections with their names, what the open section shows
-// under them (Ask's threads), then the account and settings. While the
+// under them (Ask's threads), then the jobs this browser follows, the foot's
+// sections (Connectors), Feedback, the account and settings. While the
 // workspace is onboarding it holds only the mark, the workspace, the way
-// back to the onboarding and the account.
+// back to the onboarding and the account; for a grantee, no search,
+// Connectors or settings, and only Analyst, Dashboards, Ontologies and the
+// Explorer.
 export function Sidebar({
   workspaces,
   current,
@@ -137,9 +257,12 @@ export function Sidebar({
   onSwitch: (id: string) => void;
 }) {
   const shell = useShell(),
-    { onboarding } = useWorkspace(),
-    section = activeSection(useLocation().pathname),
-    extra = onboarding ? undefined : section && sectionSidebars[section];
+    { id, onboarding, grantee, role } = useWorkspace(),
+    watching = useWatchedJobs(id).length > 0,
+    { pathname } = useLocation(),
+    section = activeSection(pathname),
+    open = onboarding ? undefined : section && sectionSidebars[section],
+    extra = open && (!open.shows || open.shows(pathname)) ? open : undefined;
   return (
     <div className="hf-sidebar-inner">
       <div className="hf-brand-row">
@@ -148,7 +271,7 @@ export function Sidebar({
             helix<span>foundry</span>
           </span>
         </Link>
-        {!onboarding && (
+        {!onboarding && !grantee && (
           <button
             type="button"
             className="hf-btn hf-btn--ghost hf-btn--sm hf-btn--icon hf-search-button"
@@ -183,18 +306,14 @@ export function Sidebar({
         className={cx("hf-nav", extra && "has-section")}
       >
         <NavLinks
-          items={onboarding ? onboardingNav : primaryNav}
+          items={onboarding ? onboardingNav : grantee ? granteeNav : primaryNav}
           label="Workspace"
           onNavigate={onClose}
         />
         {!extra && <div className="hf-nav-spacer" />}
       </nav>
       {extra && (
-        <section
-          key={section}
-          className="hf-sidebar-section"
-          aria-label={extra.label}
-        >
+        <SectionSplit key={section} label={extra.label}>
           <ChromeBoundary
             name={extra.label}
             fallback={
@@ -213,11 +332,67 @@ export function Sidebar({
               <extra.component onNavigate={onClose} />
             </Suspense>
           </ChromeBoundary>
-        </section>
+        </SectionSplit>
       )}
+      {watching && (
+        <ChromeBoundary name="Jobs in progress" fallback={null}>
+          <Suspense fallback={null}>
+            <JobDock />
+          </Suspense>
+        </ChromeBoundary>
+      )}
+      {!onboarding && !grantee && canManage(role) && (
+        <ChromeBoundary name="Cards to review" fallback={null}>
+          <Suspense fallback={null}>
+            <ReviewNudge />
+          </Suspense>
+        </ChromeBoundary>
+      )}
+      {!onboarding && !grantee && (
+        <nav aria-label="Data" className="hf-foot-nav">
+          {footNav.map((n) => {
+            const active = navSection(section) === n.id;
+            return (
+              <Link
+                key={n.id}
+                to={n.to}
+                onClick={onClose}
+                className={cx(
+                  "hf-btn hf-btn--ghost hf-btn--sm hf-foot-link",
+                  active && "is-active",
+                )}
+                aria-current={active ? "page" : undefined}
+              >
+                <n.icon size={15} aria-hidden />
+                {n.label}
+              </Link>
+            );
+          })}
+        </nav>
+      )}
+      <FeedbackButton />
       <div className="hf-sidebar-foot">
         <AccountMenu user={user} current={current} collapsed={false} />
-        {!onboarding && <SettingsLink />}
+        {shell.assistant.available && (
+          <button
+            type="button"
+            className={cx(
+              "hf-btn hf-btn--ghost hf-btn--md hf-btn--icon hf-settings-link",
+              shell.assistant.open && "is-active",
+            )}
+            aria-label="Founder"
+            aria-pressed={shell.assistant.open}
+            aria-keyshortcuts={ariaAssistantShortcut}
+            title={`Founder (${assistantShortcut})`}
+            onClick={() => {
+              onClose?.();
+              shell.assistant.toggle("button");
+            }}
+          >
+            <Bot size={17} aria-hidden />
+          </button>
+        )}
+        {!onboarding && !grantee && <SettingsLink />}
       </div>
     </div>
   );

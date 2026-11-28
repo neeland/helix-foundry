@@ -4,7 +4,7 @@
   "description": "One question's request.",
   "type": "object",
   "properties": {
-    "as_of": {
+    "asked_at": {
       "description": "When the question was asked, a date or an RFC 3339 time: the `today` its rules see.",
       "type": "string"
     },
@@ -24,10 +24,10 @@
       "type": "string"
     },
     "focus": {
-      "description": "The entity the user asked it about, if any. It is read before the first step: an\nentity the load holds is the question's first handle, `n1`; one it doesn't hold, or\nthat isn't an entity of the ontology, is said so in the question, which still runs.",
+      "description": "The entity the user asked it about, if any, as a read names one: by its id, its key's\nplain values or a name. It is read before the first step: an entity the load holds is\nthe question's first handle, `n1`; one it doesn't hold, one a key or a name leaves\nambiguous, or one that isn't an entity of the ontology, is said so in the question,\nwhich still runs.",
       "anyOf": [
         {
-          "$ref": "#/$defs/EntityRef"
+          "$ref": "#/$defs/EntityLookup"
         },
         {
           "type": "null"
@@ -52,7 +52,7 @@
     },
     "limits": {
       "description": "Hard caps on the question.",
-      "$ref": "#/$defs/Limits"
+      "$ref": "#/$defs/AskLimits"
     },
     "load": {
       "description": "The load the agent reads: every read is bound to it.",
@@ -85,6 +85,24 @@
     "request_id": {
       "description": "The question's id, the same on every attempt.",
       "type": "string"
+    },
+    "valid_at": {
+      "description": "The time to answer as of, a date (its midnight where the question was asked) or an RFC\n3339 time, not after `asked_at`: entities are read as they were then by valid time,\nhistory and changes as the load had recorded them by then, and documents dated after\nits day are left out (undated ones are read, shown undated). A read that can only show\nthe load as it is now (a query, a search for entities, a Helix read, a rule's proof,\nviolation records, a type's count, the load's overview) isn't offered and is refused.\nAbsent, the question is answered as of now. Refused with a `visibility`, even one that\nholds the whole load: a reader through its sources reads nothing as of a time.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "visibility": {
+      "description": "What the asker holds of the load, when it isn't everything: the question sees the\nversion and the load as those sources fill them, and reads nothing raw or historic.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Visibility"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -101,11 +119,51 @@
     "catalog",
     "question",
     "helix",
-    "as_of",
+    "asked_at",
     "limits",
     "models"
   ],
   "$defs": {
+    "AskLimits": {
+      "description": "Hard caps on one question: its spend, model calls and wall time, as a turn's, and what each\nof its reads of the graph may spend (`read`).",
+      "type": "object",
+      "properties": {
+        "max_steps": {
+          "description": "Model calls.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_usd": {
+          "description": "Spend, in US dollars.",
+          "type": "number",
+          "format": "double"
+        },
+        "max_wall_secs": {
+          "description": "Wall time, in seconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "read": {
+          "description": "What each read of the graph may spend, its wall time at most `max_wall_secs`. Left out,\nthe `Read` call's defaults (5,000 ms and 20,000 matches), which the question's wall time\nstill cuts short.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskReadLimits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_usd",
+        "max_steps",
+        "max_wall_secs"
+      ]
+    },
     "AskModels": {
       "description": "The model a question runs on.",
       "type": "object",
@@ -124,6 +182,27 @@
         "endpoint",
         "ask"
       ]
+    },
+    "AskReadLimits": {
+      "description": "What each read of a question may spend: a tool call's read, and each of the load profile's\nreads (which also end within the profile's own time). A field left out is the `Read` call's\ndefault, and a read's other limits are always the `Read` call's defaults. A read stopped at\none fails, its error naming the field and its value. A `helix_query` read runs inside Helix,\npast these: `helix.timeout_secs` and the question's wall time bound it.",
+      "type": "object",
+      "properties": {
+        "scan_entities": {
+          "description": "Matches a `query` read may read into memory, at any stage, before it is too broad.\nWhat runs inside Helix (a count, a group count or an ungrouped aggregate at the last\nposition of a query with no step through the rules) reads none.",
+          "type": "integer",
+          "format": "uint",
+          "default": 20000,
+          "minimum": 1
+        },
+        "wall_ms": {
+          "description": "Wall time of one read, in milliseconds: its evaluation and its graph requests stop there.\nAt most the question's `max_wall_secs`; each graph request also ends at\n`helix.timeout_secs`.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 5000,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
     },
     "AwsRegion": {
       "description": "An AWS region, such as `us-east-1` or `ap-southeast-2`: its endpoint's host is built from\nit, never typed.",
@@ -187,12 +266,39 @@
         }
       ]
     },
+    "DocumentAccess": {
+      "description": "Which of a load's documents a reader holds.",
+      "oneOf": [
+        {
+          "description": "Every one.",
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "description": "These, by id.",
+          "type": "object",
+          "properties": {
+            "only": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "only"
+          ]
+        }
+      ]
+    },
     "Endpoint": {
       "description": "The endpoint every model of a request is called on.",
       "type": "object",
       "properties": {
         "call_timeout_secs": {
-          "description": "One JSON or text call's attempt, from connecting to its last byte, in seconds. Turns\nare bounded by the request's wall time and an idle watchdog instead.",
+          "description": "One JSON or text call's attempt, from connecting to its last byte, in seconds. Turns\nare bounded by the request's wall time and an idle watchdog instead; an Ask turn, but\non Ollama, is also cut when no real output (keep-alives aside) arrives for a third of\nthe wall time, and tried once more.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1
@@ -219,23 +325,116 @@
         "call_timeout_secs"
       ]
     },
-    "EntityRef": {
-      "description": "One entity of the load.",
+    "EntityLookup": {
+      "description": "An entity: its type and exactly one of its stored `id` (as reads return it), its `key`'s plain values, or a `name`. With `key` or `name` the type may be left out: the entity is then the one any type holds, and a value several entities share is refused, naming them.",
       "type": "object",
       "properties": {
         "id": {
-          "description": "Its identity in the load: the key's encoding for a keyed type, the normalized name for\na named one.",
+          "description": "Its stored id, as reads return it: a named type's normalized name, a keyed type's key encoding (each value tagged by its type, such as `sapp.example.com` for the string `app.example.com`). For a key's plain value use `key`.",
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/KeyValues"
+        },
+        "name": {
+          "description": "A name in any spelling: a named type's name, or one of a keyed type's names.",
           "type": "string"
         },
         "type": {
-          "description": "Its type.",
+          "description": "The type.",
           "type": "string"
         }
       },
       "additionalProperties": false,
+      "oneOf": [
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "key"
+                ]
+              },
+              {
+                "required": [
+                  "name"
+                ]
+              }
+            ]
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "id"
+            ]
+          },
+          "required": [
+            "key"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "id"
+            ]
+          },
+          "required": [
+            "name"
+          ]
+        }
+      ]
+    },
+    "HeldRows": {
+      "description": "Some rows of one source a reader holds: those whose row key's `field` is one of the items.\n\nA row is told by its key as the load stored it, the mapping's `row_key` fields' key texts\nescaped and joined by `|` (a nested mapping's after its parent's and a `/`), so nothing a\nload writes changes for it. The component at `field`'s place in the `row_key` of the mapping\nthat read the row (of its root mapping, for a nested one: the source's row its records come\nfrom) is held when it is one of `values`, each read as the field is read (trimmed), or starts\nwith one of `prefixes`, as given. A mapping whose `row_key` doesn't name `field`, or names\nnone, holds none of the source's rows, and neither does a key of another shape. The\n`row_key` read is the request's `mappings_toml`'s, the load's own version's, which wrote\nevery row of the load.\n\nIn JSON, `{\"source\", \"field\", \"values\": [...]}` or `{\"source\", \"field\", \"prefixes\": [...]}`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "The row-key field that tells a row's item, as a mapping's `row_key` names it: a row is\nheld by the component of its key at that field's place (for a nested mapping, in its\nroot mapping's part of the key). A mapping of the source whose `row_key` lacks it holds\nnone of its rows.",
+          "type": "string"
+        },
+        "prefixes": {
+          "description": "Rows whose field starts with one of these, as given, each ending with the separator\nthat ends the item (`C1:`); never empty text, which would hold every row. Empty: none.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "source": {
+          "description": "The source, by the id mappings read it by; not in `sources`, and named once among\n`rows`.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Rows whose field is one of these, each trimmed and read as the field is before it is\ncompared. Empty: none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "values"
+          ]
+        },
+        {
+          "required": [
+            "prefixes"
+          ]
+        }
+      ],
       "required": [
-        "type",
-        "id"
+        "source",
+        "field"
       ]
     },
     "HelixTarget": {
@@ -290,33 +489,25 @@
         "answer"
       ]
     },
-    "Limits": {
-      "description": "Hard caps on one turn.",
-      "type": "object",
-      "properties": {
-        "max_steps": {
-          "description": "Model calls.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
+    "KeyValues": {
+      "description": "A key's plain values: the value, or an object of each key property's value.",
+      "anyOf": [
+        {
+          "type": [
+            "string",
+            "integer"
+          ]
         },
-        "max_usd": {
-          "description": "Spend, in US dollars.",
-          "type": "number",
-          "format": "double"
-        },
-        "max_wall_secs": {
-          "description": "Wall time, in seconds.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "minProperties": 1
         }
-      },
-      "additionalProperties": false,
-      "required": [
-        "max_usd",
-        "max_steps",
-        "max_wall_secs"
       ]
     },
     "LoadId": {
@@ -592,6 +783,76 @@
       "required": [
         "input",
         "output"
+      ]
+    },
+    "Visibility": {
+      "description": "What a reader holds of a load, as whoever serves it works out from its grants.",
+      "type": "object",
+      "properties": {
+        "documents": {
+          "description": "The load's documents it holds.",
+          "$ref": "#/$defs/DocumentAccess",
+          "default": "all"
+        },
+        "enrichment": {
+          "description": "Whether it holds People enrichment's profiles.",
+          "type": "boolean",
+          "default": false
+        },
+        "rows": {
+          "description": "The tables it holds only some rows of, each told by a field of their row key\n([`HeldRows`]). A source is held whole (`sources`) or by its rows, never both, and is\nnamed here once.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HeldRows"
+          }
+        },
+        "sets": {
+          "description": "The document sets it holds a document of: a route that reads only other sets reads\nnothing it holds.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "sources": {
+          "description": "The tables and table files it holds, by the ids mappings read them by.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "withheld": {
+          "description": "Properties someone decided from documents it doesn't hold.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/WithheldProp"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WithheldProp": {
+      "description": "A property a reader doesn't see at all.",
+      "type": "object",
+      "properties": {
+        "prop": {
+          "description": "The property.",
+          "type": "string"
+        },
+        "type": {
+          "description": "The type.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "prop"
       ]
     }
   }

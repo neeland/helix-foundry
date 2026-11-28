@@ -4,6 +4,7 @@ import type {
 } from "../../../shared/wfe";
 import { LOCAL } from "../../../shared/deployment";
 import { ApiError, api } from "../../api";
+import { isRecord } from "../../../shared/json";
 
 // Runs v3 dynamic read queries against an ontology's database with the
 // user's session, through the control plane's query broker (WFE POST
@@ -42,6 +43,59 @@ export interface DynamicQueryRequest {
   query: Record<string, JsonValue>;
   parameters?: Record<string, JsonValue>;
   parameter_types?: Record<string, JsonValue>;
+}
+
+/** A node of a read's query tree: a step, a predicate or a value. */
+export type Ast = { [key: string]: JsonValue };
+/** One named query of a read; `returned: false` keeps it out of the answer
+ *  (a variable the later ones read). */
+export type ReadEntry = { name: string; root: Ast; returned?: boolean };
+/**
+ * A parameter's type as `parameter_types` declares it: the families the
+ * site's reads send. Helix checks the value against it, and makes a
+ * `date_time` (RFC 3339 text) its DateTime, to the millisecond: an untyped
+ * string never equals a DateTime.
+ */
+export type ReadParamType =
+  | "string"
+  | "i64"
+  | "f64"
+  | "bool"
+  | "date_time"
+  | { array: "string" | "i64" };
+/** A parameter: its value and its type, which the request carries apart. */
+export type ReadParam = { value: JsonValue; type: ReadParamType };
+
+/**
+ * The read `name` (as the database's logs call it): its entries in order,
+ * answered under their names, and their parameters.
+ *
+ * @example
+ * readRequest("count", [{ name: "n", root: { count: { input: x } } }]);
+ */
+export function readRequest(
+  name: string,
+  entries: ReadEntry[],
+  params: Record<string, ReadParam> = {},
+): DynamicQueryRequest {
+  return {
+    request_type: "read",
+    query_name: name,
+    query: {
+      read: {
+        entries: entries.map((e) => ({
+          query: { name: e.name, root: e.root },
+        })),
+        returns: entries.filter((e) => e.returned !== false).map((e) => e.name),
+      },
+    },
+    parameters: Object.fromEntries(
+      Object.entries(params).map(([k, p]) => [k, p.value]),
+    ),
+    parameter_types: Object.fromEntries(
+      Object.entries(params).map(([k, p]) => [k, p.type]),
+    ),
+  };
 }
 
 export type DatabaseQueryFailureKind =
@@ -88,8 +142,6 @@ type FailureFields = {
   message: string;
   /** The database said whether a retry is safe, when it said. */
   retryable?: boolean;
-  /** A write's outcome is unknown. Never set: reads only. */
-  outcomeUnknown?: boolean;
   /** The decoded error body, for "show details". */
   body?: unknown;
   elapsedMs: number;
@@ -103,6 +155,13 @@ export type DatabaseQueryFailure =
       /** How long to wait before reading it again: startingRetryMs. */
       retryInMs: number;
     });
+
+/** A read that failed, with the transport's description. */
+export class ReadFailed extends Error {
+  constructor(readonly failure: DatabaseQueryFailure) {
+    super(failure.message);
+  }
+}
 
 export type DatabaseQueryResult =
   | {
@@ -173,10 +232,6 @@ export function decodeResponseJson(responseJson: string): string {
 }
 
 // ============ Response parsing ============
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 // An integer literal in value position with at least 16 digits: every
 // integer beyond Number.MAX_SAFE_INTEGER has one. Floats are excluded.
@@ -290,7 +345,7 @@ const MESSAGES = {
   databaseInternal:
     "The database hit an internal error. Try again, and contact support if it keeps happening.",
   starting:
-    "Helix is still starting this new database, which can take a few minutes. Try again shortly.",
+    "Your new database is starting, which may take a few minutes. Try again shortly.",
 } as const;
 
 function failure(
@@ -623,6 +678,38 @@ export function startingOr(
     retryInMs: startingRetryMs(now - Date.parse(createdAt || "")),
   };
 }
+
+/**
+ * What the WFE's refusal of a typed read (.../loads/{id}:read) says of the
+ * database, when it says anything: its queries are paused, or, within a new
+ * database's window, the reader couldn't read it (503: the gateway's
+ * rate_limit_unavailable reaches the WFE only as a failed read). Null for
+ * anything else, which keeps the WFE's own words.
+ *
+ * @example
+ * typedReadFailure(new ApiError("queries are paused: the workspace has no active plan", 400), undefined, 0)?.kind; // "disabled"
+ * typedReadFailure(new ApiError("the graph reader failed; try again", 503), undefined, 0); // null
+ */
+export function typedReadFailure(
+  e: ApiError,
+  createdAt: string | null | undefined,
+  now: number,
+): DatabaseQueryFailure | null {
+  const f = outerFailure(e, 0);
+  if (f.kind === "disabled") return f;
+  return e.status === 503 && mayBeStarting(createdAt, now)
+    ? {
+        ...f,
+        kind: "starting",
+        message: MESSAGES.starting,
+        retryInMs: startingRetryMs(now - Date.parse(createdAt || "")),
+      }
+    : null;
+}
+
+/** Whether the WFE refused a typed read for now: every read slot is taken. */
+export const readsBusy = (e: ApiError) =>
+  e.status === 429 && !isSizeMessage(e.message);
 
 const isAbortError = (e: unknown) =>
   typeof e === "object" &&

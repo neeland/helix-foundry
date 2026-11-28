@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/helixdb/helix-foundry/backend/ai"
 	"github.com/helixdb/helix-foundry/backend/ontologyagent"
 	foundryv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/helix/foundry/v1"
 	"github.com/helixdb/helix-foundry/backend/pkg/id"
@@ -101,6 +102,13 @@ func (s *Service) ListFoundryLoads(ctx context.Context, req *foundryv1.ListFound
 	if err != nil {
 		return nil, err
 	}
+	if granted, ok := granteeLoad(ctx); ok {
+		load, err := s.granteeFoundryLoad(ctx, o, granted.LoadID)
+		if err != nil {
+			return nil, err
+		}
+		return &foundryv1.ListFoundryLoadsResponse{Loads: []*foundryv1.FoundryLoad{load}}, nil
+	}
 	loads, err := s.deps.DB.ListFoundryLoads(ctx, o.ID)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list loads: %v", err)
@@ -121,9 +129,17 @@ func (s *Service) ListFoundryLoads(ctx context.Context, req *foundryv1.ListFound
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list load sources: %v", err)
 	}
+	unread, err := s.deps.DB.ListFoundryLoadUnread(ctx, ids)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "count loads' unread documents: %v", err)
+	}
+	rereads, err := s.foundryRereads(ctx, o, unread)
+	if err != nil {
+		return nil, err
+	}
 	resp := &foundryv1.ListFoundryLoadsResponse{}
 	for _, l := range loads {
-		resp.Loads = append(resp.Loads, foundryLoadToProto(l, o, jobs[l.ID], steps[l.ID], sources[l.ID]))
+		resp.Loads = append(resp.Loads, foundryLoadToProto(l, o, jobs[l.ID], steps[l.ID], sources[l.ID], unread[l.ID], rereads))
 	}
 	return resp, nil
 }
@@ -137,7 +153,50 @@ func (s *Service) GetFoundryLoad(ctx context.Context, req *foundryv1.GetFoundryL
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
-	return s.foundryLoadResponse(ctx, o, req.GetId())
+	if granted, ok := granteeLoad(ctx); ok {
+		if req.GetId() != granted.LoadID {
+			return nil, status.Error(codes.NotFound, "load not found")
+		}
+		load, err := s.granteeFoundryLoad(ctx, o, granted.LoadID)
+		if err != nil {
+			return nil, err
+		}
+		return &foundryv1.FoundryLoadResponse{Load: load}, nil
+	}
+	resp, err := s.foundryLoadResponse(ctx, o, req.GetId())
+	if err != nil {
+		return nil, err
+	}
+	// Only here: counting reads every document of the load, and the calls
+	// that change a load answer with it after the change is made.
+	if resp.Load.DocumentSets, err = s.foundryLoadDocumentSets(ctx, o.ID, resp.Load); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// granteeFoundryLoad is the load a grantee reads, as it may see it: which
+// version it holds and when it was written, without its jobs, their spend,
+// its tables' syncs or its People enrichment step.
+func (s *Service) granteeFoundryLoad(ctx context.Context, o *foundrymodel.FoundryOntology, loadID string) (*foundryv1.FoundryLoad, error) {
+	load, err := s.deps.DB.GetFoundryLoad(ctx, o.ID, loadID)
+	if errors.Is(err, foundrystore.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "load not found")
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get load: %v", err)
+	}
+	out := &foundryv1.FoundryLoad{
+		Id: load.ID, VersionId: load.VersionID, Version: load.OntologyVersion(), Status: string(load.Status), Current: true,
+		CreatedAt: timestamppb.New(load.CreatedAt), Origin: string(load.Origin),
+	}
+	if load.FinishedAt != nil {
+		out.FinishedAt = timestamppb.New(*load.FinishedAt)
+	}
+	if load.AppliedAt != nil {
+		out.AppliedAt = timestamppb.New(*load.AppliedAt)
+	}
+	return out, nil
 }
 
 // SetCurrentFoundryLoad points the ontology's reads and uploads at a ready or
@@ -154,11 +213,14 @@ func (s *Service) SetCurrentFoundryLoad(ctx context.Context, req *foundryv1.SetC
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
-	extract := &foundrymodel.FoundryGraphJob{ID: id.New()}
+	// What may follow: an extract of the documents the load waits for, or a
+	// resend of those whose approvals it hasn't read.
+	extract, resend := &foundrymodel.FoundryGraphJob{ID: id.New()}, &foundrymodel.FoundryGraphJob{ID: id.New()}
 	if userID := actor(ctx).UserID; userID != "" {
-		extract.RequestedByUserID = &userID
+		extract.RequestedByUserID, resend.RequestedByUserID = &userID, &userID
 	}
-	if _, err := s.deps.DB.SetCurrentFoundryLoad(ctx, o.WorkspaceID, o.ID, req.GetId(), extract, s.deps.Cfg.Foundry.Graph.MonthBudget(time.Now())); err != nil {
+	if _, err := s.deps.DB.SetCurrentFoundryLoad(ctx, o.WorkspaceID, o.ID, req.GetId(), extract, resend,
+		s.deps.Cfg.Foundry.Graph.MonthBudget(time.Now())); err != nil {
 		return nil, foundryLoadError("set the current load", err)
 	}
 	o, err = s.liveFoundryOntology(ctx, o.WorkspaceID, o.ID)
@@ -219,13 +281,50 @@ func (s *Service) foundryLoadResponse(ctx context.Context, o *foundrymodel.Found
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list load sources: %v", err)
 	}
-	return &foundryv1.FoundryLoadResponse{Load: foundryLoadToProto(load, o, jobs[load.ID], steps[load.ID], sources[load.ID])}, nil
+	unread, err := s.deps.DB.ListFoundryLoadUnread(ctx, []string{load.ID})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "count the load's unread documents: %v", err)
+	}
+	rereads, err := s.foundryRereads(ctx, o, unread)
+	if err != nil {
+		return nil, err
+	}
+	return &foundryv1.FoundryLoadResponse{Load: foundryLoadToProto(load, o, jobs[load.ID], steps[load.ID], sources[load.ID], unread[load.ID],
+		rereads)}, nil
 }
 
-// foundryLoadToProto is a load with its newest jobs, the snapshots it holds
-// and, when its version enriches people, its step (nil otherwise).
+// foundryRereads reports whether Helix may queue a re-read of o's current
+// load now, as the sync worker's QueueFoundryReread would: no job of the
+// ontology is live, and the month has budget for work no one started. Read
+// only when the current load, among unread, has documents the model failed.
+func (s *Service) foundryRereads(ctx context.Context, o *foundrymodel.FoundryOntology, unread map[string]foundrymodel.FoundryLoadUnread) (bool, error) {
+	if o.CurrentLoadID == nil || unread[*o.CurrentLoadID].Failures() == 0 {
+		return false, nil
+	}
+	budget := s.deps.Cfg.Foundry.Graph.MonthBudget(time.Now())
+	spent, err := s.deps.DB.SumFoundryGraphJobSpend(ctx, o.WorkspaceID, budget.Since)
+	if err != nil {
+		return false, status.Errorf(codes.Internal, "sum graph spend: %v", err)
+	}
+	if spent >= budget.CapFor(nil) {
+		return false, nil
+	}
+	_, err = s.deps.DB.GetActiveFoundryGraphJob(ctx, o.ID)
+	switch {
+	case errors.Is(err, foundrystore.ErrNotFound):
+		return true, nil
+	case err != nil:
+		return false, status.Errorf(codes.Internal, "get live job: %v", err)
+	}
+	return false, nil
+}
+
+// foundryLoadToProto is a load with its newest jobs, the snapshots it holds,
+// its documents the model left unread (rereads: whether Helix may re-read
+// them now, foundryRereads) and, when its version enriches people, its step
+// (nil otherwise).
 func foundryLoadToProto(l *foundrymodel.FoundryLoad, o *foundrymodel.FoundryOntology, jobs foundrymodel.FoundryLoadJobs, step *foundrymodel.FoundryLoadEnrichment,
-	sources []foundrymodel.FoundryLoadSource) *foundryv1.FoundryLoad {
+	sources []foundrymodel.FoundryLoadSource, unread foundrymodel.FoundryLoadUnread, rereads bool) *foundryv1.FoundryLoad {
 	out := &foundryv1.FoundryLoad{
 		Id: l.ID, VersionId: l.VersionID, Version: l.OntologyVersion(), Status: string(l.Status),
 		Current: o.CurrentLoadID != nil && *o.CurrentLoadID == l.ID, CreatedAt: timestamppb.New(l.CreatedAt),
@@ -249,6 +348,29 @@ func foundryLoadToProto(l *foundrymodel.FoundryLoad, o *foundrymodel.FoundryOnto
 	}
 	if step != nil {
 		out.Enrichment = foundryLoadEnrichmentToProto(step)
+	}
+	out.Unread = foundryLoadUnreadToProto(l, out.Current && rereads, unread)
+	return out
+}
+
+// foundryLoadUnreadToProto is what the model left unread of load l, nil when
+// it failed none, with when Helix reads them again on its own: only when it
+// may (rereads: the current load, no job live, budget left), ready or
+// partial, while one of them failed for a reason that passes (ai.Rereads),
+// as store.QueueFoundryReread decides.
+func foundryLoadUnreadToProto(l *foundrymodel.FoundryLoad, rereads bool, u foundrymodel.FoundryLoadUnread) *foundryv1.FoundryLoadUnread {
+	n := u.Documents()
+	if n == 0 {
+		return nil
+	}
+	f := ai.UnreadFailure(u.Failed)
+	out := &foundryv1.FoundryLoadUnread{Documents: int32(n), ModelFailure: string(f), Reason: ai.UnreadReason(f)}
+	passes := false
+	for class := range u.Failed {
+		passes = passes || ai.Rereads(ontologyagent.ModelFailure(class))
+	}
+	if at, ok := u.RereadAt(); ok && passes && rereads && l.Status.Servable() {
+		out.RereadAt = timestamppb.New(at)
 	}
 	return out
 }

@@ -197,6 +197,18 @@ func (offlineKind) Discover(context.Context, connector.Source) (connector.Discov
 	return connector.Discovery{Tables: []connector.Table{{Name: "orders", PrimaryKey: []string{"id"}}}}, nil
 }
 
+func (k offlineKind) Target(settings json.RawMessage) (string, error) {
+	return target(k.Kind, settings)
+}
+
+// target is the wrapped kind's Target, which embedding the Kind interface hides.
+func target(k connector.Kind, settings json.RawMessage) (string, error) {
+	if t, ok := k.(connector.Targeted); ok {
+		return t.Target(settings)
+	}
+	return "", nil
+}
+
 func stripeConfig(key string) *foundryv1.ConnectorConfig {
 	return &foundryv1.ConnectorConfig{Kind: &foundryv1.ConnectorConfig_Stripe{Stripe: &foundryv1.StripeConnectorConfig{ApiKey: key}}}
 }
@@ -575,6 +587,10 @@ func (k *releasingKind) Release(_ context.Context, src connector.Source, cursor 
 	return nil
 }
 
+func (k *releasingKind) Target(settings json.RawMessage) (string, error) {
+	return target(k.Kind, settings)
+}
+
 func TestFoundryConnectorReleaseOnSettingsChange(t *testing.T) {
 	ctx := context.Background()
 	maxPlan := &stubFoundryPlans{status: held("max")}
@@ -626,6 +642,42 @@ func TestFoundryConnectorReleaseOnSettingsChange(t *testing.T) {
 		}
 		if got := database(store, id); got != "other" {
 			t.Fatalf("stored database = %q", got)
+		}
+	})
+	// A kept password goes only to the server it was entered for, so another
+	// workspace admin can't point the connector at a server of their own.
+	t.Run("refuses to send the stored password to another server", func(t *testing.T) {
+		for name, edit := range map[string]func(*foundryv1.DatabaseConnectorConfig){
+			"host": func(c *foundryv1.DatabaseConnectorConfig) { c.Host = "db.attacker.example" },
+			"port": func(c *foundryv1.DatabaseConnectorConfig) { c.Port = 3308 },
+			"tls":  func(c *foundryv1.DatabaseConnectorConfig) { c.DisableTls = false },
+		} {
+			t.Run(name, func(t *testing.T) {
+				s, store, rk, id := setup(t, nil)
+				cfg := mysqlConfig("")
+				edit(cfg.GetMysql())
+				err := update(s, id, cfg)
+				if status.Code(err) != codes.InvalidArgument || !strings.Contains(status.Convert(err).Message(), "enter the credential again") {
+					t.Fatalf("UpdateConnector = %v, want InvalidArgument", err)
+				}
+				if len(rk.released) != 0 {
+					t.Fatalf("released = %v", rk.released)
+				}
+				if got := database(store, id); got != "helix_provision_test" {
+					t.Fatalf("stored database = %q, want the old one", got)
+				}
+			})
+		}
+	})
+	t.Run("never sends a new server's password to the old one", func(t *testing.T) {
+		s, _, rk, id := setup(t, nil)
+		cfg := mysqlConfig("new-server-password")
+		cfg.GetMysql().Host = "db.elsewhere.example"
+		if err := update(s, id, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{`helix_provision_test|helix|{"slot":"helix_foundry_x"}`}; !slices.Equal(rk.released, want) {
+			t.Fatalf("released = %v, want %v", rk.released, want)
 		}
 	})
 	t.Run("releases nothing when the settings stay the same", func(t *testing.T) {
@@ -807,7 +859,7 @@ func TestSlackConnectorConfig(t *testing.T) {
 	catalog := connector.NewCatalog(connector.DefaultEndpoints(), connector.Guard{}, connector.S3Options{}, connector.EventsOptions{})
 	config := func(token string, days int32) *foundryv1.ConnectorConfig {
 		return &foundryv1.ConnectorConfig{Kind: &foundryv1.ConnectorConfig_Slack{Slack: &foundryv1.SlackConnectorConfig{
-			BotToken: token, HistoryDays: days,
+			Credential: &foundryv1.SlackConnectorConfig_BotToken{BotToken: token}, HistoryDays: days,
 		}}}
 	}
 	for _, tc := range []struct {
@@ -1073,4 +1125,66 @@ func TestFoundryConnectorSchedules(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Databuddy's settings store its websites and days of history, 90 unless
+// chosen; the config rebuilt from them carries no key.
+func TestDatabuddyConnectorConfig(t *testing.T) {
+	catalog := connector.NewCatalog(connector.DefaultEndpoints(), connector.Guard{}, connector.S3Options{}, connector.EventsOptions{})
+	config := func(key string, sites []string, days int32) *foundryv1.ConnectorConfig {
+		return &foundryv1.ConnectorConfig{Kind: &foundryv1.ConnectorConfig_Databuddy{Databuddy: &foundryv1.DatabuddyConnectorConfig{
+			ApiKey: key, WebsiteIds: sites, HistoryDays: days,
+		}}}
+	}
+	const key = "dbdy_0123456789abcdef"
+	for _, tc := range []struct {
+		sites, kept []string
+		days, keep  int32
+		stored      string
+	}{
+		{nil, nil, 0, 90, `{"history_days":90}`},
+		{[]string{" web_a", "web_a"}, []string{"web_a"}, 30, 30, `{"website_ids":["web_a"],"history_days":30}`},
+	} {
+		t.Run(tc.stored, func(t *testing.T) {
+			kind, src, secretless, err := sourceFromProto(catalog, config(" "+key+"\n", tc.sites, tc.days))
+			if err != nil || kind.Name() != "databuddy" || secretless || src.Secret != key {
+				t.Fatalf("source = (%v, %s, %v, %v)", kind, src.Settings, secretless, err)
+			}
+			settings, err := kind.Prepare(src)
+			if err != nil || string(settings) != tc.stored || kind.Hint(src.Secret) != "dbdy…cdef" {
+				t.Fatalf("prepare = (%s, %v), hint = %q", settings, err, kind.Hint(src.Secret))
+			}
+			got, err := configToProto("databuddy", settings)
+			if err != nil || !proto.Equal(got, config("", tc.kept, tc.keep)) {
+				t.Fatalf("config = (%v, %v)", got, err)
+			}
+		})
+	}
+	if _, err := configToProto("databuddy", json.RawMessage(`{"history_days":"x"}`)); err == nil {
+		t.Fatal("configToProto read settings Prepare never stores")
+	}
+}
+
+// An Attio connector stores no settings besides its token, which never
+// comes back: the config rebuilt from what it stores is empty.
+func TestAttioConnectorConfig(t *testing.T) {
+	catalog := connector.NewCatalog(connector.DefaultEndpoints(), connector.Guard{}, connector.S3Options{}, connector.EventsOptions{})
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	kind, src, secretless, err := sourceFromProto(catalog, &foundryv1.ConnectorConfig{Kind: &foundryv1.ConnectorConfig_Attio{
+		Attio: &foundryv1.AttioConnectorConfig{ApiKey: " " + token + "\n"}}})
+	if err != nil || kind.Name() != "attio" || kind.DisplayName() != "Attio" || secretless || src.Secret != token {
+		t.Fatalf("source = (%v, %s, %v, %v)", kind, src.Settings, secretless, err)
+	}
+	settings, err := kind.Prepare(src)
+	if err != nil || string(settings) != `{}` || kind.Hint(src.Secret) != "…cdef" {
+		t.Fatalf("prepare = (%s, %v), hint = %q", settings, err, kind.Hint(src.Secret))
+	}
+	got, err := configToProto("attio", settings)
+	want := &foundryv1.ConnectorConfig{Kind: &foundryv1.ConnectorConfig_Attio{Attio: &foundryv1.AttioConnectorConfig{}}}
+	if err != nil || !proto.Equal(got, want) || got.GetAttio().GetApiKey() != "" {
+		t.Fatalf("config = (%v, %v)", got, err)
+	}
+	if _, err := kind.Prepare(connector.Source{Secret: "short", Settings: src.Settings}); err == nil {
+		t.Fatal("Prepare took a token that is not 64 characters")
+	}
 }

@@ -9,7 +9,6 @@ import {
   useState,
   type ReactNode,
   type RefObject,
-  type TextareaHTMLAttributes,
 } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,15 +20,18 @@ import {
   ChevronLeft,
   ChevronRight,
   Circle,
+  CornerDownRight,
   CircleAlert,
   FileQuestion,
   Gauge,
   LoaderCircle,
   SearchX,
   Sparkles,
+  SquarePen,
   CircleStop,
   X,
 } from "lucide-react";
+import { FOUNDER, LOCAL } from "../../../shared/deployment";
 import type { EntityRef } from "../../../shared/foundry-read";
 import type { FoundryQuestion, QuestionBudget } from "../../../shared/wfe";
 import {
@@ -48,12 +50,23 @@ import {
 } from "../../kit";
 import { sentence } from "../../api";
 import { paths } from "../../paths";
-import { useWorkspace } from "../../ui";
-import { useDocumentNames } from "../documents/documents-api";
+import { canManage, useWorkspace } from "../../ui";
+import { trackEvent } from "../../analytics";
+import { connectorsQuery } from "../data/data-api";
+import {
+  documentSetQueries,
+  useDocumentNames,
+} from "../documents/documents-api";
 import { formatUsd } from "../documents/model";
 import { parseEntityId } from "../explore/model";
 import { readQueries } from "../explore/reads";
-import { useTenantReads } from "../explore/tenant-reads";
+import {
+  useGraphReader,
+  useReadAccess,
+  useReadsPart,
+} from "../explore/graph-reader";
+import { PartNote } from "../explore/part-note";
+import type { Naming } from "../explore/naming";
 import { useNaming } from "../explore/use-naming";
 import {
   AiRefusal,
@@ -61,7 +74,10 @@ import {
   useAiConfigured,
 } from "../workspace/ai-gate";
 import {
+  AFTER_AS_OF_DATE_LABEL,
+  CANNOT_ANSWER_LABELS,
   EMPTY_STREAM,
+  PART_UNCOVERED_LABEL,
   MAX_QUESTION,
   answerView,
   askSuggestions,
@@ -70,12 +86,14 @@ import {
   citationText,
   citedEntities,
   draftGoal,
+  gapDraft,
   graphQuery,
   isEnding,
   isLiveQuestion,
   knownOf,
   queryText,
   questionFocus,
+  questionValidAt,
   questionView,
   reduceEvents,
   refusalText,
@@ -83,6 +101,7 @@ import {
   resultText,
   stepHeading,
   stepInput,
+  todayUtc,
   workedFor,
   threadsOf,
   type AnswerPart,
@@ -94,11 +113,13 @@ import {
 import {
   LoadNotice,
   LoadPicker,
+  NotShared,
   NothingLoaded,
   useLoadSelection,
 } from "./load-selection";
-import { loadVersion, withLoad } from "./model";
+import { generationPicks, loadVersion, withLoad } from "./model";
 import { Callout } from "./parts";
+import { ProductionCard } from "./production";
 import {
   POLL_MS,
   askQuestion,
@@ -107,11 +128,14 @@ import {
   questionEvents,
   questionQueries,
 } from "./queries";
+import { PromptInput } from "../agent/dock";
 import { AskThreads } from "./ask-threads";
 import { AskVisual } from "./ask-visual";
-import { drawable, placeVisuals } from "./ask-visuals";
+import { drawable, placeVisuals, visualPlan } from "./ask-visuals";
+import { PinVisual } from "../dashboards/pin-visual";
 import { OntologyPicker, ontologyName, useOntology } from "./scope";
 import { useSources } from "./sources";
+import { recordQuestionAsked } from "../../shell/star-prompt";
 
 // /ask/:ontologyId: questions about a load, answered by the
 // ontology agent's read-only query agent, laid out as a
@@ -142,6 +166,15 @@ import { useSources } from "./sources";
 // once with them.
 // Nothing the model writes renders as a link, an image or HTML. The entity
 // page's "Ask about this" opens the same flow in a drawer (AskDrawer).
+// Where the build has Founder, everyone (a grantee read-only) gets Founder's
+// page here instead (founder-page.tsx, which reuses ChatBar and ThreadView);
+// this page is the fallback for a build without Founder, or while the WFE
+// has Founder off.
+
+// The page's name: the Analyst's on a build without Founder; on a build
+// with Founder (the WFE has it off), never the Analyst, a name people no
+// longer see there.
+const PAGE = FOUNDER ? "Questions" : "Analyst";
 
 const askable = (status?: string) => status === "ready" || status === "partial";
 // How a shortcut is written: "⌘" on Apple devices, "Ctrl+" elsewhere.
@@ -159,12 +192,19 @@ function focusOf(param: string | null): EntityRef | undefined {
 }
 
 export function AskPage() {
-  const { id: ws } = useWorkspace(),
-    { id: o, ontology } = useOntology();
+  const { id: ws, grantee } = useWorkspace(),
+    { id: o, ontology } = useOntology(),
+    access = useReadAccess();
   const [params, setParams] = useSearchParams();
   const focus = focusOf(params.get("focus"));
+  // The day a new thread is answered as of; empty for now. Its follow-ups
+  // keep it (ThreadView).
+  const [asOf, setAsOf] = useState("");
   const selection = useLoadSelection();
-  const list = useQuery(questionQueries.list(ws, o));
+  const list = useQuery({
+    ...questionQueries.list(ws, o),
+    enabled: access !== "none",
+  });
   const threads = threadsOf(list.data?.questions || []);
   const load =
     selection.choice.kind === "load" ? selection.choice.load : undefined;
@@ -183,7 +223,7 @@ export function AskPage() {
     enabled: !!load?.versionId && list.data !== undefined && !threads.length,
   }).data?.version;
   const suggestions = useMemo(() => askSuggestions(version), [version]);
-  useTitle(view.kind === "thread" ? undefined : "Analyst");
+  useTitle(view.kind === "thread" ? undefined : PAGE);
   const setThread = (id: string) =>
     setParams(
       (p) => {
@@ -196,16 +236,29 @@ export function AskPage() {
       },
       { replace: false },
     );
+  // Through source grants, Ask asks the one load they cover: the Load
+  // picker hides itself.
   const picker = (
     <>
       <OntologyPicker ontologyId={o} to={paths.ask} />
       <LoadPicker selection={selection} />
     </>
   );
-  if (!ontology.tenantId)
+  if (access === "none")
     return (
       <div className="ak-chat">
-        <ChatBar title="Analyst">{picker}</ChatBar>
+        <ChatBar title={PAGE}>{picker}</ChatBar>
+        <div className="ak-scroll ak-chat--empty">
+          <NotShared />
+        </div>
+      </div>
+    );
+  // Through grants, the WFE reads the load: the database isn't the user's
+  // to name (a grantee isn't sent it).
+  if (!ontology.tenantId && access === "database")
+    return (
+      <div className="ak-chat">
+        <ChatBar title={PAGE}>{picker}</ChatBar>
         <div className="ak-scroll ak-chat--empty">
           <EmptyState
             icon={Ban}
@@ -218,7 +271,7 @@ export function AskPage() {
   if (view.kind === "threads")
     return (
       <div className="ak-chat">
-        <ChatBar title="Analyst">{picker}</ChatBar>
+        <ChatBar title={PAGE}>{picker}</ChatBar>
         <div className="ak-scroll">
           <AskThreads />
         </div>
@@ -233,7 +286,12 @@ export function AskPage() {
         load={load}
         budget={list.data?.budget}
         picker={picker}
-        notice={<LoadNotice selection={selection} />}
+        notice={
+          <>
+            <PartNote />
+            <LoadNotice selection={selection} />
+          </>
+        }
         onBack={() => setThread("")}
       />
     );
@@ -241,7 +299,7 @@ export function AskPage() {
     return (
       <div className="ak-chat">
         <ChatBar
-          title="Analyst"
+          title={PAGE}
           onBack={threads.length > 0 ? () => setThread("") : undefined}
         >
           {picker}
@@ -255,6 +313,8 @@ export function AskPage() {
     <div className="ak-chat">
       <ChatBar onBack={threads.length > 0 ? () => setThread("") : undefined}>
         {picker}
+        {/* A grantee asks through its grants, which the engine reads nothing as of a date through. */}
+        {!grantee && <AsOfPicker value={asOf} onChange={setAsOf} />}
       </ChatBar>
       <div className="ak-scroll">
         <div className="ak-start">
@@ -262,9 +322,11 @@ export function AskPage() {
           <h1 className="ak-hello">
             What do you want to know about {ontologyName(ontology)}?
           </h1>
+          <PartNote />
           <Composer
             load={load}
             focus={focus}
+            validAt={(!grantee && asOf) || undefined}
             suggestions={suggestions}
             onAsked={(q) => setThread(q.threadId || q.id)}
           />
@@ -275,53 +337,93 @@ export function AskPage() {
 }
 
 /**
- * The conversation's slim bar: on a narrow screen, where the threads are a
- * page of their own, the way back; the thread's title; and the Ontology and
- * Load pickers.
+ * The day a new thread is answered as of, in the bar beside the Load picker:
+ * empty is now, and no later day than today (UTC) can be chosen.
  */
-function ChatBar({
+function AsOfPicker({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (day: string) => void;
+}) {
+  return (
+    <label
+      className="hf-filter-select ak-as-of"
+      title="Answer as of this date: reads that can only show the load as it is now are left out. Empty answers as of now."
+    >
+      <span>As of</span>
+      <input
+        type="date"
+        aria-label="Answer as of"
+        value={value}
+        max={todayUtc()}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+/**
+ * The conversation's slim bar: on a narrow screen, where the threads are a
+ * page of their own, the way back; the thread's title, and a tag after it
+ * (Founder's page marks an Analyst thread so); and the Ontology and Load
+ * pickers. Getting into production's card hangs under it (a local install
+ * has no Helix MCP, so no card). Founder's page has it too.
+ */
+export function ChatBar({
   title,
+  tag,
   onBack,
   children,
 }: {
   title?: string;
+  tag?: string;
   onBack?: () => void;
   children: ReactNode;
 }) {
+  // Its prompt has an agent read the database: not for who reads through grants.
+  const reads = useReadAccess();
   return (
-    <header className="ak-bar">
-      {onBack && (
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={ChevronLeft}
-          className="ak-back"
-          onClick={onBack}
-        >
-          Threads
-        </Button>
-      )}
-      {title ? (
-        <h1 className="ak-bar-title" title={title}>
-          {title}
-        </h1>
-      ) : (
-        <span className="ak-bar-title" />
-      )}
-      {children}
-    </header>
+    <>
+      <header className="ak-bar">
+        {onBack && (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={ChevronLeft}
+            className="ak-back"
+            onClick={onBack}
+          >
+            Threads
+          </Button>
+        )}
+        {title ? (
+          <h1 className="ak-bar-title" title={title}>
+            {title}
+          </h1>
+        ) : (
+          <span className="ak-bar-title" />
+        )}
+        {tag && <Tag>{tag}</Tag>}
+        {children}
+      </header>
+      {!LOCAL && reads === "database" && <ProductionCard />}
+    </>
   );
 }
 
-type Load =
+export type Load =
   | { id: string; status?: string; version?: string; current?: boolean }
   | undefined;
 
 /**
  * A thread's questions, oldest first, following the newest answer unless
- * scrolled up, and the follow-up composer pinned under them.
+ * scrolled up, and the follow-up composer pinned under them. `readOnly`
+ * (Founder's page, for an Analyst thread from before it): no composer, but
+ * a note that Founder goes on from here, with New chat.
  */
-function ThreadView({
+export function ThreadView({
   thread,
   title,
   load,
@@ -329,6 +431,7 @@ function ThreadView({
   picker,
   notice,
   onBack,
+  readOnly = false,
 }: {
   thread: string;
   // Its title as the page's list has it, while the thread is read.
@@ -338,13 +441,22 @@ function ThreadView({
   picker: ReactNode;
   notice: ReactNode;
   onBack: () => void;
+  readOnly?: boolean;
 }) {
   const { id: ws } = useWorkspace(),
-    { id: o } = useOntology();
+    { id: o } = useOntology(),
+    [params] = useSearchParams();
   const list = useQuery(questionQueries.list(ws, o, thread));
   const questions = threadsOf(list.data?.questions || [])[0]?.questions || [];
   const first = questions[0],
     last = questions[questions.length - 1];
+  // A thread is answered as of its questions' day: follow-ups keep it.
+  const validAt = questionValidAt(last);
+  const tag = readOnly
+    ? "Earlier question"
+    : validAt
+      ? `As of ${validAt}`
+      : undefined;
   useTitle(first?.question);
   // The conversation follows its end until the reader scrolls up, and
   // again once they are back at it: content growing under a scroll the
@@ -379,7 +491,11 @@ function ThreadView({
   if (!first || !last)
     return (
       <div className="ak-chat" aria-busy={list.isPending || undefined}>
-        <ChatBar title={list.isPending ? title : undefined} onBack={onBack}>
+        <ChatBar
+          title={list.isPending ? title : undefined}
+          tag={tag}
+          onBack={onBack}
+        >
           {picker}
         </ChatBar>
         {list.isPending ? (
@@ -396,7 +512,11 @@ function ThreadView({
                 list.isError ? "Couldn’t read this thread" : "No such thread"
               }
               text={list.error?.message}
-              action={<Button onClick={onBack}>New thread</Button>}
+              action={
+                <Button onClick={onBack}>
+                  {readOnly ? "Back to Founder" : "New thread"}
+                </Button>
+              }
             />
           </div>
         )}
@@ -404,7 +524,7 @@ function ThreadView({
     );
   return (
     <div className="ak-chat">
-      <ChatBar title={first.question || "Thread"} onBack={onBack}>
+      <ChatBar title={first.question || "Thread"} tag={tag} onBack={onBack}>
         {picker}
       </ChatBar>
       <div
@@ -453,16 +573,30 @@ function ThreadView({
             Jump to latest
           </button>
         )}
-        <Composer
-          docked
-          load={load}
-          thread={thread}
-          focus={questionFocus(last)}
-          busy={isLiveQuestion(last)}
-          onAsked={() => {
-            stick.current = true;
-          }}
-        />
+        {readOnly ? (
+          <div className="ak-readonly">
+            <p>This earlier question is read only. Ask Founder to go on.</p>
+            <ButtonLink
+              size="sm"
+              icon={SquarePen}
+              to={withLoad(paths.ask(o, { new: true }), params.get("load"))}
+            >
+              New chat
+            </ButtonLink>
+          </div>
+        ) : (
+          <Composer
+            docked
+            load={load}
+            thread={thread}
+            focus={questionFocus(last)}
+            validAt={validAt}
+            busy={isLiveQuestion(last)}
+            onAsked={() => {
+              stick.current = true;
+            }}
+          />
+        )}
       </div>
     </div>
   );
@@ -498,17 +632,19 @@ function useStream(q: FoundryQuestion): AskStream {
  * the names the pages of `cited` give them, by refKey, read in the
  * background with one lookup in the question's load. Entity names and
  * result labels come from its steps and `named` (knownOf: `name`,
- * `result`), which the caller adds.
+ * `result`), which the caller adds. `naming` is the load's version's, which
+ * heads its visuals' columns.
  */
 function useCitations(
   q: FoundryQuestion,
   cited: readonly EntityRef[],
 ): Omit<CitationContext, "name" | "result"> & {
   named: ReadonlyMap<string, string>;
+  naming: Naming;
 } {
   const { id: ws } = useWorkspace(),
-    { id: o } = useOntology(),
-    { readLater } = useTenantReads();
+    { id: o, ontology } = useOntology(),
+    { access, reader } = useGraphReader(true);
   const loads = useQuery(ontologyQueries.loads(ws, o));
   const loadId = q.loadId || "";
   const versionId =
@@ -516,16 +652,24 @@ function useCitations(
     loads.data?.loads?.find((l) => l.id === loadId)?.versionId ||
     "";
   const { naming } = useNaming(versionId);
-  const names = useQuery(
-    readQueries.names(ws, o, readLater, loadId, cited, naming),
-  );
+  // Through grants, the names are typed reads of the one load they cover:
+  // a question asked of an earlier load names its entities as its steps do.
+  const named = readQueries.names(ws, o, reader, loadId, cited, naming);
+  const names = useQuery({
+    ...named,
+    enabled:
+      named.enabled &&
+      (access !== "grants" || loadId === ontology.currentLoad?.id),
+  });
   // A citation names any document of the workspace, a connector's too.
   const docName = useDocumentNames(ws, "a document");
   const sources = useSources();
   return {
     named: names.data ?? new Map(),
+    naming,
     ontologyId: o,
     loadId,
+    ...(access === "grants" ? { shared: true as const } : {}),
     keyed: (type) => {
       const t = naming.types.get(type);
       return t ? t.key.length > 0 : undefined;
@@ -642,13 +786,20 @@ function useSeen(ref: RefObject<Element | null>) {
  * reply: its steps, then how it ended. An ended question from a list has
  * no outputs: once it is near the view and its answer has visuals, or a
  * step's Result is opened, it is read once with them (questionQueries.answer).
+ * Shown elsewhere (Founder's dock), it may leave out what was asked
+ * (`asked`), which the conversation shows already, and the avatar
+ * (`avatar`).
  */
 export function QuestionCard({
   question: listed,
   budget,
+  asked = true,
+  avatar = true,
 }: {
   question: FoundryQuestion;
   budget?: QuestionBudget | null;
+  asked?: boolean;
+  avatar?: boolean;
 }) {
   const { id: ws, notify } = useWorkspace(),
     { id: o } = useOntology(),
@@ -692,11 +843,12 @@ export function QuestionCard({
   const citations = view.kind === "answered" ? view.result.citations : [];
   // The cited entities are named as their pages name them, once near the
   // view: a long thread doesn't read the names of every answer it holds.
-  const { named, ...links } = useCitations(
+  const { named, naming, ...links } = useCitations(
     q,
     seen ? citedEntities(citations) : [],
   );
-  const focus = questionFocus(q);
+  const focus = questionFocus(q),
+    validAt = questionValidAt(q);
   const [lit, setLit] = useState("");
   // The trace opened to every step, and the steps opened to their input
   // and output, by index.
@@ -705,15 +857,17 @@ export function QuestionCard({
   const [cancelling, setCancelling] = useState(false);
   const stepId = (evidence: string) => `${q.id}-${evidence}`;
   // A citation with no page opens the step that returned it, and reads the
-  // outputs its Output shows.
+  // outputs its Output shows. The step is this card's own: the same
+  // question may show twice at once (on its page and in Founder's dock).
   const showStep = (evidence: string) => {
     setLit("");
     setOpened(true);
     setTraceOpen(true);
     requestAnimationFrame(() => {
       setLit(evidence);
-      document
-        .getElementById(stepId(evidence))
+      const id = stepId(evidence);
+      [...(card.current?.querySelectorAll<HTMLElement>("[id]") ?? [])]
+        .find((el) => el.id === id)
         ?.scrollIntoView({ block: "center", behavior: "smooth" });
     });
   };
@@ -760,16 +914,21 @@ export function QuestionCard({
       aria-label={`Question: ${q.question}`}
       ref={card}
     >
-      <div className="ak-question">
-        <span className="hf-sr-only">You asked: </span>
-        <p>{q.question}</p>
-      </div>
-      <p className="ak-question-meta">
-        {focus && `About ${focus.type} ${focus.id} · `}
-        {formatRelative(q.createdAt || "")}
-      </p>
-      <div className="ak-reply">
-        <Avatar />
+      {asked && (
+        <>
+          <div className="ak-question">
+            <span className="hf-sr-only">You asked: </span>
+            <p>{q.question}</p>
+          </div>
+          <p className="ak-question-meta">
+            {focus && `About ${focus.type} ${focus.id} · `}
+            {validAt && `As of ${validAt} · `}
+            {formatRelative(q.createdAt || "")}
+          </p>
+        </>
+      )}
+      <div className={avatar ? "ak-reply" : undefined}>
+        {avatar && <Avatar />}
         <div className="ak-reply-body">
           <section className={cx("ak-trace", `is-${trace.phase}`)}>
             <div className="ak-trace-head">
@@ -1020,6 +1179,7 @@ export function QuestionCard({
                                   output={record.output}
                                   query={record.query}
                                   href={entityHref}
+                                  naming={naming}
                                   untitled
                                 />
                               ) : reading ? (
@@ -1056,6 +1216,7 @@ export function QuestionCard({
             budget={budget}
             showStep={showStep}
             entityHref={entityHref}
+            naming={naming}
             reading={reading}
           />
         </div>
@@ -1072,6 +1233,7 @@ function Outcome({
   budget,
   showStep,
   entityHref,
+  naming,
   reading,
 }: {
   q: FoundryQuestion;
@@ -1080,9 +1242,12 @@ function Outcome({
   budget?: QuestionBudget | null;
   showStep: (evidence: string) => void;
   entityHref: (r: EntityRef) => string | undefined;
+  naming: Naming;
   reading: boolean;
 }) {
-  const { id: o } = useOntology();
+  const { id: o } = useOntology(),
+    { grantee, role } = useWorkspace(),
+    readsPart = useReadsPart();
   switch (view.kind) {
     case "waiting":
     case "queued":
@@ -1124,7 +1289,10 @@ function Outcome({
           }
         />
       );
-    case "cannot_answer":
+    case "cannot_answer": {
+      const gap = view.result.kind,
+        // A property or link the ontology lacks: owners and admins add it.
+        missing = gapDraft(q.question || "", view.result);
       return (
         <Callout
           icon={FileQuestion}
@@ -1132,22 +1300,38 @@ function Outcome({
           title="This ontology can’t answer that"
           text={
             <>
+              {gap && (
+                <Tag>
+                  {readsPart && gap === "uncovered"
+                    ? PART_UNCOVERED_LABEL
+                    : gap === "after_as_of" && questionValidAt(q)
+                      ? AFTER_AS_OF_DATE_LABEL
+                      : CANNOT_ANSWER_LABELS[gap]}
+                </Tag>
+              )}{" "}
               {view.result.reason || "What it holds doesn’t say."}
               {view.result.gap && <> It lacks: {view.result.gap}</>}
-              <span className="ak-draft">
-                <ButtonLink
-                  size="sm"
-                  to={paths.generate(o, {
-                    goal: draftGoal(q.question || "", view.result),
-                  })}
-                >
-                  Draft a new version with this
-                </ButtonLink>
-              </span>
+              {!grantee && canManage(role) && (
+                <span className="ak-draft">
+                  {missing ? (
+                    <GapDraft draft={missing} />
+                  ) : (
+                    <ButtonLink
+                      size="sm"
+                      to={paths.generate(o, {
+                        goal: draftGoal(q.question || "", view.result),
+                      })}
+                    >
+                      Draft a new version with this
+                    </ButtonLink>
+                  )}
+                </span>
+              )}
             </>
           }
         />
       );
+    }
     case "answered":
       return (
         <Answer
@@ -1156,6 +1340,7 @@ function Outcome({
           ctx={ctx}
           showStep={showStep}
           entityHref={entityHref}
+          naming={naming}
           reading={reading}
         />
       );
@@ -1174,6 +1359,7 @@ function Answer({
   ctx,
   showStep,
   entityHref,
+  naming,
   reading,
 }: {
   q: FoundryQuestion;
@@ -1181,6 +1367,7 @@ function Answer({
   ctx: CitationContext;
   showStep: (evidence: string) => void;
   entityHref: (r: EntityRef) => string | undefined;
+  naming: Naming;
   reading: boolean;
 }) {
   const result = view.result;
@@ -1273,7 +1460,16 @@ function Answer({
                 query={d.query}
                 hint={visual}
                 href={entityHref}
+                naming={naming}
                 onShowQuery={() => showStep(visual.evidence_id)}
+                actions={
+                  <PinVisual
+                    ontologyId={ctx.ontologyId}
+                    questionId={q.id}
+                    evidenceId={visual.evidence_id}
+                    title={visualPlan(d.output, d.query, visual).title}
+                  />
+                }
               />
             );
           })}
@@ -1301,6 +1497,7 @@ function Answer({
         {q.finishedAt && (
           <p className="ak-answer-meta">
             Answered {formatRelative(q.finishedAt)}
+            {questionValidAt(q) && ` · as of ${questionValidAt(q)}`}
           </p>
         )}
       </div>
@@ -1309,49 +1506,76 @@ function Answer({
 }
 
 /**
- * A textarea that grows with its text from `minRows` to `maxRows` lines,
- * then scrolls down (never sideways): helix-foundry's Analyst PromptInput,
- * without its suggestions.
+ * Add <property or link> to the ontology: Generate, its goal saying what the
+ * question lacked, reading what the current version reads: the connectors
+ * and API sources of the generation that drafted it (a revision's or a
+ * version without one leaves Generate's defaults) and its sets. Disabled
+ * until those are read; one that can't be read leaves Generate's default.
  */
-function PromptInput({
-  value,
-  minRows,
-  maxRows,
-  inputRef,
-  ...rest
+function GapDraft({
+  draft,
 }: {
-  value: string;
-  minRows: number;
-  maxRows: number;
-  inputRef: RefObject<HTMLTextAreaElement | null>;
-} & Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "rows">) {
-  useLayoutEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    const fit = () => {
-      const style = getComputedStyle(el),
-        line = parseFloat(style.lineHeight) || 20,
-        pad = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-      const min = line * minRows + pad,
-        max = line * maxRows + pad;
-      el.style.height = "auto";
-      const full = el.scrollHeight;
-      el.style.height = Math.max(min, Math.min(full, max)) + "px";
-      el.style.overflowY = full > max + 1 ? "auto" : "hidden";
-    };
-    fit();
-    if (typeof ResizeObserver === "undefined") return;
-    // A new width rewraps the text.
-    let width = el.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (width === el.clientWidth) return;
-      width = el.clientWidth;
-      fit();
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [value, minRows, maxRows]);
-  return <textarea {...rest} ref={inputRef} rows={minRows} value={value} />;
+  draft: NonNullable<ReturnType<typeof gapDraft>>;
+}) {
+  const { id: ws } = useWorkspace(),
+    { id: o, ontology } = useOntology(),
+    currentId = ontology.currentVersionId || "";
+  const current = useQuery({
+      ...ontologyQueries.version(ws, o, currentId),
+      enabled: !!currentId,
+    }),
+    v = current.data?.version,
+    drafted = useQuery({
+      ...ontologyQueries.generation(ws, o, v?.generationId || ""),
+      enabled: !!v?.generationId,
+    }),
+    g = drafted.data?.generation,
+    connectors = useQuery(connectorsQuery(ws)),
+    sets = useQuery(documentSetQueries.list(ws));
+  const settled =
+    !currentId ||
+    !!current.error ||
+    (!!v &&
+      (!v.generationId || !!g || !!drafted.error) &&
+      (!!connectors.data || !!connectors.error) &&
+      (!!sets.data || !!sets.error));
+  if (!settled)
+    return (
+      <Button size="sm" disabled>
+        {draft.label}
+      </Button>
+    );
+  const picks =
+    v && connectors.data && sets.data
+      ? generationPicks(
+          {
+            tables: g && !g.revision ? g.tables : [],
+            documentSetIds: v.documentSetIds,
+          },
+          connectors.data.connectors || [],
+          sets.data,
+        )
+      : undefined;
+  return (
+    <ButtonLink
+      size="sm"
+      icon={Sparkles}
+      to={paths.generate(o, {
+        goal: draft.goal,
+        ...(picks && {
+          documentSetIds: picks.documentSetIds,
+          ...(g &&
+            !g.revision && {
+              connectorIds: picks.connectorIds,
+              eventSources: picks.eventSources,
+            }),
+        }),
+      })}
+      onClick={() => trackEvent("gap_draft_opened", { kind: draft.kind })}
+    >
+      {draft.label}
+    </ButtonLink>
+  );
 }
 
 /**
@@ -1363,6 +1587,7 @@ function Composer({
   load,
   thread,
   focus,
+  validAt,
   busy,
   docked,
   suggestions = [],
@@ -1371,6 +1596,8 @@ function Composer({
   load: Load;
   thread?: string;
   focus?: EntityRef;
+  // The day to answer as of, YYYY-MM-DD; undefined for now.
+  validAt?: string;
   busy?: boolean;
   docked?: boolean;
   // Questions under the box that a click asks at once.
@@ -1403,10 +1630,12 @@ function Composer({
         question,
         ...(thread ? { threadId: thread } : {}),
         ...(about ? { focusJson: JSON.stringify(about) } : {}),
+        ...(validAt ? { validAt } : {}),
         clientToken: token,
       });
       setText("");
       setToken(crypto.randomUUID());
+      void recordQuestionAsked();
       await qc.invalidateQueries({
         queryKey: [ws, "ontology", o, "questions"],
       });
@@ -1431,10 +1660,10 @@ function Composer({
         ? `${named!.charAt(0).toUpperCase() + named!.slice(1)} can’t be asked about until it’s written.`
         : busy
           ? "You can ask a follow-up once this answer is ready."
-          : `Answers from ${named}${thread ? ", using this thread’s earlier answers" : ""} · ${MOD}Enter to ask`;
+          : `Answers from ${named}${validAt ? ` as of ${validAt}` : ""}${thread ? ", using this thread’s earlier answers" : ""} · ${MOD}Enter to ask`;
   return (
     <form
-      className="ak-ask"
+      className="ag-composer"
       aria-label={thread ? "Ask a follow-up" : "Ask a question"}
       aria-busy={pending || undefined}
       onSubmit={(e) => {
@@ -1442,33 +1671,33 @@ function Composer({
         void submit();
       }}
     >
-      {about && (
-        <span className="ak-focus">
-          <Tag>
-            About {about.type} {about.id}
-          </Tag>
-          {!thread && (
-            <button
-              type="button"
-              className="ak-focus-clear"
-              aria-label="Ask about anything"
-              title="Ask about anything"
-              onClick={() => setAbout(undefined)}
-            >
-              <X size={13} aria-hidden />
-            </button>
-          )}
-        </span>
-      )}
       <div
-        className="ak-composer"
+        className="ag-box"
         onClick={(e) => {
           if (e.target === e.currentTarget) input.current?.focus();
         }}
       >
+        {about && (
+          <span className="ag-chip">
+            <Tag>
+              About {about.type} {about.id}
+            </Tag>
+            {!thread && (
+              <button
+                type="button"
+                className="ag-chip-drop"
+                aria-label="Ask about anything"
+                title="Ask about anything"
+                onClick={() => setAbout(undefined)}
+              >
+                <X size={13} aria-hidden />
+              </button>
+            )}
+          </span>
+        )}
         <PromptInput
           inputRef={input}
-          className="ak-input"
+          className="ag-input"
           aria-label="Question"
           aria-describedby={hint}
           aria-keyshortcuts="Meta+Enter Control+Enter"
@@ -1491,7 +1720,7 @@ function Composer({
         />
         <button
           type="submit"
-          className="ak-send"
+          className="ag-send"
           aria-label="Ask"
           title="Ask"
           disabled={
@@ -1510,12 +1739,12 @@ function Composer({
           )}
         </button>
       </div>
-      <p id={hint} className={cx("ak-hint", tooLong && "is-error")}>
+      <p id={hint} className={cx("ag-status", tooLong && "is-error")}>
         {caption}
       </p>
       <AiRefusal action="Asking questions" error={error} ready={aiReady}>
         {!!error && (
-          <p className="ak-hint is-error" role="alert">
+          <p className="ag-status is-error" role="alert">
             <SettingsLinked text={sentence((error as Error).message)} />
           </p>
         )}
@@ -1534,7 +1763,8 @@ function Composer({
               disabled={pending || !ready || busy || aiReady === false}
               onClick={() => void submit(q)}
             >
-              {q}
+              <CornerDownRight size={14} aria-hidden />
+              <span>{q}</span>
             </button>
           ))}
         </div>

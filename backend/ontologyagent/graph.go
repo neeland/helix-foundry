@@ -2,11 +2,14 @@ package ontologyagent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/helixdb/helix-foundry/backend/document"
 	"github.com/helixdb/helix-foundry/backend/store/model"
+	"github.com/helixdb/helix-foundry/backend/transcript"
 )
 
 // graph.go is the agent's graph-build contract (schema/ingest_*.json,
@@ -76,9 +79,10 @@ const (
 // what model.FoundryDocument.TextKey holds. Markdown and MDX are markdown,
 // MDX with its code blanked to the same length (document.BlankMDX), so its
 // sections and marks fall on the original's bytes; plain text, and the text
-// a PDF's read stored (its pages split by form feeds), are plain_text. The
-// engine has no PDF type and needs none. False for a type that is not read
-// as text.
+// a PDF's read stored (its pages split by form feeds), are plain_text, as is
+// a WebVTT transcript, as its turns (transcript.Text): its sections and
+// marks fall on those, which the load stores. The engine has no PDF or
+// WebVTT type and needs none. False for a type that is not read as text.
 func StageText(mediaType model.FoundryMediaType, text []byte) (MediaType, string, []byte, bool) {
 	switch mediaType {
 	case model.FoundryMediaMarkdown:
@@ -87,6 +91,8 @@ func StageText(mediaType model.FoundryMediaType, text []byte) (MediaType, string
 		return MediaMarkdown, ".md", document.BlankMDX(text), true
 	case model.FoundryMediaPlainText, model.FoundryMediaPDF:
 		return MediaPlainText, ".txt", text, true
+	case model.FoundryMediaVTT:
+		return MediaPlainText, ".txt", transcript.Text(text), true
 	}
 	return "", "", nil, false
 }
@@ -109,6 +115,15 @@ type ExtractDocument struct {
 	// request it finds in any of them and pays only for the rest, so a route
 	// edit re-pays only the calls it changes. Never nil.
 	Artifacts []string `json:"artifacts"`
+	// Fill are links of the request's AskedApart to fill a document the load
+	// holds with (contract 4.33.0): its saved work replays with them asked
+	// apart, and what they state is written as a later transaction of the
+	// document. A "filled" event says what came of it (FilledEvent).
+	Fill []string `json:"fill,omitempty"`
+	// FillSpellings are the spellings of the suggestion whose reviews the
+	// fill takes (its finding's): a review of another relationship in the
+	// same words stays. Sent with Fill, and only with it.
+	FillSpellings []string `json:"fill_spellings,omitempty"`
 }
 
 // ExtractLimits are the hard caps on one Extract.
@@ -135,7 +150,8 @@ type ExtractRequest struct {
 	DryRun       bool              `json:"dry_run"`
 	Documents    []ExtractDocument `json:"documents"`
 	Limits       ExtractLimits     `json:"limits"`
-	// Decisions are ontology-wide overrides for this request (at most 10,000).
+	// Decisions are ontology-wide overrides for this request: at most
+	// 10,000 of each kind and 50,000 in all (model.FoundryExtractKindDecisionsMax).
 	Decisions []ExtractDecision `json:"decisions,omitempty"`
 	// Models are the extraction's models, resolved for the workspace; the
 	// key goes in the call's metadata.
@@ -143,24 +159,157 @@ type ExtractRequest struct {
 	// Remove are documents to take out of the load before Documents are
 	// extracted; one the load doesn't hold is nothing to remove.
 	Remove []string `json:"remove,omitempty"`
+	// Fold moves the load in place from the version its marker records to
+	// OntologyVersion first, when the change only adds (contract 4.33.0): it
+	// takes no Documents and no Remove, and a "fold" event says what came of
+	// it (FoldEvent).
+	Fold *ExtractFold `json:"fold,omitempty"`
+	// AskedApart are the links a load gained by moves in place along its
+	// version's chain (FoundryAskedApart): every other call leaves them out,
+	// so the documents loaded before replay, and new text is asked them in a
+	// pass of their own (contract 4.33.0).
+	AskedApart []string `json:"asked_apart,omitempty"`
 }
+
+// ExtractFold is the version a load moves from in place (ExtractRequest.Fold).
+type ExtractFold struct {
+	FromVersion      string `json:"from_version"`
+	FromOntologyTOML string `json:"from_ontology_toml"`
+	FromMappingsTOML string `json:"from_mappings_toml"`
+}
+
+// FoldEvent is an Extract's "fold" event: what came of moving the load in
+// place. Outcome.Kind is moved (LinksAdded), not_additive (Why) or
+// marker_elsewhere (Version, the version the load's marker records).
+type FoldEvent struct {
+	Outcome struct {
+		Kind       string                 `json:"kind"`
+		LinksAdded []string               `json:"links_added"`
+		Why        []model.FoundryFoldWhy `json:"why"`
+		Version    string                 `json:"version"`
+	} `json:"outcome"`
+}
+
+// FilledEvent is an Extract's "filled" event, just before the document's
+// "document" event (contract 4.33.0): what came of filling it with links its
+// commit wasn't asked. Facts, Held and ReviewsTaken are what the document
+// states of them, the same however often it is sent, so a caller counts them
+// once per owed document: a fill sent again after its transaction landed (a
+// retry whose first answer was lost) is "landed" (contract 4.35.0), writes
+// nothing, and carries the reviews that transaction took. A document with no
+// such event needed a call the budget refused, or its run stopped before its
+// fill: it stays owed.
+type FilledEvent struct {
+	DocID   string   `json:"doc_id"`
+	Links   []string `json:"links"`
+	Outcome struct {
+		Kind   string `json:"kind"`
+		Reason string `json:"reason"`
+	} `json:"outcome"`
+	Facts        int64 `json:"facts"`
+	Held         int64 `json:"held"`
+	ReviewsTaken int64 `json:"reviews_taken"`
+}
+
+// The kinds of FilledEvent's outcome, and its refusal reasons.
+const (
+	FillWritten     = "written"
+	FillLanded      = "landed"
+	FillNothing     = "nothing"
+	FillNative      = "native"
+	FillRefused     = "refused"
+	FillNotReplayed = "not_replayed"
+)
+
+// DecodeFilledEvent reads a "filled" event, refusing one with no document
+// or an outcome it doesn't know.
+func DecodeFilledEvent(data []byte) (FilledEvent, error) {
+	var e FilledEvent
+	if err := json.Unmarshal(data, &e); err != nil {
+		return e, fmt.Errorf("read filled event: %w", err)
+	}
+	switch {
+	case e.DocID == "":
+		return e, errors.New("a filled event names no document")
+	case e.Outcome.Kind == FillRefused && e.Outcome.Reason == "":
+		return e, errors.New("a refused fill gives no reason")
+	case !slices.Contains([]string{FillWritten, FillLanded, FillNothing, FillNative, FillRefused}, e.Outcome.Kind):
+		return e, fmt.Errorf("a filled event has outcome %q", e.Outcome.Kind)
+	case e.Facts < 0 || e.Held < 0 || e.ReviewsTaken < 0:
+		return e, errors.New("a filled event counts less than nothing")
+	}
+	return e, nil
+}
+
+// The kinds of FoldEvent's outcome.
+const (
+	FoldMoved           = "moved"
+	FoldNotAdditive     = "not_additive"
+	FoldMarkerElsewhere = "marker_elsewhere"
+)
+
+// AliasDecision is the wire kind of an alias (contract 4.22.0): a name of a
+// type that a person linked to an entity, by a resolve decision of one
+// document, carried to every document of the load. The worker derives one
+// from each such resolve as it sends an Extract; no store keeps one, and
+// model.FoundryReviewDecision.Validate refuses the kind, so none can be.
+const AliasDecision model.FoundryReviewDecisionKind = "alias"
 
 // ExtractDecision is one settled review, internally tagged by kind.
 // Resolve's entity_key is explicitly null for "not in data"; prop's value
-// preserves its JSON scalar, including null. Every decision names itself by
-// its id and when it was settled, which the contract takes both or neither
-// of: the version of a value a prop decision overwrites keeps them. Who
-// decided never leaves the BFF.
+// preserves its JSON scalar, including null. A release names one review, by
+// its document, claim and place, and nothing else. Every decision names itself by its id and when it
+// was settled, which the contract takes both or neither of: the version of a
+// value a prop decision overwrites keeps them. Who decided never leaves the
+// BFF.
 type ExtractDecision struct {
-	Kind       model.FoundryReviewDecisionKind `json:"kind"`
-	Type       string                          `json:"type"`
-	DocID      string                          `json:"doc_id,omitempty"`
-	NormName   string                          `json:"norm_name,omitempty"`
-	EntityKey  *string                         `json:"entity_key"`
-	Prop       string                          `json:"prop,omitempty"`
-	Value      json.RawMessage                 `json:"value,omitempty"`
-	DecisionID string                          `json:"decision_id"`
-	DecidedAt  time.Time                       `json:"decided_at"`
+	Kind      model.FoundryReviewDecisionKind `json:"kind"`
+	Type      string                          `json:"type"`
+	DocID     string                          `json:"doc_id,omitempty"`
+	NormName  string                          `json:"norm_name,omitempty"`
+	EntityKey *string                         `json:"entity_key"`
+	Prop      string                          `json:"prop,omitempty"`
+	Value     json.RawMessage                 `json:"value,omitempty"`
+	ClaimKey  string                          `json:"claim_key,omitempty"`
+	Section   uint32                          `json:"section,omitempty"`
+	Start     uint32                          `json:"start,omitempty"`
+	End       uint32                          `json:"end,omitempty"`
+	// StatementHash binds a release to what the person read.
+	StatementHash string    `json:"statement_hash,omitempty"`
+	DecisionID    string    `json:"decision_id"`
+	DecidedAt     time.Time `json:"decided_at"`
+}
+
+// MarshalJSON writes a release, or a withdraw (contract 4.16.0: the release
+// as it was sent, with kind withdraw), and an alias, without the fields it
+// refuses: the engine reads a decision strictly, and a resolve's entity_key
+// is written even when null.
+func (d ExtractDecision) MarshalJSON() ([]byte, error) {
+	if d.Kind == AliasDecision {
+		return json.Marshal(struct {
+			Kind       model.FoundryReviewDecisionKind `json:"kind"`
+			Type       string                          `json:"type"`
+			NormName   string                          `json:"norm_name"`
+			EntityKey  *string                         `json:"entity_key"`
+			DecisionID string                          `json:"decision_id"`
+			DecidedAt  time.Time                       `json:"decided_at"`
+		}{d.Kind, d.Type, d.NormName, d.EntityKey, d.DecisionID, d.DecidedAt})
+	}
+	if d.Kind == model.FoundryReviewRelease || d.Kind == model.FoundryReviewWithdraw {
+		return json.Marshal(struct {
+			Kind       model.FoundryReviewDecisionKind `json:"kind"`
+			DocID      string                          `json:"doc_id"`
+			ClaimKey   string                          `json:"claim_key"`
+			Section    uint32                          `json:"section"`
+			Start      uint32                          `json:"start"`
+			End        uint32                          `json:"end"`
+			Hash       string                          `json:"statement_hash"`
+			DecisionID string                          `json:"decision_id"`
+			DecidedAt  time.Time                       `json:"decided_at"`
+		}{d.Kind, d.DocID, d.ClaimKey, d.Section, d.Start, d.End, d.StatementHash, d.DecisionID, d.DecidedAt})
+	}
+	type plain ExtractDecision
+	return json.Marshal(plain(d))
 }
 
 // IngestStatus is how an Ingest ended.
@@ -480,6 +629,12 @@ type DocumentCounts struct {
 	// IdentifiersUnverified are identifiers the verifier did not accept,
 	// which resolved nothing.
 	IdentifiersUnverified uint64 `json:"identifiers_unverified"`
+	// Released are reviews a person released that were written as facts;
+	// ReleaseRefused, those that stay held; ReleaseMissed, release decisions of
+	// a document this run committed that name no review of it.
+	Released       uint64 `json:"released"`
+	ReleaseRefused uint64 `json:"release_refused"`
+	ReleaseMissed  uint64 `json:"release_missed"`
 	// AttributesOverEntries are attributes left out because the commit had
 	// no entries left for them.
 	AttributesOverEntries uint64 `json:"attributes_over_entries"`
@@ -488,14 +643,28 @@ type DocumentCounts struct {
 }
 
 // ResolvedCounts are a document's entities by how each resolved to the
-// load's: by a verified identifier, by name or alias, or created.
+// load's: by a verified identifier, by name, alias, legal form, part of a
+// row's name or an identifier that is its own name, or created.
 type ResolvedCounts struct {
 	User        uint64 `json:"user"`
 	Adjudicated uint64 `json:"adjudicated"`
 	Identifier  uint64 `json:"identifier"`
 	Name        uint64 `json:"name"`
 	Alias       uint64 `json:"alias"`
-	Created     uint64 `json:"created"`
+	// LegalForm, PartName and OwnName are read off the event and stored
+	// nowhere: a document's stored counts have no column for them. Each such
+	// link has a review a person can overturn, which is what a page lists.
+	// PartName are entities linked by a name that is part of one row's name;
+	// OwnName, by an identifier the verifier held back that is the name the
+	// text calls the entity by, which Identifier doesn't count (contract
+	// 4.13.0).
+	LegalForm uint64 `json:"legal_form"`
+	PartName  uint64 `json:"part_name"`
+	OwnName   uint64 `json:"own_name"`
+	Created   uint64 `json:"created"`
+	// Carried are entities linked by an alias, as a person's word with no
+	// review (contract 4.22.0).
+	Carried uint64 `json:"carried"`
 }
 
 // DocumentUsage is what one document spent.
@@ -504,6 +673,20 @@ type DocumentUsage struct {
 	InputTokens  uint64 `json:"input_tokens"`
 	OutputTokens uint64 `json:"output_tokens"`
 	Replayed     bool   `json:"replayed"`
+	// Phases are its calls by phase: asked of a model, and replayed from
+	// its saved work at no cost.
+	Phases struct {
+		Entity     PhaseUsage `json:"entity"`
+		Link       PhaseUsage `json:"link"`
+		Verify     PhaseUsage `json:"verify"`
+		Adjudicate PhaseUsage `json:"adjudicate"`
+	} `json:"phases"`
+}
+
+// PhaseUsage is a document's calls of one phase.
+type PhaseUsage struct {
+	Calls    uint64 `json:"calls"`
+	Replayed uint64 `json:"replayed"`
 }
 
 // Artifact is a document's model output, sent before its commit.
@@ -521,6 +704,59 @@ type DocumentEvent struct {
 	Sections  uint64          `json:"sections"`
 	Counts    DocumentCounts  `json:"counts"`
 	Usage     DocumentUsage   `json:"usage"`
+	// Releases are what the run did with each release decision sent with the
+	// document, by the decision's id (contract 4.12.0), and from 4.16.0 with
+	// each withdraw, first. Counts counts reviews, of which one decision may
+	// name several, and no withdraw.
+	Releases []DocumentRelease `json:"releases"`
+	// Names are what the run did with each resolve decision of the document
+	// and each alias that met a name of it where the names rung asked
+	// (contract 4.22.0): empty for a duplicate, an out_of_scope document and
+	// one that failed before its commit.
+	Names []NamedDecision `json:"names"`
+}
+
+// NamedDecision is what a run did with one name decision of a document
+// (extract_event.json $defs/NamedDecision). DecisionID is nil when the
+// request named none.
+type NamedDecision struct {
+	Decision   model.FoundryNameDecision `json:"decision"`
+	Type       string                    `json:"type"`
+	NormName   string                    `json:"norm_name"`
+	DecisionID *string                   `json:"decision_id"`
+	Outcome    NameOutcome               `json:"outcome"`
+}
+
+// NameOutcome is what became of a name decision: written, not_asked,
+// not_named, or refused for Reason (the engine's NameRefusal, kept as it
+// came, as ReleaseOutcome.Reason is).
+type NameOutcome struct {
+	Kind   model.FoundryNameOutcomeKind `json:"kind"`
+	Reason model.FoundryNameRefusal     `json:"reason,omitempty"`
+}
+
+// DocumentRelease is what a run did with one release decision of a document.
+type DocumentRelease struct {
+	DecisionID string         `json:"decision_id"`
+	Outcome    ReleaseOutcome `json:"outcome"`
+}
+
+// ReleaseOutcome is what became of a release decision, or a withdraw
+// (contract 4.16.0: withdrawn, not_written, or refused with differs or
+// too_large; listed before the releases): written (from contract
+// 4.14.0, on a link that holds one value, also when a statement dated after
+// the approval takes effect holds the link and the quote is kept as evidence
+// alone);
+// refused, its
+// reviews staying held for Reason (the engine's ReleaseRefusal, a word such as
+// unresolved, legal_form, part_name, own_name, changed, differs, conflict or blocked, kept as it
+// came: a later engine may give one this backend hasn't seen); missed (the run
+// committed the document, whose commit held no review at the decision's key,
+// nor from 4.14.0 one at its place stating what its hash binds); or not_held (the load held the document already, with no such
+// review: one a release wrote before, or a claim this load never held there).
+type ReleaseOutcome struct {
+	Kind   model.FoundryReleaseOutcomeKind `json:"kind"`
+	Reason string                          `json:"reason,omitempty"`
 }
 
 // DecodeArtifact reads an artifact event.
@@ -536,7 +772,10 @@ func DecodeArtifact(data []byte) (Artifact, error) {
 }
 
 // DecodeDocumentEvent reads a document event, refusing an outcome this
-// contract doesn't name or one missing what its kind needs.
+// contract doesn't name or one missing what its kind needs, a release that
+// names no decision or outcome, a name decision of a kind or outcome it
+// doesn't know, and a refusal without its reason. Releases and names it
+// lacks read as none.
 func DecodeDocumentEvent(data []byte) (DocumentEvent, error) {
 	var raw struct {
 		DocumentEvent
@@ -583,6 +822,25 @@ func DecodeDocumentEvent(data []byte) (DocumentEvent, error) {
 	}
 	if e.DocID == "" {
 		return DocumentEvent{}, fmt.Errorf("document event names no document")
+	}
+	for _, r := range e.Releases {
+		if r.DecisionID == "" || r.Outcome.Kind == "" || (r.Outcome.Kind == model.FoundryReleaseOutcomeRefused) != (r.Outcome.Reason != "") {
+			return DocumentEvent{}, fmt.Errorf("document %s has a release that names no decision or outcome, or a refusal without its reason", e.DocID)
+		}
+	}
+	for _, n := range e.Names {
+		known := (n.Decision == model.FoundryNameResolve || n.Decision == model.FoundryNameAlias) && n.Type != "" && n.NormName != ""
+		switch n.Outcome.Kind {
+		case model.FoundryNameWritten, model.FoundryNameNotAsked, model.FoundryNameNotNamed:
+			known = known && n.Outcome.Reason == ""
+		case model.FoundryNameRefused:
+			known = known && n.Outcome.Reason != ""
+		default:
+			known = false
+		}
+		if !known {
+			return DocumentEvent{}, fmt.Errorf("document %s has a name decision of an unknown kind or outcome, or a refusal without its reason", e.DocID)
+		}
 	}
 	return e, nil
 }

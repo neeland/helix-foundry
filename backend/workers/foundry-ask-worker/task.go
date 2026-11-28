@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"go.uber.org/dig"
+	"google.golang.org/grpc/status"
 
+	"github.com/helixdb/helix-foundry/backend/agent/llm"
 	"github.com/helixdb/helix-foundry/backend/ai"
 	"github.com/helixdb/helix-foundry/backend/boost"
 	"github.com/helixdb/helix-foundry/backend/config"
@@ -61,6 +63,11 @@ type Deps struct {
 	Databases ports.Databases `optional:"true"`
 	// Plans says which workspaces' plans let them ask on their own provider.
 	Plans ports.PlanReader `optional:"true"`
+	// People tells a grantee's verified email, which what a source shares
+	// with it is matched by. Required, so the worker narrows a grantee's
+	// question exactly as the API narrows the grantee: a host that wires none
+	// fails at start, never asks as a different reader.
+	People ports.People
 }
 
 type questionQueue interface {
@@ -70,7 +77,8 @@ type questionQueue interface {
 }
 
 // Task runs up to foundry.ask.concurrency questions at once and, beside
-// them, one probe of saved AI settings at a time (probe.go).
+// them, one probe of saved AI settings at a time (probe.go) and one workflow
+// run's assessment at a time (assess.go).
 
 type Task struct {
 	deps  Deps
@@ -82,10 +90,13 @@ type Task struct {
 	prober *prober
 	// probeEvery is how often a probe is claimed (foundry.ai.probe.poll_interval).
 	probeEvery time.Duration
-	closeFn    func() error
-	workerID   string
-	now        func() time.Time
-	worker     tasks.Worker
+	// assessor runs workflow runs' assessments (assess.go), every
+	// foundry.workflows.assess.poll_interval.
+	assessor *assessor
+	closeFn  func() error
+	workerID string
+	now      func() time.Time
+	worker   tasks.Worker
 	// slots holds one token per running question.
 	slots   chan struct{}
 	running sync.WaitGroup
@@ -94,6 +105,9 @@ type Task struct {
 func New(d Deps) (*Task, error) {
 	if d.DB == nil || d.Databases == nil {
 		return nil, errors.New("foundry-ask-worker: db not configured")
+	}
+	if d.People == nil {
+		return nil, errors.New("foundry-ask-worker: people not configured: a grantee's sources are matched by their email")
 	}
 	if d.Cfg.Foundry.Graph.LoadRateLimit.Enabled() && d.Boosts == nil {
 		return nil, errors.New("foundry-ask-worker: foundry.graph.load_rate_limit is set, but the host has no rate-limit boosts")
@@ -123,22 +137,34 @@ func New(d Deps) (*Task, error) {
 	}
 	workerID := id.NewWorkerID()
 	probe := d.Cfg.Foundry.AI.Probe
+	var checkTools func(context.Context, ai.Resolved) (ai.AssistantCheck, error)
+	if d.Cfg.Foundry.Agent.Enabled {
+		checkTools = func(ctx context.Context, r ai.Resolved) (ai.AssistantCheck, error) {
+			return llm.CheckTools(ctx, r, resolver.Deployment.Catalog)
+		}
+	}
 	return &Task{
 		deps: d, cfg: cfg, queue: d.DB, boosts: d.Boosts, workerID: workerID, now: time.Now, slots: make(chan struct{}, cfg.Concurrency),
 		closeFn: func() error { return errors.Join(proxy.Close(), agent.Close()) },
-		runner:  &runner{db: d.DB, dbs: d.Databases, boosts: d.Boosts, agent: agent, ai: resolver, proxy: proxy, cfg: d.Cfg, workerID: workerID, flushEvery: flushEvery},
+		runner:  &runner{db: d.DB, dbs: d.Databases, people: d.People, boosts: d.Boosts, agent: agent, ai: resolver, proxy: proxy, cfg: d.Cfg, workerID: workerID, flushEvery: flushEvery},
 		prober: &prober{
-			queue: d.DB, agent: agent, keys: resolver.Keyring, deployment: resolver.Deployment, cfg: probe, owner: workerID,
+			queue: d.DB, agent: agent, keys: resolver.Keyring, deployment: resolver.Deployment, cfg: probe, owner: workerID, checkTools: checkTools,
 		},
 		probeEvery: probe.PollInterval,
+		assessor: &assessor{
+			db: d.DB, agent: agent, ai: resolver, cfg: d.Cfg.Foundry.Workflows.Assess, owner: workerID, now: time.Now,
+			month: func(now time.Time) time.Time { return d.Cfg.Foundry.Graph.MonthBudget(now).Since },
+		},
 	}, nil
 }
 
 func (t *Task) Name() string { return Name }
 
 // Start claims questions every PollInterval while it has a free slot and,
-// beside them, sweeps lapsed boosts every boost.SweepEvery and probes saved
-// AI settings, one at a time, every foundry.ai.probe.poll_interval.
+// beside them, sweeps lapsed boosts every boost.SweepEvery, probes saved AI
+// settings, one at a time, every foundry.ai.probe.poll_interval, and
+// assesses finished workflow runs, one at a time, every
+// foundry.workflows.assess.poll_interval.
 func (t *Task) Start(ctx context.Context) error {
 	return t.worker.Run(ctx, Name, t.cfg.HTTP.Listen, t.deps.Health, t.deps.Logger, func(ctx context.Context) error {
 		var beside sync.WaitGroup
@@ -153,6 +179,11 @@ func (t *Task) Start(ctx context.Context) error {
 		go func() {
 			defer beside.Done()
 			tasks.Tick(ctx, t.probeEvery, t.prober.tick)
+		}()
+		beside.Add(1)
+		go func() {
+			defer beside.Done()
+			tasks.Tick(ctx, t.assessor.cfg.PollInterval, t.assessor.tick)
 		}()
 		tasks.Tick(ctx, t.cfg.PollInterval, t.drain)
 		beside.Wait()
@@ -319,6 +350,9 @@ func (t *Task) renewLease(ctx context.Context, lost func(), id string) (stop fun
 // good, or a retry after RetryBackoff. An attempt that would be retried
 // while the worker is stopping was stopped, not failed, and one the agent
 // turned away for being busy did nothing: either gives its attempt back.
+// The agent's internal error is Helix's bug: it is logged as an error, for
+// on-call, and gets ontologyagent.InternalAttempts attempts at most, so a
+// raised max_attempts can't charge a deterministic failure's cap more often.
 func (t *Task) outcome(ctx context.Context, q *model.FoundryQuestion, a *attempt, err error, stopping bool) model.FoundryQuestionOutcome {
 	if err == nil {
 		return a.outcome
@@ -328,15 +362,22 @@ func (t *Task) outcome(ctx context.Context, q *model.FoundryQuestion, a *attempt
 	if !errors.As(err, &f) {
 		f = &failure{Message: "the question could not be answered; Helix will retry", Err: err}
 	}
-	log.From(ctx).Warn("question attempt failed", "question", q.ID, "attempt", q.Attempts, "permanent", f.Permanent, "stopping", stopping,
-		"err", err)
+	logger := log.From(ctx).With("question", q.ID, "attempt", q.Attempts, "permanent", f.Permanent, "stopping", stopping, "err", err)
+	maxAttempts := t.cfg.MaxAttempts
+	if f.Internal {
+		s := status.Convert(f.Err)
+		logger.Error("question attempt failed", "code", s.Code().String(), "description", s.Message())
+		maxAttempts = min(maxAttempts, ontologyagent.InternalAttempts)
+	} else {
+		logger.Warn("question attempt failed")
+	}
 	retryAt := t.now().Add(t.cfg.RetryBackoff)
 	switch {
 	case f.Permanent:
 		outcome.Status, outcome.Error = model.FoundryQuestionFailed, f.Message
 	case stopping || f.Uncounted:
 		outcome.Status, outcome.RetryAt, outcome.Uncounted, outcome.Error = model.FoundryQuestionQueued, &retryAt, true, f.Message
-	case q.Attempts < t.cfg.MaxAttempts:
+	case q.Attempts < maxAttempts:
 		outcome.Status, outcome.RetryAt, outcome.Error = model.FoundryQuestionQueued, &retryAt, f.Message
 	default:
 		outcome.Status, outcome.Error = model.FoundryQuestionFailed, fmt.Sprintf("%s (gave up after %d attempts)", f.Message, q.Attempts)

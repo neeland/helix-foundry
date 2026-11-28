@@ -13,7 +13,7 @@ import * as toml from "smol-toml";
 import type * as wfe from "../../../shared/wfe";
 import { Button, ButtonLink, Select, Tag } from "../../kit";
 import { paths } from "../../paths";
-import { useWorkspace } from "../../ui";
+import { canManage, useWorkspace } from "../../ui";
 import { enrichmentQuery } from "../workspace/enrichment-api";
 import {
   CREDITS_PER_PROFILE,
@@ -21,8 +21,7 @@ import {
   WORK_HISTORY_DEFAULT,
   type ProfileField,
 } from "./enrichment-fields";
-import { cluesText, type AgentBundle } from "./model";
-import { canManage } from "./parts";
+import { cluesText, isProbeRoute, type AgentBundle } from "./model";
 import {
   CardFields,
   EnrichmentNotes,
@@ -61,8 +60,16 @@ import {
   reviseOntologyVersion,
   setCurrentVersion,
 } from "./queries";
+import { isSampleSet } from "./sample";
 import { useOntology } from "./scope";
+import { useSampleOntology } from "./use-sample-ontology";
 import { documentSetQueries } from "../documents/documents-api";
+import {
+  AddLinkForm,
+  AddLinkSaved,
+  addLinkAsk,
+} from "../suggestions/add-link-form";
+import { useAccessCheck } from "../workspace/access-guard";
 
 /**
  * A revision this page started: its generation, and the batch it sent.
@@ -170,11 +177,14 @@ export function AgentEdit({
   setTryBase: Dispatch<SetStateAction<TryBase | null>>;
 }) {
   const { id: ws, role } = useWorkspace(),
-    { id: o } = useOntology();
+    { id: o } = useOntology(),
+    keepSample = useSampleOntology()?.id === o;
   const qc = useQueryClient();
   // The Types tab's Edit enrichment opens a type: ?item=type.Person.
   const [params] = useSearchParams();
   const asked = params.get("item") || "";
+  // A finding's Add this link: its link, set and fingerprint.
+  const ask = addLinkAsk(params);
   const typeItem = (item: string) =>
     bundle.ontology.ok &&
     bundle.ontology.value.types.some((t) => `type.${t.name}` === item)
@@ -296,6 +306,12 @@ export function AgentEdit({
     setRun(null);
     void start(true, batch, true);
   };
+  // Add this link's batch: staged, then previewed and, if clean, created.
+  const saveLink = (batch: wfe.OntologyEdit[]) => {
+    setEdits(batch);
+    setRun(null);
+    void start(true, batch, true);
+  };
   // The pending edits each editor starts from: a change to them (a save
   // from the other editor, an undo) starts it afresh.
   const startsFrom = (ids: (id: string) => boolean) =>
@@ -308,6 +324,15 @@ export function AgentEdit({
         constraints. Preview the edits, then create a new version. Ask the agent
         to change table bindings or the schema.
       </p>
+      {ask && !run?.save && (
+        <AddLinkForm
+          bundle={bundle}
+          ask={ask}
+          setName={sets.data?.find((x) => x.id === ask.setId)?.name || ""}
+          busy={busy}
+          onSave={saveLink}
+        />
+      )}
       <fieldset disabled={busy} className="on-stack">
         <label className="hf-field">
           <span>Item to edit</span>
@@ -324,7 +349,40 @@ export function AgentEdit({
                 .filter((id) =>
                   HAND_EDITED.includes(id.split(".")[0] as EditKind),
                 )
-                .map((id) => ({ value: id, label: id })),
+                .map((id) => {
+                  // A route found in sample documents has a made-up name
+                  // (`probe_<set>`, hashed when long): said by its sets.
+                  if (!isProbeRoute(bundle.items[id]))
+                    return { value: id, label: id };
+                  const route = bundle.routes.ok
+                    ? bundle.routes.value.find(
+                        (r) => `extraction.${r.name}` === id,
+                      )
+                    : undefined;
+                  const names =
+                    route?.documents.kind === "sets"
+                      ? route.documents.ids.flatMap((set) => {
+                          const name = sets.data?.find(
+                            (x) => x.id === set,
+                          )?.name;
+                          return name ? [name] : [];
+                        })
+                      : [];
+                  return {
+                    value: id,
+                    label: `Document route · found in sample documents${names.length ? ` of ${names.join(", ")}` : ""}`,
+                  };
+                })
+                // A set probed again after its route was approved has a
+                // second route (`probe_<set>_2`): numbered, not said alike.
+                .map((o, i, all) => {
+                  const before = all
+                    .slice(0, i)
+                    .filter((x) => x.label === o.label).length;
+                  return before
+                    ? { ...o, label: `${o.label} (${before + 1})` }
+                    : o;
+                }),
               { value: "new:extraction", label: "Add document route" },
               { value: "new:rule", label: "Add rule" },
               { value: "new:constraint", label: "Add constraint" },
@@ -338,8 +396,15 @@ export function AgentEdit({
             selected={selected}
             items={items}
             edits={edits}
+            // A route names a set its version then reads: the sample
+            // company's only in the sample's own ontology.
             sets={
-              sets.data && new Map(sets.data.map((x) => [x.id, x.name || ""]))
+              sets.data &&
+              new Map(
+                sets.data
+                  .filter((x) => keepSample || !isSampleSet(x))
+                  .map((x) => [x.id, x.name || ""]),
+              )
             }
             onDirty={() => {
               setDirty(true);
@@ -440,7 +505,7 @@ export function AgentEdit({
         </Button>
       </div>
       {run?.save && g ? (
-        <SaveStatus generation={g} pending={pending} />
+        <SaveStatus generation={g} pending={pending} fill={ask?.fingerprint} />
       ) : (
         run &&
         g && (
@@ -468,9 +533,12 @@ export function AgentEdit({
 function SaveStatus({
   generation: g,
   pending,
+  fill,
 }: {
   generation: wfe.OntologyGeneration;
   pending: boolean;
+  // A finding's fingerprint, when Add this link saved it.
+  fill?: string;
 }) {
   const { id: o } = useOntology();
   const result = readRevisionResult(g.revision?.resultJson);
@@ -483,6 +551,8 @@ function SaveStatus({
       (g.revision.resultWithheld || result?.status === "revised"))
   )
     return <p role="status">Checking edits…</p>;
+  if (g.resultVersionId && fill)
+    return <AddLinkSavedVersion versionId={g.resultVersionId} fill={fill} />;
   if (g.resultVersionId) return <SavedVersion versionId={g.resultVersionId} />;
   // The engine's words, without its code: "current_title is already filled
   // by contacts.title."
@@ -506,6 +576,26 @@ function SaveStatus({
   );
 }
 
+/** A version Add this link saved, with its number read. */
+function AddLinkSavedVersion({
+  versionId,
+  fill,
+}: {
+  versionId: string;
+  fill: string;
+}) {
+  const { id: ws } = useWorkspace(),
+    { id: o } = useOntology();
+  const version = useQuery(ontologyQueries.version(ws, o, versionId));
+  return (
+    <AddLinkSaved
+      versionId={versionId}
+      version={version.data?.version?.version}
+      fingerprint={fill}
+    />
+  );
+}
+
 /** "Version 5 saved.", with Make current and load: set-current, then the load dialog. */
 function SavedVersion({ versionId }: { versionId: string }) {
   const { id: ws, notify } = useWorkspace(),
@@ -514,9 +604,13 @@ function SavedVersion({ versionId }: { versionId: string }) {
     navigate = useNavigate();
   const version = useQuery(ontologyQueries.version(ws, o, versionId));
   const [pending, setPending] = useState(false);
+  // Who would stop reading through source grants, asked before it changes.
+  const access = useAccessCheck();
   const n = version.data?.version?.version;
   const makeCurrent = async () => {
     setPending(true);
+    if (!(await access.check({ loadVersion: { ontologyId: o, versionId } })))
+      return setPending(false);
     try {
       await setCurrentVersion(ws, o, {
         versionId,
@@ -549,6 +643,7 @@ function SavedVersion({ versionId }: { versionId: string }) {
           View version {n ?? ""}
         </ButtonLink>
       </div>
+      {access.dialog}
     </div>
   );
 }

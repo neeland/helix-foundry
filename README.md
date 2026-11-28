@@ -10,13 +10,19 @@
 </p>
 
 <p align="center">
-  <a href="https://foundry.helix-db.com">Helix Cloud</a> ·
+  <a href="https://foundry.helix-db.com/login?return_to=%2Fontology%2Fsample&utm_source=github&utm_medium=readme&utm_campaign=nav">Try it on Helix Cloud</a> ·
   <a href="https://docs.helix-db.com/foundry">Docs</a> ·
   <a href="#run-it-on-your-computer">Run it on your computer</a> ·
   <a href="LICENSE">Apache 2.0</a>
 </p>
 
-Connect your databases, tools and documents, let an agent draft an ontology over them, and load it into [HelixDB](https://docs.helix-db.com) as one connected graph. Explore it, follow every value back to the row or quote it came from, and ask questions with cited answers. Use it hosted at [foundry.helix-db.com](https://foundry.helix-db.com), or run it on your own computer with one command.
+Connect your databases, tools and documents, let an agent draft an ontology over them, and load it into [HelixDB](https://docs.helix-db.com) as one connected graph. Explore it, follow every value back to the row or quote it came from, and ask questions with cited answers. Use it hosted at [foundry.helix-db.com](https://foundry.helix-db.com/login?utm_source=github&utm_medium=readme&utm_campaign=intro), or run it on your own computer with one command.
+
+<p align="center">
+  <a href="https://foundry.helix-db.com/login?return_to=%2Fontology%2Fsample&utm_source=github&utm_medium=readme&utm_campaign=button"><img src="https://img.shields.io/badge/Try_it_on_Helix_Cloud-no_install-FF5C01?style=for-the-badge" alt="Try it on Helix Cloud, no install"></a>
+</p>
+
+<p align="center"><sub>Opens a sample company's data, ontology and Analyst, free. Connect your own when you're ready.</sub></p>
 
 <p align="center">
   <img src=".github/assets/explorer.png" width="800" alt="The Helix Foundry Explorer: customers, invoices and contracts as one connected graph, with the selected customer's properties and relationships beside it">
@@ -24,7 +30,13 @@ Connect your databases, tools and documents, let an agent draft an ontology over
 
 ## Get started with your coding agent
 
-**On Helix Cloud.** Open [foundry.helix-db.com](https://foundry.helix-db.com) and click **Set up with your agent**. It copies a prompt for Claude Code, Codex, Cursor or any agent that can run commands. The agent adds the Helix MCP, signs you up through it if you don't have an account yet, and builds your first ontology with you. You never need the Helix dashboard: the agent sends you a link only to sign in or to enter a password or key.
+**On Helix Cloud.** Paste this into Claude Code, Codex, Cursor or any agent that can run commands:
+
+```text
+Set up Helix Foundry with me: https://foundry.new
+```
+
+The agent adds the Helix MCP, signs you up through it if you don't have an account yet, and builds your first ontology with you. You never need the Helix dashboard: the agent sends you a link only to sign in or to enter a password or key.
 
 **On your computer.** With [Docker](https://docs.docker.com/get-started/get-docker/) running, paste this into your agent:
 
@@ -42,7 +54,7 @@ Approve its `git` and `docker` commands one at a time rather than all `docker` c
 
 ## Run it on your computer
 
-You need Docker with Compose v2, ports 3000 and 8333 free, and room for a few GB of images on the first start.
+You need Docker with Compose v2, ports 3000 and 8333 free, and room for a few GB of images on the first start. Rather not install anything? [Helix Cloud](https://foundry.helix-db.com/login?return_to=%2Fontology%2Fsample&utm_source=github&utm_medium=readme&utm_campaign=local) runs the same build, with a sample company to try first.
 
 ```sh
 git clone https://github.com/helixdb/helix-foundry.git
@@ -50,15 +62,15 @@ cd helix-foundry
 docker compose up -d --wait
 ```
 
-Open **http://localhost:3000**. There is no account and nothing to set up: one owner, every connector and feature on, and **My workspace** to start in.
+Open **http://localhost:3000**. Foundry creates **My workspace** for you. No sign-in is required.
 
-**AI** runs where Foundry finds it: Claude or OpenAI when the shell you ran `docker compose up` from has an `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, else a model that calls tools in Ollama (`docker compose --profile ollama up -d` runs one beside Foundry, or use Ollama on your computer), else LM Studio on your computer. **Settings › AI models** says which it chose and why, and switches to Ollama, Claude, OpenAI, Azure OpenAI or Amazon Bedrock with your own key, or any OpenAI-compatible server (vLLM, a gateway).
+**AI:** Foundry uses the `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` of the shell that ran `docker compose up`, else a local model in Ollama or LM Studio (`docker compose --profile ollama up -d` runs Ollama beside Foundry). Open **Settings › AI models** to see the selected provider or choose another. Until there is one, drafting, uploading documents and asking wait for it.
 
-[local/README.md](local/README.md) covers what runs, where data lives, each AI provider, Ollama in Docker, ports, and how to reach databases on this machine.
+See the [local setup guide](local/README.md) for what runs, where data lives, AI providers, ports and connecting to databases on your computer.
 
 **What you do next**
 
-1. No data to hand? Click **Use the sample**: Acme Corp, a made-up software company, as a PostgreSQL database (customers, subscriptions, invoices, support tickets, usage) and documents (contracts, call notes, an incident report). It walks you through the data, the goal, a ready-made ontology, its load and a question, in about a minute, once Foundry has an AI provider.
+1. No data to hand? Under Get started’s two cards, click **Or look around a sample company first**: Acme Corp, a made-up software company, as a PostgreSQL database (customers, subscriptions, invoices, support tickets, usage) and documents (contracts, call notes, an incident report). It walks you through the data, the goal, a ready-made ontology, its load and a question, in about a minute, once Foundry has an AI provider.
 2. Otherwise, connect your data or upload documents, say what you want to know, and let the ontology agent draft the ontology.
 3. Review the draft, make it current and load it into HelixDB.
 4. Explore the graph and its records, or ask the **Analyst**.
@@ -69,13 +81,13 @@ Open **http://localhost:3000**. There is no account and nothing to set up: one o
 
 ## What you get
 
-- **Connectors** for PostgreSQL, MySQL, Amazon S3, Stripe, PostHog, WorkOS, GitHub, Linear, Granola, Cal.com, Slack, Notion and Google Workspace, documents (Markdown, text, PDF) and table files (CSV, TSV, JSON, JSON Lines, Parquet). On Helix Cloud, API sources also take records your apps and agents send.
+- **Connectors** for PostgreSQL, MySQL, Amazon S3, Stripe, PostHog, WorkOS, GitHub, Linear, Granola, Cal.com, Slack, Notion, Google Workspace, Databuddy and Attio, documents (Markdown, text, PDF) and table files (CSV, TSV, JSON, JSON Lines, Parquet). On Helix Cloud, API sources also take records your apps and agents send.
 - **Syncs that read only what changed:** PostgreSQL and MySQL change capture where the database allows it, and incremental reads from every other connector.
 - **An ontology agent** that drafts types, links, rules, and the tables and documents each comes from, from your data and your goal. You review it, edit it and make a version current.
 - **Loads into HelixDB** that keep where every value came from: a table row, or a quote in a document. Values documents disagree on wait for your review.
 - **The Explorer:** the graph and its records, each entity's page, and two loads compared side by side.
 - **The Analyst:** questions answered from a load, with charts, the queries it ran and a source for every claim.
-- **Your choice of AI:** on Helix Cloud, Helix's Claude or, on Foundry Pro, your own key; on your computer, Claude, OpenAI, Azure OpenAI, Amazon Bedrock, Ollama, LM Studio or any OpenAI-compatible server.
+- **Your choice of AI:** on Helix Cloud, Helix's Claude or, on Foundry Pro, your own key; on your computer, Claude, OpenAI, Azure OpenAI, Amazon Bedrock, Cohere, Ollama, LM Studio or any OpenAI-compatible server.
 
 ## Everyday commands
 
@@ -99,7 +111,7 @@ The local install is for one person on their own computer. There is no sign-in, 
 - The store listens on `127.0.0.1:8333`, for the uploads Foundry signs.
 - The first start writes the install's secrets into the `secrets` volume; nothing is printed or written to the checkout. Every credential you enter is sealed with its connector key.
 - Ollama in Docker listens on the ontology agent's loopback only, so no other container and nothing outside Docker can reach it.
-- A local build loads no analytics and sends no usage data anywhere.
+- The site and the bundled HelixDB tell Helix, anonymously, how Foundry is used, and send nothing of what Foundry holds. To turn it off, set `FOUNDRY_TELEMETRY=off` (or `DO_NOT_TRACK=1`) in `local/.env`: [Usage analytics](local/README.md#usage-analytics).
 
 ## Documentation
 

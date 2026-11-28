@@ -319,6 +319,13 @@
 .dt-toggle:hover .dt-chevron {
   color: var(--hf-text);
 }
+/* A connection's logo reads larger than its row's text, in its row and in
+   the copy that follows a drag: a 20px box, its glyph filling more of it than
+   the kit's (a wordmark already does). */
+:is(.dt-row, .dt-drag) > .hf-logo :is(img, svg) {
+  width: 88%;
+  height: 88%;
+}
 .dt-row > .dt-count,
 .dt-row > .hf-status-dot {
   margin-left: auto;
@@ -523,6 +530,10 @@
 .dt-drag .dt-name {
   font-weight: 600;
 }
+/* A folder's copy has no icon, so its name sits as far from either end. */
+.dt-drag > .dt-name:first-child {
+  padding-left: 4px;
+}
 
 /* The Data page: the connections' grid, and the document sets as a list
    on the Datasets card's surface. A set a drag of files would land in
@@ -611,6 +622,16 @@
 .dc-sync-error,
 .dc-pro-gate {
   margin-bottom: var(--hf-space-2);
+}
+/* A connection's page: one box, the page header's, with its logo filling it.
+   The logo's 42px is that box inside its border. A logo with no file keeps the
+   kit's smaller icon: its lines would look heavy at this size. */
+.hf-page-header-icon > .hf-logo {
+  border: 0;
+}
+.hf-page-header-icon > .hf-logo img {
+  width: 88%;
+  height: 88%;
 }
 .dc-table-icon {
   display: inline-flex;
@@ -868,4 +889,111 @@
 .dc-capacity-warn {
   color: var(--hf-warning-text);
   font-weight: 500;
+}
+
+/* Connecting by signing in at the provider: the button and the way to the
+   credential's form instead, on one row. */
+.dc-sign-in {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+/* Slack's choice of Helix's Slack app or a token, and the app's step
+   (add it, add it again, the connection that reads it). */
+.dc-slack-choice,
+.dc-slack-step {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+.dc-slack-step p {
+  margin: 0;
+}
+
+/* Connections whose account needs signing in again: a strip at the top of
+   every page (the shell's), with Sign in again and Later. */
+.dc-account-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 8px var(--hf-space-3);
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--hf-warning) 40%, var(--hf-border));
+  background: var(--hf-warning-soft);
+  color: var(--hf-text);
+}
+.dc-account-banner-icon {
+  flex: none;
+  color: var(--hf-warning-text);
+}
+.dc-account-banner-text {
+  flex: 1;
+  min-width: min(260px, 100%);
+  margin: 0;
+  font-size: var(--hf-text-sm);
+  line-height: 1.45;
+}
+.dc-account-banner-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+.dc-account-banner-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--hf-danger-text);
+  font-size: var(--hf-text-sm);
+}
+.dc-account-dialog-note {
+  margin: 0;
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-sm);
+}
+
+/* The picker after a connect (connect-data.tsx Connected): the connection
+   made, then Add another source or Open it. */
+.dc-connected {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: var(--hf-space-3);
+  padding: var(--hf-space-3);
+  border: 1px solid color-mix(in srgb, var(--hf-success) 40%, var(--hf-border));
+  border-radius: var(--hf-radius);
+  background: var(--hf-success-soft);
+}
+.dc-connected-text {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  color: var(--hf-text);
+}
+.dc-connected-text span {
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-sm);
+}
+.dc-connected-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  grid-column: 1 / -1;
+}
+
+/* Request a connector (request-connector.tsx): under the picker's kinds,
+   and its form in the picker's place or a dialog. */
+.dc-request-line {
+  margin: 0;
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-sm);
+}
+.dc-request-intro {
+  margin: 0;
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-sm);
+}
+.dc-request .hf-form-actions {
+  margin-top: var(--hf-space-3);
 }

@@ -96,9 +96,10 @@ func (f foundryFixture) fan(tag string) model.FoundryDocumentFanOut {
 }
 
 // next is what a worker hands a finish: ids for the jobs it may queue after
-// (FN-X-<tag>, FN-D-<tag>), no monthly limit, and five loads kept.
+// (FN-X-<tag>, FN-D-<tag>, FN-R-<tag>), no monthly limit, and five loads kept.
 func next(tag string) model.FoundryGraphNext {
-	return model.FoundryGraphNext{ExtractID: id26("FN-X-" + tag), DeleteID: id26("FN-D-" + tag), Budget: noBudget, RetainLoads: 5}
+	return model.FoundryGraphNext{ExtractID: id26("FN-X-" + tag), DeleteID: id26("FN-D-" + tag), ResendID: id26("FN-R-" + tag), Budget: noBudget,
+		RetainLoads: 5}
 }
 
 // finish claims the due job as worker, records the documents as extracted
@@ -176,6 +177,11 @@ func extractJob(tag string) *model.FoundryGraphJob {
 	return &model.FoundryGraphJob{ID: id26("FX-" + tag)}
 }
 
+// resendJob is the resend a change of current load may queue, FR-<tag>.
+func resendJob(tag string) *model.FoundryGraphJob {
+	return &model.FoundryGraphJob{ID: id26("FR-" + tag)}
+}
+
 var noBudget = model.FoundryGraphBudget{Since: time.Unix(0, 0), CapMicros: 1 << 62}
 
 var noCap = model.FoundryDocumentCap{Max: 1 << 30, PendingSince: time.Unix(0, 0)}
@@ -186,6 +192,86 @@ func extracted(documentID string) *model.FoundryDocumentExtraction {
 		Counts: model.FoundryExtractionCounts{Sections: 2, Entities: 3, Mentions: 4, Facts: 1}, USDMicros: 250_000,
 		InputTokens: 1000, OutputTokens: 100,
 	}
+}
+
+// A retryable failure that a retry finds held: the run stopped before the
+// document's release, so its row keeps what its commit counted, and takes what
+// the retry released from reviews to facts. A commit that landed and failed to
+// say so has a row of nothing, and stays so.
+func TestFoundryKeptFailedRow(t *testing.T) {
+	ctx := context.Background()
+	f := newFoundryFixture(t, "KPT")
+	counted, empty := f.uploaded(t, "counted"), f.uploaded(t, "empty")
+	f.loadReading(t, "L1", generalSetID(f.ontology.ID))
+	job := f.liveJob(t)
+	require.NotNil(t, job)
+	f.claimed(t, "w1", job.ID)
+	failed := func(doc string, counts model.FoundryExtractionCounts) *model.FoundryDocumentExtraction {
+		e := extracted(doc)
+		e.Status, e.Counts = model.FoundryExtractionFailed, counts
+		e.Error = &model.FoundryExtractionError{Code: model.FoundryExtractionStore, Retryable: true}
+		return e
+	}
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1",
+		failed(counted, model.FoundryExtractionCounts{Sections: 2, Entities: 3, Mentions: 4, Facts: 5, Reviews: 2}), false))
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1",
+		failed(empty, model.FoundryExtractionCounts{}), false))
+
+	// A second attempt stops too, having counted nothing, as it found the
+	// document held: what the first counted stands, and what it spent adds.
+	again := failed(counted, model.FoundryExtractionCounts{})
+	again.USDMicros, again.InputTokens, again.OutputTokens = 5, 7, 9
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1", again, false))
+	rows, err := f.db.ListFoundryDocumentExtractions(ctx, job.LoadID, []string{counted})
+	require.NoError(t, err)
+	stopped := rows[counted]
+	require.NotNil(t, stopped)
+	assert.Equal(t, model.FoundryExtractionFailed, stopped.Status)
+	require.NotNil(t, stopped.Error)
+	assert.Equal(t, 3, stopped.Counts.Entities, "a second failure lowers nothing")
+	assert.Equal(t, 5, stopped.Counts.Facts)
+	assert.Equal(t, 2, stopped.Counts.Reviews)
+	assert.Equal(t, int64(250_005), stopped.USDMicros, "its spend adds")
+	assert.Equal(t, int64(1_007), stopped.InputTokens)
+	assert.Equal(t, int64(109), stopped.OutputTokens)
+
+	// A failure over a row that isn't one replaces it, as any write does.
+	done := f.uploaded(t, "done")
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1", extracted(done), false))
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1",
+		failed(done, model.FoundryExtractionCounts{Sections: 1}), false))
+
+	retried := func(doc string, released int) *model.FoundryDocumentExtraction {
+		e := extracted(doc)
+		e.USDMicros, e.InputTokens, e.OutputTokens = 0, 0, 0
+		e.Counts, e.Released = model.FoundryExtractionCounts{Sections: 2, Facts: released}, released
+		return e
+	}
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1", retried(counted, 1), true))
+	require.NoError(t, f.db.RecordFoundryDocumentExtraction(ctx, job.ID, "w1", retried(empty, 1), true))
+
+	rows, err = f.db.ListFoundryDocumentExtractions(ctx, job.LoadID, []string{counted, empty})
+	require.NoError(t, err)
+	kept := rows[counted]
+	require.NotNil(t, kept)
+	assert.Equal(t, model.FoundryExtractionExtracted, kept.Status)
+	assert.Nil(t, kept.Error)
+	assert.Equal(t, 3, kept.Counts.Entities, "what the commit counted")
+	assert.Equal(t, 4, kept.Counts.Mentions)
+	assert.Equal(t, 6, kept.Counts.Facts, "with what the retry released")
+	assert.Equal(t, 1, kept.Counts.Reviews, "less what it released")
+	assert.Equal(t, int64(250_005), kept.USDMicros)
+	nothing := rows[empty]
+	require.NotNil(t, nothing)
+	assert.Equal(t, model.FoundryExtractionExtracted, nothing.Status)
+	assert.Equal(t, 0, nothing.Counts.Entities)
+	assert.Equal(t, 1, nothing.Counts.Facts)
+	assert.Equal(t, 0, nothing.Counts.Reviews, "never below none")
+	rows, err = f.db.ListFoundryDocumentExtractions(ctx, job.LoadID, []string{done})
+	require.NoError(t, err)
+	assert.Equal(t, model.FoundryExtractionFailed, rows[done].Status)
+	assert.Equal(t, 0, rows[done].Counts.Entities)
+	assert.Equal(t, int64(250_000), rows[done].USDMicros)
 }
 
 func TestFoundryDocuments(t *testing.T) {
@@ -772,6 +858,36 @@ func TestFoundryGraphJobQueue(t *testing.T) {
 		assert.Equal(t, 1, again.Attempts, "the next attempt is the job's first again")
 	})
 
+	// When an attempt first found an index still building is kept for the
+	// next attempt's claim, and an outcome without it clears it.
+	t.Run("keeps when an index was first found building until an outcome clears it", func(t *testing.T) {
+		ctx := context.Background()
+		f := newFoundryFixture(t, "Q12")
+		jobID := f.load(t, "L1")
+		_, err := f.db.ClaimFoundryGraphJob(ctx, "w1", time.Minute)
+		require.NoError(t, err)
+		since := time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
+		retryAt := time.Now().Add(-time.Second)
+		_, err = f.db.FinishFoundryGraphJob(ctx, jobID, "w1", model.FoundryGraphJobOutcome{
+			RetryAt: &retryAt, Uncounted: true, Error: "the database is still indexing its data; Helix will retry",
+			IndexesPendingSince: &since,
+		})
+		require.NoError(t, err)
+		again, err := f.db.ClaimFoundryGraphJob(ctx, "w2", time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, jobID, again.ID)
+		require.NotNil(t, again.IndexesPendingSince)
+		assert.True(t, again.IndexesPendingSince.Equal(since), "since = %v, want %v", again.IndexesPendingSince, since)
+		_, err = f.db.FinishFoundryGraphJob(ctx, jobID, "w2", model.FoundryGraphJobOutcome{
+			RetryAt: &retryAt, Error: "the agent is unavailable",
+		})
+		require.NoError(t, err)
+		cleared, err := f.db.ClaimFoundryGraphJob(ctx, "w3", time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, jobID, cleared.ID)
+		assert.Nil(t, cleared.IndexesPendingSince)
+	})
+
 	// An outcome the provider can't act on is refused before anything is written.
 	t.Run("refuses an outcome it can't act on", func(t *testing.T) {
 		ctx := context.Background()
@@ -865,7 +981,7 @@ func TestFoundryGraphJobFinish(t *testing.T) {
 			assert.Equal(t, model.FoundryGraphJobEnded, finish, "nothing it could send is unrecorded")
 		}
 		assert.Nil(t, f.liveJob(t))
-		queued, err := f.db.SetCurrentFoundryLoad(ctx, f.ontology.WorkspaceID, f.ontology.ID, jobID, extractJob("F2m"), noBudget)
+		queued, err := f.db.SetCurrentFoundryLoad(ctx, f.ontology.WorkspaceID, f.ontology.ID, jobID, extractJob("F2m"), resendJob("F2m"), noBudget)
 		require.NoError(t, err)
 		require.True(t, queued, "the upload joins the load it waits for")
 		pending, err := f.db.ListPendingFoundryDocuments(ctx, jobID)

@@ -1,13 +1,16 @@
-import { readFileSync } from "node:fs";
 import type { Page } from "@playwright/test";
 import {
+  CONTRACT,
   choose,
   expect,
   expectGridFits,
-  explorer,
+  file,
+  loadVersion3,
+  makeContractsCurrent,
   mock,
   signIn,
   test,
+  uploadInData,
 } from "./support/mock";
 
 // Versioned loads (the load-versioning plan, section 3): each load writes a
@@ -18,50 +21,6 @@ import {
 
 const O = "/ontology/ont_acme_contracts",
   X = "/explore/ont_acme_contracts";
-const CONTRACT = readFileSync(
-  new URL("../../mock/fixtures/contract.md", import.meta.url),
-);
-
-async function makeContractsCurrent(page: Page) {
-  await page.goto(`${O}/versions/ver_seed_3`);
-  await page.getByRole("button", { name: "Make current" }).click();
-  await page
-    .getByRole("dialog", { name: "Make version 3 current?" })
-    .getByRole("button", { name: "Make current" })
-    .click();
-  await expect(page.getByText("Version 3 is now current.")).toBeVisible();
-}
-
-/** Loads version 3 from the Loads page and waits for the end; the load's id. */
-async function loadVersion3(page: Page): Promise<string> {
-  await page.goto(`${O}#loads`);
-  await page
-    .getByRole("main")
-    .getByRole("button", { name: "Load data" })
-    .first()
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
-  await expect(page).toHaveURL(/\/loads\/load_/);
-  await expect(
-    page.getByRole("status").filter({ hasText: "Loaded" }).first(),
-  ).toBeVisible({ timeout: 20_000 });
-  return new URL(page.url()).pathname.split("/").pop()!;
-}
-
-async function uploadContract(page: Page) {
-  await page.goto("/data");
-  await explorer(page).getByLabel("Choose documents").setInputFiles({
-    name: "contract.md",
-    mimeType: "text/markdown",
-    buffer: CONTRACT,
-  });
-  await expect(
-    page.getByRole("list", { name: "Uploads" }).getByRole("listitem").first(),
-  ).toContainText("Uploaded");
-}
 
 /**
  * Two loads of version 3: the first couldn't read the contract, the second
@@ -69,10 +28,10 @@ async function uploadContract(page: Page) {
  * current.
  */
 async function twoLoads(page: Page) {
-  await mock.configure({ loadStepMs: 100, documentOutcome: "fail" });
+  await mock.configure({ loadStepMs: 100, documentOutcome: "store_fail" });
   await signIn(page);
   await makeContractsCurrent(page);
-  await uploadContract(page);
+  await uploadInData(page, [file("contract.md", CONTRACT)]);
   const first = await loadVersion3(page);
   await mock.configure({ documentOutcome: "succeed" });
   const second = await loadVersion3(page);
@@ -86,6 +45,43 @@ const loadRow = (page: Page, id: string) =>
   loadsGrid(page)
     .getByRole("row")
     .filter({ has: page.locator(`a[href$="/loads/${id}"]`) });
+
+// The 2026-11-14 outage: the provider's quota ran out and the model read no
+// document. The load fails, saying so and why, never ready with nothing
+// read; once the quota is back, a new load reads them and is ready.
+test("fails a load the model read no document of, and loads again once it can", async ({
+  page,
+}) => {
+  await mock.configure({ loadStepMs: 100, documentOutcome: "fail" });
+  await signIn(page);
+  await makeContractsCurrent(page);
+  await uploadInData(page, [file("contract.md", CONTRACT)]);
+  await page.goto(`${O}#loads`);
+  await page
+    .getByRole("main")
+    .getByRole("button", { name: "Load data" })
+    .first()
+    .click();
+  await page
+    .getByRole("dialog", { name: "Load version 3 into contracts?" })
+    .getByRole("button", { name: "Load" })
+    .click();
+  await expect(page).toHaveURL(/\/loads\/load_/);
+  const alert = page.getByRole("alert").filter({ hasText: "The load failed" });
+  await expect(alert).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("Failed").first()).toBeVisible();
+  await expect(alert).toContainText(
+    "None of the load's documents could be read (1 document): the model provider's quota or credit ran out; start a new load to read them.",
+  );
+  await expect(alert.getByRole("button", { name: "Load data" })).toBeVisible();
+  await expect(page.getByText("Ready", { exact: true })).toHaveCount(0);
+
+  await mock.configure({ documentOutcome: "succeed" });
+  const ready = await loadVersion3(page);
+  await page.goto(`${O}/loads/${ready}`);
+  await expect(page.getByText("Ready", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/not read \(provider quota\)/)).toHaveCount(0);
+});
 
 test("picks a load: the Explorer, Records, an entity's page and a document's view read it", async ({
   page,
@@ -134,7 +130,7 @@ test("picks a load: the Explorer, Records, an entity's page and a document's vie
   );
 
   // A document's view: the current load read the contract, the first didn't.
-  await page.goto(`${O}/documents`);
+  await page.goto(`${O}/connections`);
   await page.getByRole("link", { name: "contract.md" }).first().click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(
     "contract.md",
@@ -146,26 +142,6 @@ test("picks a load: the Explorer, Records, an entity's page and a document's vie
   await expect(page.getByText("This load didn’t read it")).toBeVisible();
   await page.getByRole("button", { name: "Show the current load" }).click();
   await expect(docPicker).toHaveText("Current · v3");
-  // Other data holds no documents: it says so rather than blame a load.
-  await choose(docPicker, "Other data");
-  await expect(page.getByText("Documents are read into loads")).toBeVisible();
-  await expect(page.getByText("This load didn’t read it")).toHaveCount(0);
-  await page.getByRole("button", { name: "Show the current load" }).click();
-  await expect(docPicker).toHaveText("Current · v3");
-
-  await page.goto(`${X}/records?load=${first}`);
-
-  // Other data: nothing in this database was written outside a load.
-  await choose(
-    page.getByRole("combobox", { name: "Load" }).first(),
-    "Other data",
-  );
-  await expect(page).toHaveURL(/load=other/);
-  await page.getByRole("radio", { name: "Graph" }).click();
-  await expect(page).toHaveURL(/explore\/ont_acme_contracts\?load=other/);
-  await expect(page.getByText("No other data")).toBeVisible({
-    timeout: 15_000,
-  });
 
   // A deleted or unknown load says so and offers the current one.
   await page.goto(`${X}?load=load_gone`);
@@ -175,9 +151,7 @@ test("picks a load: the Explorer, Records, an entity's page and a document's vie
   await expect(graph(page)).toBeVisible({ timeout: 15_000 });
 });
 
-test("says when the loads or Other data's versions can't be read, and retries", async ({
-  page,
-}) => {
+test("says when the loads can't be read, and retries", async ({ page }) => {
   await mock.configure({ loadStepMs: 100 });
   await signIn(page);
   await makeContractsCurrent(page);
@@ -199,22 +173,6 @@ test("says when the loads or Other data's versions can't be read, and retries", 
   await page.unroute(loadsRoute);
   await page.getByRole("button", { name: "Retry" }).click();
   await expect(page.getByRole("list", { name: "Types" })).toBeVisible();
-
-  // Other data needs every load's version: without one it reads nothing,
-  // rather than take that load's entities for the team's own.
-  const versionRoute =
-    "**/foundry/ontologies/ont_acme_contracts/versions/ver_seed_3";
-  await page.route(versionRoute, down);
-  await page.goto(`${X}?load=other`);
-  await expect(
-    page.getByText("Couldn’t read the versions of the loads"),
-  ).toBeVisible({ timeout: 10_000 });
-  await expect(graph(page)).toHaveCount(0);
-  await page.unroute(versionRoute);
-  await page.getByRole("button", { name: "Retry" }).click();
-  await expect(page.getByText("No other data")).toBeVisible({
-    timeout: 15_000,
-  });
 });
 
 test("compares two loads side by side over their diff", async ({ page }) => {
@@ -322,7 +280,7 @@ test("opens a load on a connected first view, and shows more", async ({
   await mock.configure({ loadStepMs: 100 });
   await signIn(page);
   await makeContractsCurrent(page);
-  await uploadContract(page);
+  await uploadInData(page, [file("contract.md", CONTRACT)]);
   await loadVersion3(page);
   await page.goto(X);
   await expect(graph(page)).toBeVisible({ timeout: 15_000 });

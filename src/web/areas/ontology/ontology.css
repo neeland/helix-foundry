@@ -109,6 +109,22 @@
 .on-card-actions {
   align-self: center;
 }
+
+/* Questions to ask a ready load in one click (ask-start.tsx): in the
+   setup's Explore or ask step, or a panel of the overview and a load's page. */
+.on-ask-start {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--hf-space-15);
+  min-width: 0;
+}
+.on-ask-start > p {
+  margin: 0;
+}
+.on-ask-start .ak-inline {
+  padding-top: var(--hf-space-1);
+  border-top: 1px solid var(--hf-border);
+}
 .on-card-actions {
   display: flex;
   flex-wrap: wrap;
@@ -498,6 +514,12 @@
   color: var(--hf-muted);
   font-size: var(--hf-text-xs);
 }
+/* A route found in sample documents: its tag under the route's name. */
+.on-sources thead th .hf-tag {
+  display: flex;
+  width: fit-content;
+  margin-top: 6px;
+}
 .on-sources tbody th[scope="row"] {
   color: var(--hf-text);
 }
@@ -658,6 +680,66 @@
   background: var(--hf-accent-soft);
   color: var(--hf-accent-text);
 }
+/* A generation's questions, answered: a radio per choice, then a field for
+   an answer in one's own words. */
+.on-asked-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+/* Narrow (a phone, or beside Founder), Cancel generation goes under
+   the title rather than squeezing it into a column. */
+.on-asked {
+  container-type: inline-size;
+}
+@container (max-width: 560px) {
+  .on-asked > .hf-panel-head {
+    flex-wrap: wrap;
+  }
+  .on-asked > .hf-panel-head > :first-child {
+    flex: 1 1 100%;
+  }
+}
+.on-answer {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+.on-answer-choice {
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--hf-border);
+  border-radius: var(--hf-radius);
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-base);
+}
+.on-answer-choice:has(input:checked) {
+  border-color: var(--hf-text-2);
+  color: var(--hf-text);
+}
+.on-answer-choice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.on-answer-own textarea {
+  resize: vertical;
+}
+/* Inside the setup card, flat as its other callouts. */
+.on-setup .on-asked {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.on-setup .on-asked > .hf-panel-head,
+.on-setup .on-asked > .hf-panel-body {
+  padding-inline: 0;
+}
+.on-setup .on-asked > .hf-panel-head,
+.on-setup .on-asked > .hf-panel-head:hover {
+  border-radius: 0;
+  background: none;
+  cursor: auto;
+}
 .on-cqs li {
   display: grid;
   grid-template-columns: 48px minmax(0, 1fr);
@@ -759,6 +841,10 @@
   color: var(--hf-muted);
   font-size: var(--hf-text-sm);
 }
+/* A connector whose account needs signing in again: still read, frozen. */
+.on-connector-text small.on-frozen {
+  color: var(--hf-warning-text);
+}
 .on-disclose {
   display: grid;
   place-items: center;
@@ -816,6 +902,225 @@
 .on-generate-foot .hf-form-error,
 .on-generate-foot .hf-form-actions {
   margin-top: 0;
+}
+.on-generate-foot .hf-form-actions {
+  flex-wrap: wrap;
+}
+
+/* New ontology: its steps in one row along the top, numbered, done ones
+   ticked (a click goes back to one), the current one marked; below it the
+   current step alone, its title and what it asks, then its content. */
+.on-stepper {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 var(--hf-space-5);
+  padding: 0;
+  list-style: none;
+}
+.on-stepper-step {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+/* A line between steps, the lines sharing the row's spare width. */
+.on-stepper-step + .on-stepper-step {
+  flex: 1 1 auto;
+}
+.on-stepper-step + .on-stepper-step::before {
+  content: "";
+  flex: 1 1 16px;
+  min-width: 12px;
+  height: 1px;
+  background: var(--hf-border);
+}
+.on-stepper-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--hf-radius-sm);
+  background: none;
+  color: var(--hf-muted);
+  font: inherit;
+  font-size: var(--hf-text-sm);
+  text-align: left;
+}
+button.on-stepper-button {
+  cursor: pointer;
+}
+button.on-stepper-button:hover {
+  color: var(--hf-text);
+}
+.on-stepper-number {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--hf-border-strong);
+  border-radius: var(--hf-radius-sm);
+  font-size: var(--hf-text-xs);
+}
+.on-stepper-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.on-stepper-step.is-current .on-stepper-button {
+  color: var(--hf-text);
+  font-weight: 500;
+}
+.on-stepper-step.is-current .on-stepper-number {
+  border-color: var(--hf-text);
+  background: var(--hf-text);
+  color: var(--hf-raised);
+}
+.on-stepper-step.is-done .on-stepper-number {
+  border-color: var(--hf-accent);
+  background: var(--hf-accent-soft);
+  color: var(--hf-accent-text);
+}
+.on-stepper-step.is-upcoming .on-stepper-button {
+  opacity: 0.6;
+}
+.on-stepper-step.is-done .on-stepper-button {
+  color: var(--hf-text-2);
+}
+.on-step {
+  display: grid;
+  gap: var(--hf-space-3);
+}
+.on-step-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--hf-text);
+  font-size: var(--hf-text-lg);
+  font-weight: 500;
+}
+.on-step-head h2 small {
+  padding: 1px 6px;
+  border: 1px solid var(--hf-border);
+  border-radius: var(--hf-radius-pill);
+  color: var(--hf-muted);
+  font-size: var(--hf-text-xs);
+  font-weight: 500;
+}
+.on-step-head p {
+  margin: 4px 0 0;
+  color: var(--hf-muted);
+  font-size: var(--hf-text-sm);
+}
+/* On a phone only the current step keeps its title. */
+@media (max-width: 640px) {
+  .on-stepper-step:not(.is-current) .on-stepper-title {
+    display: none;
+  }
+}
+
+/* The company step: one thing at a time, in the middle of the page. */
+.on-focus {
+  display: grid;
+  place-items: center;
+  min-height: 50vh;
+}
+.on-focus-card {
+  display: grid;
+  gap: var(--hf-space-2);
+  width: min(100%, 560px);
+}
+.on-focus-title {
+  margin: 0;
+  color: var(--hf-text);
+  font-size: var(--hf-text-xl);
+  font-weight: 500;
+  line-height: 1.3;
+}
+.on-focus-card > .on-muted {
+  margin: 0;
+}
+.on-focus-count {
+  margin: var(--hf-space-2) 0 0;
+  color: var(--hf-muted);
+  font-size: var(--hf-text-sm);
+}
+.on-focus-question {
+  display: grid;
+  gap: var(--hf-space-2);
+  margin-top: 0;
+}
+.on-focus-question textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+/* Foundry's guess on a company screen, and whether it looks right. */
+.on-guess {
+  margin: var(--hf-space-2) 0 0;
+  padding: 2px 0 2px 14px;
+  border-left: 2px solid var(--hf-border-strong);
+  color: var(--hf-text);
+  font-size: var(--hf-text-lg);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.on-guess-ask {
+  margin: var(--hf-space-2) 0 0;
+  color: var(--hf-text-2);
+  font-weight: 500;
+}
+/* What research does as it goes, a chat assistant's way: steps done
+   ticked, the latest shimmering. */
+.on-research {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--hf-text-sm);
+}
+.on-research li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: hf-pop 0.2s ease-out;
+}
+.on-research .is-done {
+  color: var(--hf-muted);
+}
+.on-research .is-done svg {
+  color: var(--hf-success-text);
+}
+.on-research .is-current svg {
+  color: var(--hf-muted);
+}
+.on-research .is-current span {
+  background: linear-gradient(
+      90deg,
+      var(--hf-text-2) 0%,
+      var(--hf-text-2) 40%,
+      var(--hf-faint) 50%,
+      var(--hf-text-2) 60%,
+      var(--hf-text-2) 100%
+    )
+    0 0 / 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: hf-shimmer 2.4s linear infinite;
+}
+.on-focus-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: var(--hf-space-2);
+}
+.on-focus-actions > :last-child {
+  margin-left: auto;
 }
 
 /* New ontology, and an unfinished ontology's overview: its steps, a
@@ -993,6 +1298,18 @@
 .on-db-cell small {
   color: var(--hf-muted);
 }
+/* The overview's header on a narrow page (Founder's dock open, a laptop):
+   the title keeps a readable width and wraps by word, and the actions move
+   under it once they don't fit beside it. */
+.on-overview-head .hf-page-header-row {
+  flex-wrap: wrap;
+}
+.on-overview-head .hf-page-header-title {
+  flex: 1 1 360px;
+}
+.on-overview-head h1 {
+  overflow-wrap: break-word;
+}
 .on-new-db {
   display: grid;
   gap: 4px;
@@ -1102,33 +1419,6 @@
 .on-panel-list .hf-subnav {
   margin: 2px 0 6px 18px;
 }
-/* Documents' count, as the Data tree counts a folder's. */
-.on-panel-count {
-  margin-left: auto;
-  color: var(--hf-muted);
-  font-size: var(--hf-text-xs);
-  font-variant-numeric: tabular-nums;
-}
-/* Under an ontology's Documents in the panel: its documents as the Data
-   explorer's tree, a set's count being of its documents to review, in the
-   review dot's colour. */
-.on-docs-nested {
-  margin: 2px 0 4px;
-}
-.on-docs-nested .dx-body {
-  padding: 0;
-}
-.on-docs-nested .dx-none {
-  margin: 4px 10px;
-}
-.on-docs-nested .dx-loading {
-  padding: 4px 10px;
-}
-.on-docs-tree .dt-count {
-  color: var(--hf-warning-text);
-  font-weight: 600;
-}
-
 /* The sample's steps (./sample-tour.tsx): its database and documents, a
    line each, and the questions it suggests. */
 .on-tour-sources {
@@ -1155,32 +1445,276 @@
 .on-tour-sources small {
   color: var(--hf-text-2);
 }
-/* Onboarding's start: the sample, then the user's own data or agent. */
-.on-start-or {
-  margin: 20px 0 8px;
+/* Onboarding's start: two cards side by side, the user's agent and this
+   page's wizard, each its title, a line and its button at the foot (one
+   column on a phone); the sample a quiet link under them. */
+.on-start-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--hf-space-2);
+}
+.on-start-card {
+  flex-direction: column;
+  flex-wrap: nowrap;
+}
+.on-start-card > .on-card-text {
+  min-width: 0;
+}
+.on-card.on-start-card > .hf-btn {
+  align-self: flex-start;
+  margin-top: auto;
+}
+@media (max-width: 640px) {
+  .on-start-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.on-start-sample {
+  margin: 16px 0 0;
+  color: var(--hf-muted);
+  font-size: var(--hf-text-sm);
+}
+.on-start-sample a {
+  color: var(--hf-text-2);
+  text-decoration: underline;
+}
+
+/* The wizard's company step: the domain and Research on one row; what
+   Foundry found over the first question, each answer's options as chips
+   that fill it. */
+.on-company-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+}
+/* Research stands as tall as the field beside it. */
+.on-company-form > .hf-btn {
+  height: auto;
+}
+.on-company-form .hf-field {
+  flex: 1 1 220px;
+  margin-top: 0;
+}
+.on-company-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.on-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.on-chip {
+  padding: 3px 10px;
+  border: 1px solid var(--hf-border);
+  border-radius: var(--hf-radius-pill);
+  background: var(--hf-raised);
+  color: var(--hf-text-2);
+  font: inherit;
+  font-size: var(--hf-text-sm);
+  cursor: pointer;
+}
+.on-chip:hover,
+.on-chip:focus-visible {
+  border-color: var(--hf-border-strong);
+  color: var(--hf-text);
+}
+.on-chip[aria-pressed="true"] {
+  border-color: var(--hf-accent-border);
+  background: var(--hf-accent-soft);
+  color: var(--hf-accent-text);
+}
+/* Under the goal: its draft from the company's answers, and Write it again. */
+.on-goal-draft {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.on-goal-draft .hf-form-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+/* The review's Advanced: name and database, folded away. */
+.on-advanced {
+  margin-top: 12px;
+}
+.on-advanced > summary {
   color: var(--hf-text-2);
   font-size: var(--hf-text-sm);
   font-weight: 500;
+  cursor: pointer;
 }
-.on-start-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
-  gap: 12px;
+.on-advanced[open] > summary {
+  margin-bottom: 10px;
 }
-.on-start-grid > .on-card {
-  flex-direction: column;
+/* What the chosen sources hold toward one draft's tables, warning once over. */
+.on-table-count {
+  color: var(--hf-text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.on-start-grid > .on-card > .hf-btn,
-.on-start-grid .on-card-actions {
-  align-self: flex-start;
+.on-table-count.is-over {
+  color: var(--hf-warning-text);
+  font-weight: 600;
 }
 
 /* The tour's first answer, as Ask shows it, and the questions to ask next. */
 .on-tour-answer {
   margin: 4px 0 14px;
 }
-/* Ask's suggestions, left-aligned in the tour: ask.css loads after this file. */
+/* Ask's suggestions in the tour: ask.css loads after this file. */
 .ak-suggestions.on-tour-asks {
-  justify-content: flex-start;
   margin: 0 0 14px;
+}
+/* The tour's question while its load runs (./sample-ask.tsx): Ask's
+   composer, or the question held until the load is ready. */
+.on-tour-wait {
+  margin-bottom: 20px;
+}
+.on-tour-wait .ak-suggestions {
+  margin-top: 10px;
+}
+.on-tour-held {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.on-tour-held > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--hf-text-2);
+}
+.on-tour-held span {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+.on-tour-held small {
+  color: var(--hf-text-2);
+}
+
+/* A job's bar (job-progress.tsx): its step, a bar and the time left. An
+   unmeasured stretch (a load's tables) shimmers across the bar. */
+.on-progress {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.on-progress-track {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--hf-radius-pill);
+  background: var(--hf-sunken);
+}
+.on-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--hf-accent);
+  transition: width 0.6s ease;
+}
+.on-progress-fill.is-indeterminate {
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--hf-accent) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: hf-shimmer 1.6s linear infinite;
+}
+.on-progress-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin: 0;
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-sm);
+}
+.on-progress-time {
+  color: var(--hf-muted);
+  font-variant-numeric: tabular-nums;
+}
+.on-progress--page {
+  margin-top: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hf-border);
+  border-radius: var(--hf-radius-lg);
+  background: var(--hf-raised);
+}
+
+/* The job dock (job-dock.tsx): the generations and loads this browser
+   started, at the sidebar's foot on every page that doesn't show them. */
+.on-job-dock {
+  display: grid;
+  flex: none;
+  gap: 6px;
+  margin-top: 6px;
+}
+.on-job-dock:empty {
+  display: none;
+}
+.on-job-card {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: 8px;
+  padding: 10px 4px 10px 10px;
+  border: 1px solid var(--hf-border);
+  border-radius: var(--hf-radius-lg);
+  background: var(--hf-raised);
+  box-shadow: var(--hf-shadow-1);
+  animation: hf-pop 160ms var(--hf-ease);
+}
+.on-job-card-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--hf-radius);
+  background: var(--hf-accent-soft);
+  color: var(--hf-accent-text);
+}
+.on-job-card.is-done .on-job-card-icon {
+  background: var(--hf-success-soft);
+  color: var(--hf-success-text);
+}
+.on-job-card.is-failed .on-job-card-icon {
+  background: var(--hf-danger-soft);
+  color: var(--hf-danger-text);
+}
+.on-job-card-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--hf-text-sm);
+}
+.on-job-card-text strong {
+  color: var(--hf-text);
+  font-size: var(--hf-text-base);
+  font-weight: 600;
+}
+.on-job-card-name {
+  overflow: hidden;
+  color: var(--hf-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.on-job-card .on-progress {
+  margin-top: 6px;
+}
+.on-job-card-link {
+  justify-self: start;
+  margin-top: 6px;
+  color: var(--hf-accent-text);
+  font-weight: 500;
 }

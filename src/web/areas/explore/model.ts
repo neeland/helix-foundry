@@ -5,10 +5,21 @@ import {
   FOUNDRY_PROP_PREFIX,
   isFoundryLabel,
 } from "../../../shared/foundry-labels";
-import type { DynamicQueryRequest, JsonValue } from "./database-query";
+import {
+  readRequest,
+  type Ast,
+  type DynamicQueryRequest,
+  type ReadEntry,
+} from "./database-query";
 import { scopedPredicates, type Scope } from "./load-scope";
 
-import { settleable, type Settleable } from "../reviews/model";
+import {
+  WEAK_LINKS,
+  markDiffering,
+  settleable,
+  type Settleable,
+} from "../reviews/model";
+import { isRecord } from "../../../shared/json";
 
 // What the website reads from an ontology's database, as v3 dynamic read
 // queries over the ontology agent's graph layout (C3), run with the user's
@@ -49,8 +60,9 @@ import { settleable, type Settleable } from "../reviews/model";
 // Every read is bounded: a document reads its own sections and what points
 // at them; an entity reads at most 200 facts each way, 50 mentions, 50
 // reviews and 200 rows and quotes that state it; reviews read the entities
-// they concern (a few each); evidence is read for at most 50 facts at a
-// time.
+// they concern (a few each), and an entity's held claims the reviews of
+// names linked on less than a name in their documents (at most 50
+// documents); evidence is read for at most 50 facts at a time.
 
 export const LIMITS = Object.freeze({
   factsPerSide: 200,
@@ -60,6 +72,8 @@ export const LIMITS = Object.freeze({
   evidenceFacts: 50,
   evidencePerFact: 20,
   documentFacts: 100,
+  // The quotes of one document a re-check reads.
+  documentQuotes: 1000,
 });
 
 // ---------------------------------------------------------------- Entity ids
@@ -123,16 +137,25 @@ export type EntityRow = {
 };
 
 type Row = Record<string, unknown>;
-const isRow = (v: unknown): v is Row =>
-  !!v && typeof v === "object" && !Array.isArray(v);
 const rows = (v: unknown): Row[] =>
-  Array.isArray(v) ? v.filter(isRow) : isRow(v) ? [v] : [];
+  Array.isArray(v) ? v.filter(isRecord) : isRecord(v) ? [v] : [];
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 const num = (v: unknown) =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 const int = (v: unknown) => {
   const n = num(v);
   return n !== undefined && Number.isInteger(n) ? n : undefined;
+};
+// A review's evidence shape and end types (contract 4.18.0), each only when
+// stored: older reviews and other reasons have none.
+const reviewShape = (r: Row): Pick<DocReview, "evidenceShape" | "endTypes"> => {
+  const shape = str(r.evidence_shape),
+    subject = str(r.subject_type)?.trim(),
+    object = str(r.object_type)?.trim();
+  return {
+    ...(shape ? { evidenceShape: shape } : {}),
+    ...(subject && object ? { endTypes: { subject, object } } : {}),
+  };
 };
 
 /** An entity node's row (`$id`, `$label`, entity_key or norm_name, name), or undefined. */
@@ -163,7 +186,6 @@ export function entityRow(r: Row): EntityRow | undefined {
 
 // ---------------------------------------------------------------- Request AST
 
-type Ast = { [key: string]: JsonValue };
 const label = (name: string): Ast => ({
   eq: { left: { property: "$label" }, right: { constant: { string: name } } },
 });
@@ -171,14 +193,14 @@ const label = (name: string): Ast => ({
 const nodesOf = (scope: Scope, type: string, ...more: Ast[]): Ast => ({
   nodes_where: {
     predicate: {
-      and: { predicates: [...scopedPredicates(scope, "node", type), ...more] },
+      and: { predicates: [...scopedPredicates(scope, type), ...more] },
     },
   },
 });
 const edgesOf = (scope: Scope, link: string, ...more: Ast[]): Ast => ({
   edges_where: {
     predicate: {
-      and: { predicates: [...scopedPredicates(scope, "edge", link), ...more] },
+      and: { predicates: [...scopedPredicates(scope, link), ...more] },
     },
   },
 });
@@ -204,13 +226,37 @@ const valueMap = (input: Ast): Ast => ({ value_map: { input } });
 const edgeProps = (input: Ast): Ast => ({ edge_properties: { input } });
 
 const ENTITY = ["$id", "$label", "name", "entity_key", "norm_name"];
-
-type Entry = { name: string; root: Ast; returned?: boolean };
-type Param = { value: JsonValue; type: JsonValue };
+// What a review is read with: its place, its reason and what settles it.
+const REVIEW_FIELDS = [
+  "$id",
+  "reason",
+  "review_key",
+  "claim_key",
+  "claim",
+  "statement",
+  "section",
+  "type",
+  "doc_id",
+  "norm_name",
+  "entity_key",
+  "values",
+  "prop",
+  "start",
+  "end",
+  "quote",
+  "candidates",
+  "suggested_link",
+  "confidence",
+  // A held claim's evidence shape; an unmatched link's end types, as the
+  // model wrote them (contract 4.18.0).
+  "evidence_shape",
+  "subject_type",
+  "object_type",
+];
 
 // The entities `review_nodes` concern, every property each (a property
 // review's stored value, a candidate's name), and which review each is of.
-const concernedEntries: Entry[] = [
+const concernedEntries: ReadEntry[] = [
   {
     name: "review_concerns",
     root: edgeProps(step("out_e", v("review_nodes"), E.CONCERNS)),
@@ -220,31 +266,6 @@ const concernedEntries: Entry[] = [
     root: valueMap(dedup(step("out", v("review_nodes"), E.CONCERNS))),
   },
 ];
-
-function request(
-  name: string,
-  entries: Entry[],
-  params: Record<string, Param> = {},
-): DynamicQueryRequest {
-  return {
-    request_type: "read",
-    query_name: name,
-    query: {
-      read: {
-        entries: entries.map((e) => ({
-          query: { name: e.name, root: e.root },
-        })),
-        returns: entries.filter((e) => e.returned !== false).map((e) => e.name),
-      },
-    },
-    parameters: Object.fromEntries(
-      Object.entries(params).map(([k, p]) => [k, p.value]),
-    ),
-    parameter_types: Object.fromEntries(
-      Object.entries(params).map(([k, p]) => [k, p.type]),
-    ),
-  };
-}
 
 // ---------------------------------------------------------------- A document
 
@@ -280,6 +301,12 @@ export type DocReview = Span &
     prop?: string;
     suggestedLink?: string;
     confidence?: number;
+    // How a held claim's quote states it, as the engine names the shape
+    // (contract 4.18.0): an open set, so evidenceShapeText words it.
+    evidenceShape?: string;
+    // An unmatched link's end types, as the model wrote them: free text,
+    // never an ontology type to look up. Only when it named both.
+    endTypes?: { subject: string; object: string };
   };
 export type DocumentGraph = {
   // Whether a load has stored the document at all.
@@ -301,7 +328,7 @@ export function documentRequest(
   documentId: string,
   names: string[] = [],
 ): DynamicQueryRequest {
-  return request(
+  return readRequest(
     "foundry_document",
     [
       {
@@ -386,23 +413,7 @@ export function documentRequest(
       },
       {
         name: "reviews",
-        root: values(v("review_nodes"), [
-          "$id",
-          "reason",
-          "review_key",
-          "type",
-          "doc_id",
-          "norm_name",
-          "entity_key",
-          "values",
-          "prop",
-          "start",
-          "end",
-          "quote",
-          "candidates",
-          "suggested_link",
-          "confidence",
-        ]),
+        root: values(v("review_nodes"), REVIEW_FIELDS),
       },
       ...concernedEntries,
     ],
@@ -445,7 +456,7 @@ function concernedBy(data: Row): Map<number, EntityRow[]> {
 
 /** Reads documentRequest's answer; nothing in it is trusted. */
 export function parseDocument(body: unknown): DocumentGraph {
-  const data = isRow(body) ? body : {};
+  const data = isRecord(body) ? body : {};
   const sections = rows(data.sections)
     .flatMap((r): DocSection[] => {
       const dbId = int(r.$id),
@@ -533,6 +544,7 @@ export function parseDocument(body: unknown): DocumentGraph {
               prop: str(r.prop),
               suggestedLink: str(r.suggested_link),
               confidence: num(r.confidence),
+              ...reviewShape(r),
             },
           ]
         : [];
@@ -543,7 +555,7 @@ export function parseDocument(body: unknown): DocumentGraph {
     sections,
     mentions,
     evidence,
-    reviews,
+    reviews: markDiffering(reviews),
     entities: [...entities.values()].sort(byEntity),
   };
 }
@@ -558,6 +570,8 @@ export type DocFact = {
   confidence?: number;
   evidenceCount?: number;
   quotes: DocEvidence[];
+  // Past what a read takes: whether it has an edge isn't known.
+  unread?: boolean;
 };
 
 /** The facts behind a document's quotes, by fact key (index-backed). Null when it has none. */
@@ -569,7 +583,7 @@ export function documentFactsRequest(
     ...new Map(evidence.map((e) => [e.factKey, e.link])).entries(),
   ].slice(0, LIMITS.documentFacts);
   if (!facts.length) return null;
-  return request(
+  return readRequest(
     "foundry_document_facts",
     facts.map(([, link], i) => ({
       name: `fact_${i}`,
@@ -592,14 +606,21 @@ export function parseDocumentFacts(
   body: unknown,
   doc: DocumentGraph,
 ): DocFact[] {
-  const data = isRow(body) ? body : {};
+  const data = isRecord(body) ? body : {};
   const byKey = new Map<string, DocFact>();
   const entities = new Map(doc.entities.map((e) => [e.dbId, e]));
+  const read = new Set(
+    [...new Set(doc.evidence.map((e) => e.factKey))].slice(
+      0,
+      LIMITS.documentFacts,
+    ),
+  );
   for (const e of doc.evidence) {
     const f = byKey.get(e.factKey) || {
       link: e.link,
       factKey: e.factKey,
       quotes: [],
+      ...(read.has(e.factKey) ? {} : { unread: true }),
     };
     f.quotes.push(e);
     byKey.set(e.factKey, f);
@@ -665,6 +686,8 @@ export type PropEvidence = Span & {
   value: unknown;
   quote: string;
   confidence?: number;
+  // Read as of a date, its document gives none: it may be from after it.
+  undated?: true;
 };
 export type EntityGraph = {
   entity:
@@ -705,7 +728,7 @@ export function entityRequest(
     "key" in identity
       ? ["entity_key", identity.key]
       : ["norm_name", identity.name];
-  const sides = (["out", "in"] as const).flatMap((side): Entry[] => {
+  const sides = (["out", "in"] as const).flatMap((side): ReadEntry[] => {
     const edges = step(`${side}_e`, v("e"));
     return [
       {
@@ -737,7 +760,7 @@ export function entityRequest(
       },
     ];
   });
-  return request(
+  return readRequest(
     "foundry_entity",
     [
       {
@@ -796,6 +819,9 @@ export function entityRequest(
           "quote",
           "reason",
           "review_key",
+          "claim_key",
+          "claim",
+          "statement",
           "type",
           "norm_name",
           "entity_key",
@@ -804,6 +830,9 @@ export function entityRequest(
           "candidates",
           "suggested_link",
           "confidence",
+          "evidence_shape",
+          "subject_type",
+          "object_type",
         ]),
       },
       ...concernedEntries,
@@ -875,6 +904,91 @@ export function entityRequest(
 }
 
 /**
+ * The documents of the held claims among `reviews`, each once, in order.
+ *
+ * @example
+ * heldClaimDocs(page.reviews); // ["doc_1"]
+ */
+export const heldClaimDocs = (reviews: readonly Settleable[]) =>
+  [
+    ...new Set(
+      reviews.flatMap(({ settle: s }) =>
+        s?.kind === "release" ? [s.docId] : [],
+      ),
+    ),
+  ].sort();
+
+/**
+ * A read of the reviews of names a load linked on less than a name
+ * (`WEAK_LINKS`) in `docs`, the documents of a page's held claims
+ * (heldClaimDocs), which mark the claims they hold (markDiffering). An
+ * entity's page needs it: it reads only the reviews that concern its entity,
+ * and such a review concerns only the row it linked, so the name at a held
+ * claim's other end has its review elsewhere. Each document is one lookup of
+ * the load's reviews by `doc_id`, which the engine indexes, and holds one such
+ * review per name it linked so. None for no document.
+ *
+ * @example
+ * nameLinksRequest(scope, heldClaimDocs(page.reviews)); // a read, or null with no held claim
+ */
+export function nameLinksRequest(
+  scope: Scope,
+  docs: readonly string[],
+): DynamicQueryRequest | null {
+  if (!docs.length) return null;
+  return readRequest(
+    "foundry_name_links",
+    docs.map((_, i) => ({
+      name: `links_${i}`,
+      root: values(
+        nodesOf(scope, N.Review, propIs("doc_id", `doc_${i}`), {
+          is_in: {
+            value: { property: "reason" },
+            values: { param: "weak_links" },
+          },
+        }),
+        [
+          "doc_id",
+          "section",
+          "start",
+          "reason",
+          "review_key",
+          "type",
+          "norm_name",
+        ],
+      ),
+    })),
+    {
+      ...Object.fromEntries(
+        docs.map((d, i) => [`doc_${i}`, { value: d, type: "string" }]),
+      ),
+      weak_links: { value: [...WEAK_LINKS], type: { array: "string" } },
+    },
+  );
+}
+
+/**
+ * The reviews nameLinksRequest read, each with its reason, its place and
+ * what settles it, as markDiffering takes them; nothing in them is trusted.
+ */
+export function parseNameLinks(
+  body: unknown,
+): (Settleable & { reason: string; section: number; start: number })[] {
+  const data = isRecord(body) ? body : {};
+  return Object.keys(data)
+    .filter((k) => /^links_\d+$/.test(k))
+    .flatMap((k) => rows(data[k]))
+    .flatMap((r) => {
+      const reason = str(r.reason),
+        section = int(r.section),
+        start = int(r.start);
+      return reason && section !== undefined && start !== undefined
+        ? [{ reason, section, start, ...settleable(r, []) }]
+        : [];
+    });
+}
+
+/**
  * Whether an entity's property is the layout's, not the data's: its
  * identity, normalized names and identifiers (`<prop>__nn`, `<prop>__id`),
  * and Foundry's stamps (`foundry_*`: the load and request that wrote it, the
@@ -904,7 +1018,7 @@ const LAYOUT_PROPS = new Set([
 
 /** Reads entityRequest's answer; nothing in it is trusted. */
 export function parseEntity(body: unknown): EntityGraph {
-  const data = isRow(body) ? body : {};
+  const data = isRecord(body) ? body : {};
   const self = rows(data.entity)[0];
   const row = self && entityRow(self);
   const facts = (["out", "in"] as const).flatMap((direction) => {
@@ -996,6 +1110,7 @@ export function parseEntity(body: unknown): EntityGraph {
             prop: str(r.prop),
             suggestedLink: str(r.suggested_link),
             confidence: num(r.confidence),
+            ...reviewShape(r),
           },
         ]
       : [];
@@ -1041,6 +1156,8 @@ export function parseEntity(body: unknown): EntityGraph {
       : null,
     facts,
     mentions,
+    // Marked once the names their documents linked on less than a name are
+    // read too (nameLinksRequest).
     reviews: reviews.slice(0, LIMITS.reviews),
     violations: rows(data.violations).flatMap((r): Violation[] => {
       const constraint = str(r.constraint);
@@ -1221,12 +1338,26 @@ export function resolvedByText(r?: string): string | undefined {
       return "Created from the text";
     case "user":
       return "Linked by a person";
+    // A person's choice for the name in another document, carried to every
+    // document of the load that names it (contract 4.22.0).
+    case "carried":
+      return "Linked by a person’s choice in another document";
     case "adjudicated":
       return "Matched by the model";
+    case "legal_form":
+      return "By its legal form";
+    case "part_name":
+      return "By part of its name";
+    case "own_name":
+      return "By an identifier used as its name";
     default:
       return undefined;
   }
 }
+
+/** Why a quote is flagged undated: read as of a date, its document gives none. */
+export const UNDATED =
+  "Read as of a date, its document gives no date: it may be from after it";
 
 /** What states a fact: a table row, or a quote in a document. */
 export type Evidence =
@@ -1236,6 +1367,8 @@ export type Evidence =
       documentId: string;
       quote: string;
       confidence?: number;
+      // Read as of a date, its document gives none: it may be from after it.
+      undated?: true;
     });
 
 /** The evidence of up to 50 facts, by fact key (index-backed). Null when none has a key. */
@@ -1247,9 +1380,9 @@ export function factEvidenceRequest(
     ...new Set(facts.flatMap((f) => (f.factKey ? [f.factKey] : []))),
   ].slice(0, LIMITS.evidenceFacts);
   if (!keys.length) return null;
-  return request(
+  return readRequest(
     "foundry_fact_evidence",
-    keys.flatMap((_, i): Entry[] => [
+    keys.flatMap((_, i): ReadEntry[] => [
       {
         name: `ev_${i}`,
         root: limit(
@@ -1294,7 +1427,7 @@ export function factEvidenceRequest(
 
 /** Each fact key's evidence, from factEvidenceRequest's answer. */
 export function parseFactEvidence(body: unknown): Map<string, Evidence[]> {
-  const data = isRow(body) ? body : {};
+  const data = isRecord(body) ? body : {};
   const out = new Map<string, Evidence[]>();
   for (const name of Object.keys(data)) {
     const i = /^evidence_(\d+)$/.exec(name)?.[1];
@@ -1424,4 +1557,318 @@ export function snippet(text: string, start: number, end: number) {
     match,
     after: stop ? tail.slice(0, stop.index + 1).replace(/\n$/, "") : tail,
   };
+}
+
+// ---------------------------------------------------------------- A load's reviews
+
+/**
+ * The review walk's reads of the current load (../reviews/cards.ts): the
+ * reviews its cards name, by key (at most REVIEWS_BY_KEY a read), each with
+ * the entities it concerns, as a document's reviews are read, with the
+ * reviews of names the load linked on less than a name in the held claims'
+ * documents (nameLinksRequest's), which say what holds a claim. None for no
+ * key.
+ *
+ * @example
+ * reviewsByKeyRequest(scope, cardKeys(page.cards), claimDocs(page.cards));
+ */
+export function reviewsByKeyRequest(
+  scope: Scope,
+  keys: readonly string[],
+  docs: readonly string[] = [],
+): DynamicQueryRequest | null {
+  if (!keys.length) return null;
+  return readRequest(
+    "foundry_reviews_by_key",
+    [
+      {
+        name: "review_nodes",
+        root: nodesOf(scope, N.Review, {
+          is_in: {
+            value: { property: "review_key" },
+            values: { param: "keys" },
+          },
+        }),
+        returned: false,
+      },
+      { name: "reviews", root: values(v("review_nodes"), REVIEW_FIELDS) },
+      ...concernedEntries,
+      ...docs.map((_, i) => ({
+        name: `links_${i}`,
+        root: values(
+          nodesOf(scope, N.Review, propIs("doc_id", `doc_${i}`), {
+            is_in: {
+              value: { property: "reason" },
+              values: { param: "weak_links" },
+            },
+          }),
+          [
+            "doc_id",
+            "section",
+            "start",
+            "reason",
+            "review_key",
+            "type",
+            "norm_name",
+          ],
+        ),
+      })),
+    ],
+    {
+      keys: { value: [...keys], type: { array: "string" } },
+      ...Object.fromEntries(
+        docs.map((d, i) => [`doc_${i}`, { value: d, type: "string" }]),
+      ),
+      ...(docs.length
+        ? { weak_links: { value: [...WEAK_LINKS], type: { array: "string" } } }
+        : {}),
+    },
+  );
+}
+
+/** How many review keys one reviewsByKeyRequest names. */
+export const REVIEWS_BY_KEY = 200;
+
+/**
+ * The reviews of `docs` (each an index lookup by `doc_id`) starting at one
+ * of `starts`, with the entities they concern: what a spot check of a held
+ * claim, or a re-check, shows while the load holds its claim back, and
+ * whether another reading of its place makes it one no approval writes
+ * (markDiffering). The caller keeps those at its places. None for no
+ * document.
+ */
+export function reviewsAtRequest(
+  scope: Scope,
+  docs: readonly string[],
+  starts: readonly number[],
+): DynamicQueryRequest | null {
+  if (!docs.length) return null;
+  return readRequest(
+    "foundry_reviews_at",
+    [
+      {
+        name: "review_nodes",
+        root: nodesOf(
+          scope,
+          N.Review,
+          {
+            is_in: { value: { property: "doc_id" }, values: { param: "docs" } },
+          },
+          {
+            is_in: {
+              value: { property: "start" },
+              values: { param: "starts" },
+            },
+          },
+        ),
+        returned: false,
+      },
+      { name: "reviews", root: values(v("review_nodes"), REVIEW_FIELDS) },
+      ...concernedEntries,
+    ],
+    {
+      docs: { value: [...docs], type: { array: "string" } },
+      starts: { value: [...starts], type: { array: "i64" } },
+    },
+  );
+}
+
+/**
+ * A read of reviews' answer (reviewsByKeyRequest, reviewsAtRequest): the reviews of documents, each at its
+ * stored place, with what settles it (a review of a table's rows has no
+ * document, and is left out). Nothing in it is trusted.
+ */
+export function parseLoadReviews(body: unknown): EntityReview[] {
+  const data = isRecord(body) ? body : {};
+  const concerned = concernedBy(data);
+  return rows(data.reviews).flatMap((r): EntityReview[] => {
+    const documentId = str(r.doc_id),
+      section = int(r.section),
+      start = int(r.start),
+      end = int(r.end);
+    return documentId &&
+      section !== undefined &&
+      start !== undefined &&
+      end !== undefined
+      ? [
+          {
+            documentId,
+            section,
+            start,
+            end,
+            ...settleable(r, concerned.get(int(r.$id) ?? -1) || []),
+            quote: str(r.quote) || "",
+            reason: str(r.reason) || "unverified",
+            prop: str(r.prop),
+            suggestedLink: str(r.suggested_link),
+            confidence: num(r.confidence),
+            ...reviewShape(r),
+          },
+        ]
+      : [];
+  });
+}
+
+/** A quote of a fact in a document: where it is, its fact and the verifier's score. */
+export type FactQuote = Span & {
+  documentId: string;
+  factKey: string;
+  link: string;
+  quote: string;
+  confidence?: number;
+};
+
+/**
+ * The ends of each quote's fact (by its link and key, index-backed), named
+ * by `names` (naming.ts namingKeys). Null when there are none.
+ */
+export function quoteFactsRequest(
+  scope: Scope,
+  quotes: readonly FactQuote[],
+  names: string[] = [],
+): DynamicQueryRequest | null {
+  if (!quotes.length) return null;
+  return readRequest(
+    "foundry_queue_quote_facts",
+    quotes.flatMap(({ link }, i): ReadEntry[] => [
+      {
+        name: `e_${i}`,
+        root: limit(edgesOf(scope, link, propIs("fact_key", `key_${i}`)), 1),
+        returned: false,
+      },
+      {
+        name: `from_${i}`,
+        root: values(step("in_n", ve(`e_${i}`)), [...ENTITY, ...names]),
+      },
+      {
+        name: `to_${i}`,
+        root: values(step("out_n", ve(`e_${i}`)), [...ENTITY, ...names]),
+      },
+    ]),
+    Object.fromEntries(
+      quotes.map(({ factKey }, i) => [
+        `key_${i}`,
+        { value: factKey, type: "string" },
+      ]),
+    ),
+  );
+}
+
+/** quoteFactsRequest's answer: each quote's fact's ends, where read. */
+export function parseQuoteFacts(
+  body: unknown,
+  count: number,
+): { from?: EntityRow; to?: EntityRow }[] {
+  const data = isRecord(body) ? body : {};
+  return Array.from({ length: count }, (_, i) => {
+    const end = (v: unknown) => {
+      const r = rows(v)[0];
+      return r ? entityRow(r) : undefined;
+    };
+    const from = end(data[`from_${i}`]),
+      to = end(data[`to_${i}`]);
+    return { ...(from ? { from } : {}), ...(to ? { to } : {}) };
+  });
+}
+
+/**
+ * The quotes the load holds of each document of `documents`, in its
+ * sections, by the document's id (index-backed): what a re-check of a
+ * decision shows when the claim's review is gone (an approval it wrote).
+ */
+export function documentQuotesRequest(
+  scope: Scope,
+  documents: readonly string[],
+): DynamicQueryRequest | null {
+  if (!documents.length) return null;
+  return readRequest(
+    "foundry_queue_quotes",
+    documents.flatMap((_, i): ReadEntry[] => [
+      {
+        name: `q_${i}`,
+        root: limit(
+          nodesOf(scope, N.Evidence, propIs("doc_id", `doc_${i}`)),
+          LIMITS.documentQuotes,
+        ),
+        returned: false,
+      },
+      {
+        name: `quotes_${i}`,
+        root: values(v(`q_${i}`), [
+          "$id",
+          "fact_key",
+          "link",
+          "start",
+          "end",
+          "quote",
+          "confidence",
+        ]),
+      },
+      {
+        name: `in_${i}`,
+        root: edgeProps(step("out_e", v(`q_${i}`), E.FROM_SECTION)),
+      },
+      {
+        name: `sections_${i}`,
+        root: values(dedup(step("out", v(`q_${i}`), E.FROM_SECTION)), [
+          "$id",
+          "ordinal",
+        ]),
+      },
+    ]),
+    Object.fromEntries(
+      documents.map((d, i) => [`doc_${i}`, { value: d, type: "string" }]),
+    ),
+  );
+}
+
+/** documentQuotesRequest's answer: every quote of each document, at its place. */
+export function parseDocumentQuotes(
+  body: unknown,
+  documents: readonly string[],
+): FactQuote[] {
+  const data = isRecord(body) ? body : {};
+  return documents.flatMap((documentId, i) => {
+    const ordinal = new Map(
+      rows(data[`sections_${i}`]).flatMap((r) => {
+        const id = int(r.$id),
+          o = int(r.ordinal);
+        return id !== undefined && o !== undefined ? [[id, o] as const] : [];
+      }),
+    );
+    const section = new Map(
+      rows(data[`in_${i}`]).flatMap((e) => {
+        const from = int(e.$from),
+          at = ordinal.get(int(e.$to) ?? -1);
+        return from !== undefined && at !== undefined
+          ? [[from, at] as const]
+          : [];
+      }),
+    );
+    return rows(data[`quotes_${i}`]).flatMap((q): FactQuote[] => {
+      const at = section.get(int(q.$id) ?? -1),
+        factKey = str(q.fact_key),
+        link = str(q.link),
+        start = int(q.start),
+        end = int(q.end);
+      return at !== undefined &&
+        factKey &&
+        link &&
+        start !== undefined &&
+        end !== undefined
+        ? [
+            {
+              documentId,
+              factKey,
+              link,
+              section: at,
+              start,
+              end,
+              quote: str(q.quote) || "",
+              confidence: num(q.confidence),
+            },
+          ]
+        : [];
+    });
+  });
 }

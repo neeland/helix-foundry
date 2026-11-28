@@ -1,10 +1,15 @@
 import { isFoundryLabel } from "../../../shared/foundry-labels";
-import type { DynamicQueryRequest, JsonValue } from "../explore/database-query";
+import {
+  readRequest,
+  type Ast,
+  type DynamicQueryRequest,
+  type JsonValue,
+  type ReadEntry,
+  type ReadParam,
+  type ReadParamType,
+} from "../explore/database-query";
 import {
   MAX_COUNTS,
-  countCost,
-  countEntries,
-  countOf,
   scopedPredicates,
   type Scope,
 } from "../explore/load-scope";
@@ -17,11 +22,13 @@ import {
   type Readable,
   type TypeNaming,
 } from "../explore/naming";
+import { helixDateTime } from "../../../shared/datetime";
+import { isRecord } from "../../../shared/json";
 
 // Records: an ontology's database as a table, one type of a load's version
 // at a time. Every read is a v3 dynamic read query run with the user's
 // session (POST /v1/databases:query-read, ../explore/database-query.ts),
-// scoped to one load or to Other data (../explore/load-scope.ts); this
+// scoped to one load (../explore/load-scope.ts); this
 // module builds them and reads their answers, trusting nothing in them.
 //
 // - Types are counted from Helix's bitmaps (`count` over `$label ==` and
@@ -33,7 +40,10 @@ import {
 // - Search folds the text as the ontology agent folds names and looks for it
 //   in the type's normalized names (`<prop>__nn`), its names and its key; a
 //   filter is one equality, on the normalized name for a names prop. Both
-//   scan the type's nodes; their matches are counted up to countCap.
+//   scan the type's nodes; their matches are counted up to countCap. A
+//   datetime prop holds Helix's DateTime, which equals only a `date_time`
+//   parameter's DateTime (never text, and `contains` never matches one), and
+//   which `order_by` sorts by its instant.
 // - Offset paging reads every row before the page, so pages stop at
 //   maxOffset: past it, a search or a filter narrows the type instead.
 
@@ -52,10 +62,6 @@ export const RECORDS_LIMITS = Object.freeze({
 
 // ---------------------------------------------------------------- AST
 
-type Ast = { [key: string]: JsonValue };
-type Param = { value: JsonValue; type: JsonValue };
-type Entry = { name: string; root: Ast };
-
 const literal = (n: number): Ast => ({ literal: Math.max(0, Math.floor(n)) });
 const and = (...predicates: Ast[]): Ast =>
   predicates.length === 1 ? predicates[0]! : { and: { predicates } };
@@ -72,35 +78,9 @@ const limit = (input: Ast, n: number): Ast => ({
   limit: { input, count: literal(n) },
 });
 
-function request(
-  name: string,
-  entries: Entry[],
-  params: Record<string, Param> = {},
-): DynamicQueryRequest {
-  return {
-    request_type: "read",
-    query_name: name,
-    query: {
-      read: {
-        entries: entries.map((e) => ({
-          query: { name: e.name, root: e.root },
-        })),
-        returns: entries.map((e) => e.name),
-      },
-    },
-    parameters: Object.fromEntries(
-      Object.entries(params).map(([k, p]) => [k, p.value]),
-    ),
-    parameter_types: Object.fromEntries(
-      Object.entries(params).map(([k, p]) => [k, p.type]),
-    ),
-  };
-}
-
 type Row = Record<string, unknown>;
-const isRow = (v: unknown): v is Row =>
-  !!v && typeof v === "object" && !Array.isArray(v);
-const rows = (v: unknown): Row[] => (Array.isArray(v) ? v.filter(isRow) : []);
+const rows = (v: unknown): Row[] =>
+  Array.isArray(v) ? v.filter(isRecord) : [];
 const total = (v: unknown) =>
   typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
 
@@ -112,7 +92,7 @@ const total = (v: unknown) =>
  * (the agent refuses such names).
  *
  * @example
- * recordTypes({ version: null, types: new Map(), links: new Set() }); // []
+ * recordTypes(NO_NAMING); // []
  */
 export function recordTypes(naming: Naming): TypeNaming[] {
   return [...naming.types.values()]
@@ -123,33 +103,30 @@ export function recordTypes(naming: Naming): TypeNaming[] {
 
 /**
  * How many nodes each type has in the scope, from bitmaps: the type's and
- * the load's intersected, or for Other data the type's less every load's.
- * At most maxTypes types, in requests of at most MAX_COUNTS counts (in
- * Other data a type a version names takes one per load besides its own,
- * see countCost), read one after another.
+ * the load's intersected. At most maxTypes types, in requests of at most
+ * MAX_COUNTS counts, read one after another.
  */
 export function typeCountsRequests(
   scope: Scope,
   types: string[],
 ): { request: DynamicQueryRequest; types: string[] }[] {
-  const batches = types
-    .slice(0, RECORDS_LIMITS.maxTypes)
-    .reduce<{ types: string[]; cost: number }[]>((out, t) => {
-      const cost = countCost(scope, "node", t),
-        last = out[out.length - 1];
-      if (last && last.cost + cost <= MAX_COUNTS) {
-        last.types.push(t);
-        last.cost += cost;
-      } else out.push({ types: [t], cost });
-      return out;
-    }, []);
-  return batches.map((b) => ({
-    types: b.types,
-    request: request(
+  const listed = types.slice(0, RECORDS_LIMITS.maxTypes);
+  const batches = Array.from(
+    { length: Math.ceil(listed.length / MAX_COUNTS) },
+    (_, k) => listed.slice(k * MAX_COUNTS, (k + 1) * MAX_COUNTS),
+  );
+  return batches.map((batch) => ({
+    types: batch,
+    request: readRequest(
       "foundry_record_counts",
-      b.types.flatMap((t, i) =>
-        countEntries(scope, "node", t, `count_${i}`, count),
-      ),
+      batch.map((t, i) => ({
+        name: `count_${i}`,
+        root: count({
+          nodes_where: {
+            predicate: { and: { predicates: scopedPredicates(scope, t) } },
+          },
+        }),
+      })),
     ),
   }));
 }
@@ -157,17 +134,13 @@ export function typeCountsRequests(
 /** Each type's count from typeCountsRequests' answers, or null when one doesn't say. */
 export function parseTypeCounts(
   bodies: readonly unknown[],
-  scope: Scope,
   batches: readonly { types: string[] }[],
 ): Map<string, number | null> {
   return new Map(
     batches.flatMap((b, k) => {
       const body = bodies[k];
-      const data = isRow(body) ? body : {};
-      return b.types.map(
-        (t, i) =>
-          [t, countOf(data, scope, "node", t, `count_${i}`, total)] as const,
-      );
+      const data = isRecord(body) ? body : {};
+      return b.types.map((t, i) => [t, total(data[`count_${i}`])] as const);
     }),
   );
 }
@@ -339,24 +312,32 @@ const INTEGER = /^[+-]?\d+$/;
 export type Search =
   | { kind: "all" }
   | { kind: "none" }
-  | { kind: "match"; predicate: Ast; params: Record<string, Param> };
+  | { kind: "match"; predicate: Ast; params: Record<string, ReadParam> };
 
 /**
  * The search for `text` in a type: its normalized names contain the text
  * folded; its names or stored name contain it as typed; its string key
  * props contain it as typed, upper-cased or lower-cased; a numeric key
- * equals it; a type known by its name has its normalized name contain it.
+ * equals it; a datetime key equals it when it is RFC 3339 (as a `date_time`
+ * parameter, to the millisecond); a type known by its name has its
+ * normalized name contain it.
  */
 export function searchOf(t: TypeNaming, text: string): Search {
   const q = text.trim();
   if (!q) return { kind: "all" };
   const qn = normalizeName(q),
-    n = Number(q);
+    n = Number(q),
+    at = helixDateTime(q);
   const type = (p: string) =>
     t.props.find((x) => x.name === p)?.type || "string";
   const preds = new Map<string, Ast>(),
-    params: Record<string, Param> = {};
-  const add = (pred: Ast, param: string, value: JsonValue, kind: string) => {
+    params: Record<string, ReadParam> = {};
+  const add = (
+    pred: Ast,
+    param: string,
+    value: JsonValue,
+    kind: ReadParamType,
+  ) => {
     preds.set(JSON.stringify(pred), pred);
     params[param] = { value, type: kind };
   };
@@ -371,6 +352,8 @@ export function searchOf(t: TypeNaming, text: string): Search {
         add(eq(k, "qi"), "qi", n, "i64");
     } else if (type(k) === "float") {
       if (Number.isFinite(n)) add(eq(k, "qf"), "qf", n, "f64");
+    } else if (type(k) === "datetime") {
+      if (at) add(eq(k, "qd"), "qd", at, "date_time");
     } else {
       // `contains` keeps case, and keys are often upper or lower case
       // throughout: try those too, in the same scan.
@@ -392,16 +375,18 @@ export function searchOf(t: TypeNaming, text: string): Search {
 
 /** A filter's equality, or why its value can't be one. */
 export type Filter =
-  | { ok: true; property: string; value: JsonValue; type: string }
+  | { ok: true; property: string; value: JsonValue; type: ReadParamType }
   | { ok: false; error: string };
 
 /**
  * The equality a filter on `field` reads `raw` as, by the prop's type: a
- * whole number, a number, true or false, or text (a names prop compares
- * its normalized form, so case and punctuation don't matter).
+ * whole number, a number, true or false, an RFC 3339 instant (Helix's
+ * DateTime of it, to the millisecond), or text (a names prop compares its
+ * normalized form, so case and punctuation don't matter).
  *
  * @example
  * filterOf({ name: "Invoice", props: [{ name: "amount_due", type: "integer" }], key: [], names: [] }, "amount_due", "54000"); // { ok: true, property: "amount_due", value: 54000, type: "i64" }
+ * filterOf({ name: "Invoice", props: [{ name: "created_at", type: "datetime" }], key: [], names: [] }, "created_at", "2026-01-05T10:00:00+01:00"); // { ok: true, property: "created_at", value: "2026-01-05T09:00:00.000Z", type: "date_time" }
  */
 export function filterOf(t: TypeNaming, field: string, raw: string): Filter {
   const column = columnsOf(t).find(
@@ -432,6 +417,16 @@ export function filterOf(t: TypeNaming, field: string, raw: string): Filter {
       return b === undefined
         ? { ok: false, error: "Enter true or false." }
         : { ok: true, property: field, value: b, type: "bool" };
+    }
+    case "datetime": {
+      const at = helixDateTime(v);
+      return at
+        ? { ok: true, property: field, value: at, type: "date_time" }
+        : {
+            ok: false,
+            error:
+              "Enter a date and time, such as 2026-03-14T09:30:00Z (kept to the millisecond).",
+          };
     }
   }
   const nn = folded(t, field);
@@ -486,9 +481,9 @@ export function pageRead(
 ): PageRead {
   const search = searchOf(t, view.search);
   if (search.kind === "none") return { kind: "none" };
-  const params: Record<string, Param> =
+  const params: Record<string, ReadParam> =
     search.kind === "match" ? { ...search.params } : {};
-  const where: Ast[] = scopedPredicates(scope, "node", t.name);
+  const where: Ast[] = scopedPredicates(scope, t.name);
   const filter = activeFilter(view);
   if (filter) {
     const f = filterOf(t, filter.field, filter.value);
@@ -510,7 +505,7 @@ export function pageRead(
     };
   const page = Math.min(Math.max(view.page, 0), MAX_PAGE),
     offset = page * RECORDS_LIMITS.page;
-  const entries: Entry[] = [
+  const entries: ReadEntry[] = [
     {
       name: "rows",
       root: {
@@ -534,7 +529,7 @@ export function pageRead(
     });
   return {
     kind: "read",
-    request: request("foundry_records", entries, params),
+    request: readRequest("foundry_records", entries, params),
     offset,
   };
 }
@@ -556,6 +551,11 @@ export type RecordsPage = {
   more: boolean;
   // A search's or filter's matches: `capped` when there are more than countCap.
   matched: { count: number; capped: boolean } | null;
+  // Through source grants that hold only part of it: the view's filter or
+  // search can't be run, and why; or its sort wasn't, and these rows are in
+  // the entities' order.
+  refused?: string;
+  notice?: string;
 };
 
 /** Reads pageRead's answer. */
@@ -564,7 +564,7 @@ export function parsePage(
   naming: Naming,
   t: TypeNaming,
 ): RecordsPage {
-  const data = isRow(body) ? body : {};
+  const data = isRecord(body) ? body : {};
   const found = rows(data.rows).flatMap((r): RecordRow[] => {
     const dbId = r.$id;
     if (typeof dbId !== "number" || !Number.isInteger(dbId)) return [];
@@ -616,8 +616,9 @@ export function pageSpan(
   capped: boolean,
   more = false,
 ) {
-  const first = shown ? page * RECORDS_LIMITS.page + 1 : 0,
-    last = page * RECORDS_LIMITS.page + shown;
+  const size = RECORDS_LIMITS.page;
+  const first = shown ? page * size + 1 : 0,
+    last = page * size + shown;
   const of =
     total === null
       ? ""
@@ -629,9 +630,9 @@ export function pageSpan(
     // An empty page past the last still says how many there are.
     text: shown ? `${n(first)}–${n(last)}${of}` : total ? `0${of}` : "",
     prev: page > 0,
-    next: more && page < MAX_PAGE,
+    next: more && (page + 1) * size <= RECORDS_LIMITS.maxOffset,
     // More rows than paging reaches: a search or a filter gets to the rest.
-    deep: more && page >= MAX_PAGE,
+    deep: more && (page + 1) * size > RECORDS_LIMITS.maxOffset,
   };
 }
 

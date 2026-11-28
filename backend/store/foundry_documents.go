@@ -144,15 +144,21 @@ func (s *mysqlDB) ListFoundryDocuments(ctx context.Context, workspaceID, setID, 
 	return s.listFoundryDocuments(ctx, "", conds, args, pageToken, limit)
 }
 
-// ListFoundryOntologyDocuments returns what an ontology reads, newest first
+// ListFoundryOntologyDocuments returns what an ontology reads (of the
+// documents held names alone, when it names any, so a page and its token say
+// nothing of the rest: a grantee's part of a load),
+// newest first
 // (by foundryDocumentNewest), a page at a time: the documents of its current
 // load (currentLoadID, empty for none), and the uploaded documents of scope,
 // the sets the version that reads its new uploads reads. Deleted documents
 // are left out. filter keeps those the current load holds as it says.
-func (s *mysqlDB) ListFoundryOntologyDocuments(ctx context.Context, workspaceID, currentLoadID string, scope []string,
+func (s *mysqlDB) ListFoundryOntologyDocuments(ctx context.Context, workspaceID, currentLoadID string, scope []string, held *[]string,
 	filter model.FoundryDocumentFilter, pageToken string, limit int) ([]*model.FoundryDocument, string, error) {
 	if !filter.Valid() {
 		return nil, "", fmt.Errorf("list foundry ontology documents: unknown filter %q", filter)
+	}
+	if held != nil && len(*held) == 0 {
+		return nil, "", nil
 	}
 	read := "EXISTS (SELECT 1 FROM foundry_load_documents m WHERE m.load_id=? AND m.document_id=d.id)"
 	args := []any{currentLoadID, workspaceID, currentLoadID}
@@ -161,6 +167,10 @@ func (s *mysqlDB) ListFoundryOntologyDocuments(ctx context.Context, workspaceID,
 		args = append(args, toAnySlice(scope)...)
 	}
 	conds := []string{"d.workspace_id=?", "d.status<>'deleted'", foundryDocumentOwnerLive, read}
+	if held != nil {
+		conds = append(conds, "d.id IN ("+idPlaceholders(len(*held))+")")
+		args = append(args, toAnySlice(*held)...)
+	}
 	switch filter {
 	case model.FoundryDocumentFilterWaiting:
 		// A table file is never extracted, so it never waits.
@@ -200,8 +210,7 @@ func (s *mysqlDB) listFoundryDocuments(ctx context.Context, join string, conds [
 	if err != nil {
 		return nil, "", err
 	}
-	defer rows.Close()
-	out, err := scanFoundryDocuments(rows)
+	out, err := scanAll(rows, scanFoundryDocument)
 	if err != nil {
 		return nil, "", err
 	}
@@ -258,7 +267,7 @@ func (s *mysqlDB) CompleteFoundryDocumentUpload(ctx context.Context, workspaceID
 WHERE id=? AND workspace_id=? AND status='pending_upload'`, id, workspaceID); err != nil {
 			return err
 		}
-		if err := tx.queueFoundryFileRead(ctx, id); err != nil {
+		if err := tx.queueFoundryFileRead(ctx, []string{id}); err != nil {
 			return err
 		}
 		var setID string
@@ -339,16 +348,7 @@ FROM foundry_ontologies WHERE workspace_id=? AND deleted_at IS NULL ORDER BY cre
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*model.FoundryOntology
-	for rows.Next() {
-		o, err := scanFoundryOntology(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, o)
-	}
-	return out, rows.Err()
+	return scanAll(rows, scanFoundryOntology)
 }
 
 // fanOutFoundryDocuments has every ontology that reads set setID read ids,
@@ -539,8 +539,7 @@ ORDER BY `+foundryDocumentNewest+` DESC, d.id DESC LIMIT ?`, append(append([]any
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanFoundryDocuments(rows)
+	return scanAll(rows, scanFoundryDocument)
 }
 
 // mediaTypeArgs are types as query arguments.
@@ -611,8 +610,7 @@ func (s *mysqlDB) ListPendingFoundryDocuments(ctx context.Context, loadID string
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanFoundryDocuments(rows)
+	return scanAll(rows, scanFoundryDocument)
 }
 
 // countWaitingFoundryDocuments counts the documents a load still waits for.
@@ -634,9 +632,9 @@ func (s *mysqlDB) countUnrecordedFoundryDocuments(ctx context.Context, loadID st
 	return n, err
 }
 
-const foundryExtractionColumns = `load_id, document_id, ontology_id, workspace_id, job_id, status, duplicate_of, error_code, error_retryable,
+const foundryExtractionColumns = `load_id, document_id, ontology_id, workspace_id, job_id, status, duplicate_of, error_code, error_retryable, model_failure,
        sections, entities, mentions, facts, reviews, unresolved, rejected, usd_micros, input_tokens, output_tokens,
-       artifact_key, finished_at, attributes, attribute_reviews, prop_conflicts, created, identifiers_unverified, attributes_over_entries, resolved_user, resolved_adjudicated, resolved_identifier, resolved_name, resolved_alias, resolved_created`
+       artifact_key, finished_at, attributes, attribute_reviews, prop_conflicts, created, identifiers_unverified, attributes_over_entries, resolved_user, resolved_adjudicated, resolved_identifier, resolved_name, resolved_alias, resolved_created, resolved_carried, names`
 
 // GetFoundryDocumentExtraction returns what extracting a document into a
 // load made of it.
@@ -675,18 +673,6 @@ func (s *mysqlDB) FoundryLoadHoldsDocument(ctx context.Context, loadID, document
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM foundry_load_documents WHERE load_id=? AND document_id=?`, loadID, documentID).Scan(&n)
 	return n > 0, err
-}
-
-func scanFoundryDocuments(rows *sql.Rows) ([]*model.FoundryDocument, error) {
-	var out []*model.FoundryDocument
-	for rows.Next() {
-		d, err := scanFoundryDocument(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
 }
 
 func scanFoundryDocument(scanner rowScanner) (*model.FoundryDocument, error) {
@@ -735,12 +721,13 @@ func scanFoundryDocument(scanner rowScanner) (*model.FoundryDocument, error) {
 func scanFoundryExtraction(scanner rowScanner) (*model.FoundryDocumentExtraction, error) {
 	var e model.FoundryDocumentExtraction
 	var status string
-	var duplicateOf, errorCode, artifactKey sql.NullString
+	var duplicateOf, errorCode, modelFailure, artifactKey sql.NullString
 	var retryable sql.NullBool
+	var names []byte
 	c := &e.Counts
-	if err := scanner.Scan(&e.LoadID, &e.DocumentID, &e.OntologyID, &e.WorkspaceID, &e.JobID, &status, &duplicateOf, &errorCode, &retryable,
+	if err := scanner.Scan(&e.LoadID, &e.DocumentID, &e.OntologyID, &e.WorkspaceID, &e.JobID, &status, &duplicateOf, &errorCode, &retryable, &modelFailure,
 		&c.Sections, &c.Entities, &c.Mentions, &c.Facts, &c.Reviews, &c.Unresolved, &c.Rejected,
-		&e.USDMicros, &e.InputTokens, &e.OutputTokens, &artifactKey, &e.FinishedAt, &c.Attributes, &c.AttributeReviews, &c.PropConflicts, &c.Created, &c.IdentifiersUnverified, &c.AttributesOverEntries, &c.ResolvedUser, &c.ResolvedAdjudicated, &c.ResolvedIdentifier, &c.ResolvedName, &c.ResolvedAlias, &c.ResolvedCreated); err != nil {
+		&e.USDMicros, &e.InputTokens, &e.OutputTokens, &artifactKey, &e.FinishedAt, &c.Attributes, &c.AttributeReviews, &c.PropConflicts, &c.Created, &c.IdentifiersUnverified, &c.AttributesOverEntries, &c.ResolvedUser, &c.ResolvedAdjudicated, &c.ResolvedIdentifier, &c.ResolvedName, &c.ResolvedAlias, &c.ResolvedCreated, &c.ResolvedCarried, &names); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrNotFound
 		}
@@ -751,10 +738,12 @@ func scanFoundryExtraction(scanner rowScanner) (*model.FoundryDocumentExtraction
 		e.DuplicateOf = &duplicateOf.String
 	}
 	if errorCode.Valid {
-		e.Error = &model.FoundryExtractionError{Code: model.FoundryExtractionErrorCode(errorCode.String), Retryable: retryable.Bool}
+		e.Error = &model.FoundryExtractionError{Code: model.FoundryExtractionErrorCode(errorCode.String), Retryable: retryable.Bool,
+			ModelFailure: modelFailure.String}
 	}
 	if artifactKey.Valid {
 		e.ArtifactKey = &artifactKey.String
 	}
+	e.Names = scanFoundryDocumentNames(names)
 	return &e, nil
 }

@@ -51,6 +51,17 @@
           "description": "What the ontology or the data would need, in plain text.",
           "type": "string"
         },
+        "kind": {
+          "description": "What kind of gap it is. Absent only from a result of a contract before 4.7.0.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GapKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reason": {
           "description": "Why not, in plain text.",
           "type": "string"
@@ -104,7 +115,7 @@
   ],
   "$defs": {
     "Aggregate": {
-      "description": "An aggregate of a numeric property, over all of a position's entities or by groups.",
+      "description": "An aggregate of a number of each entity, over all of a position's entities or by groups.",
       "type": "object",
       "properties": {
         "at": {
@@ -135,20 +146,41 @@
           "format": "uint",
           "default": 50,
           "minimum": 0
-        },
-        "prop": {
-          "description": "The property: an integer or float.",
-          "type": "string"
         }
       },
-      "additionalProperties": false,
+      "oneOf": [
+        {
+          "description": "A property.",
+          "type": "object",
+          "properties": {
+            "prop": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prop"
+          ]
+        },
+        {
+          "description": "A number from two properties.",
+          "type": "object",
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "required": [
+            "expr"
+          ]
+        }
+      ],
       "required": [
         "fn",
         "at",
-        "prop",
         "group_by",
         "limit"
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "AggregateGroup": {
       "description": "One group of an aggregate.",
@@ -161,6 +193,12 @@
             "null"
           ],
           "format": "double"
+        },
+        "skipped": {
+          "description": "How many of the group's entities a computed measure (`expr`) had no value for, so the\naggregate leaves them out; 0 (and absent) for a property.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "value": {
           "description": "The group's value; `null` for the entities without one."
@@ -222,7 +260,7 @@
               }
             },
             "total": {
-              "description": "How many distinct rows there are in all.",
+              "description": "How many distinct rows there are in all; for a reader who sees only some of them,\nhow many it was shown.",
               "type": "integer",
               "format": "uint64",
               "minimum": 0
@@ -289,6 +327,12 @@
             "kind": {
               "type": "string",
               "const": "aggregate"
+            },
+            "skipped": {
+              "description": "How many of the entities a computed measure (`expr`) had no value for, so the\naggregate leaves them out; 0 (and absent) for a property.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
             },
             "value": {
               "description": "Its value; `null` for a mean, least or greatest of no values.",
@@ -411,7 +455,7 @@
       ]
     },
     "Column": {
-      "description": "One column of rows.",
+      "description": "One column of rows: a position's entity, a property of it (`prop`), or a number from two\n(`expr`).",
       "type": "object",
       "properties": {
         "at": {
@@ -420,8 +464,19 @@
           "format": "uint",
           "minimum": 0
         },
+        "expr": {
+          "description": "A number from two properties.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "prop": {
-          "description": "A property, or `name`; the entity itself if `null`.",
+          "description": "A property, or `name`; the entity if neither.",
           "type": [
             "string",
             "null"
@@ -430,6 +485,20 @@
         }
       },
       "additionalProperties": false,
+      "not": {
+        "properties": {
+          "expr": {
+            "type": "object"
+          },
+          "prop": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prop",
+          "expr"
+        ]
+      },
       "required": [
         "at",
         "prop"
@@ -448,7 +517,7 @@
           "type": "string"
         },
         "value": {
-          "description": "A value of the property's type: a string, number or boolean; for a date or datetime\nalso `today`, `today-30d` or `today+7d` (days from the read's `as_of`). None for\n`is_null` and `not_null`.",
+          "description": "A value of the property's type: a string, number or boolean; for a date or datetime\nalso `today`, `today-30d` or `today+7d` (days from today; a datetime's at its midnight\nUTC); for a datetime also a UTC period (`2026`, `2026-03`, `2026-03-14`), as its span\n(`!=` refused). None for `is_null` and `not_null`.",
           "default": null
         }
       },
@@ -561,6 +630,65 @@
     "EvidenceId": {
       "description": "The id of a stored tool result, such as `e17`: every number the user sees cites one.\nIds order by number.",
       "type": "string"
+    },
+    "Expr": {
+      "description": "A number from two properties of the entity: none where either has none, a date isn't to the\nday, or it isn't finite (a ratio by zero). A column shows none as `null`, an order puts it\nwith the absent, and an aggregate skips it and counts it in `skipped`.",
+      "oneOf": [
+        {
+          "description": "Days from the first date or datetime to the second (a date from its midnight UTC). Either\nmay be a time: `today`, `today-30d`, an ISO date or an RFC 3339 instant.",
+          "type": "object",
+          "properties": {
+            "days_between": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "days_between"
+          ]
+        },
+        {
+          "description": "The first minus the second: an integer of two integers, else a float.",
+          "type": "object",
+          "properties": {
+            "diff": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "diff"
+          ]
+        },
+        {
+          "description": "The first divided by the second.",
+          "type": "object",
+          "properties": {
+            "ratio": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ratio"
+          ]
+        }
+      ]
     },
     "FactRef": {
       "description": "A stated fact.",
@@ -755,6 +883,36 @@
         }
       ]
     },
+    "GapKind": {
+      "description": "What the load lacks that the question needs.",
+      "oneOf": [
+        {
+          "description": "No state the load records covers the time asked about: before what it records begins.",
+          "type": "string",
+          "const": "uncovered"
+        },
+        {
+          "description": "The time asked about is after the time the question is answered as of: its `valid_at`,\nelse when it was asked (`asked_at`).",
+          "type": "string",
+          "const": "after_as_of"
+        },
+        {
+          "description": "The ontology declares no link for the relation asked about.",
+          "type": "string",
+          "const": "undeclared_relation"
+        },
+        {
+          "description": "The ontology declares no property for what is asked of an entity.",
+          "type": "string",
+          "const": "undeclared_property"
+        },
+        {
+          "description": "The entity asked about is in no source.",
+          "type": "string",
+          "const": "absent"
+        }
+      ]
+    },
     "GroupBy": {
       "description": "What an aggregate groups by.",
       "type": "object",
@@ -824,6 +982,27 @@
         "count"
       ]
     },
+    "KeyValues": {
+      "description": "A key's plain values: the value, or an object of each key property's value.",
+      "anyOf": [
+        {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "minProperties": 1
+        }
+      ]
+    },
     "Op": {
       "description": "How a condition tests.",
       "oneOf": [
@@ -874,18 +1053,39 @@
           "description": "Greatest first.",
           "type": "boolean",
           "default": false
-        },
-        "prop": {
-          "description": "The property, or `name`.",
-          "type": "string"
         }
       },
-      "additionalProperties": false,
+      "oneOf": [
+        {
+          "description": "A property.",
+          "type": "object",
+          "properties": {
+            "prop": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prop"
+          ]
+        },
+        {
+          "description": "A number from two properties.",
+          "type": "object",
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "required": [
+            "expr"
+          ]
+        }
+      ],
       "required": [
         "at",
-        "prop",
         "desc"
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "Query": {
       "description": "A typed question over a load (see the [module](self)).",
@@ -1146,8 +1346,14 @@
           "default": 50,
           "minimum": 0
         },
+        "offset": {
+          "description": "How many rows, in order, to pass over first: the next page's is this page's plus its\n`limit`. At most 10,000.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
         "order_by": {
-          "description": "The order: a property of a position the columns name, then the entities; by the\nentities alone if `null`.",
+          "description": "The order: a property of a position the columns name, then a text start's rank, then\nthe entities.",
           "anyOf": [
             {
               "$ref": "#/$defs/OrderBy"
@@ -1171,7 +1377,7 @@
       "type": "object",
       "properties": {
         "ids": {
-          "description": "Only these entities, by their stored identity (a named type's normalized name, a\nkeyed type's key encoding), at most 1,000; every entity of the type if `null`.",
+          "description": "Only these entities, by their ids as reads return them, at most 1,000; every entity of\nthe type if `null`.",
           "type": [
             "array",
             "null"
@@ -1181,8 +1387,19 @@
             "type": "string"
           }
         },
+        "keys": {
+          "description": "Only these, by their keys' plain values, at most 1,000.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/KeyValues"
+          },
+          "maxItems": 1000
+        },
         "text": {
-          "description": "A text search of the type's names, over what rows and documents created alike: the\nquery starts from its best 100 matches by score, so it finds names that share words\nwith the text rather than testing them (use `where` with `contains` for that). At most\n256 bytes, with a word to search for; not with `ids`, and only for a type with names.",
+          "description": "A search of the type's names, key and identifiers, over rows and documents alike: the\nquery starts from its best 100 matches, exact ones first, then names it begins, then\nshared words; rows keep that order unless `order_by`. It finds rather than tests (use\n`where` with `contains` for that). At most 256 bytes; not with `ids` or `keys`.",
           "type": [
             "string",
             "null"
@@ -1483,6 +1700,37 @@
         "usd"
       ]
     },
+    "ValidRef": {
+      "description": "When a version's state held, by valid time: from `from` until `to` (exclusive).",
+      "type": "object",
+      "properties": {
+        "day": {
+          "description": "A source's day with no time of day: `from` is then the next midnight UTC.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "from": {
+          "description": "When it is first known to hold.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "to": {
+          "description": "When it stopped holding, if it did.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from"
+      ]
+    },
     "VersionOf": {
       "description": "What a recorded version is of: an entity, one of its properties, a fact, or a violation record. One key names which.",
       "oneOf": [
@@ -1591,6 +1839,17 @@
         "tx": {
           "description": "The transaction, by the load's id for it.",
           "type": "string"
+        },
+        "valid": {
+          "description": "When the state held, by valid time: on a history step or a past value its statements date. Absent on what was recorded before valid times were kept.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValidRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,

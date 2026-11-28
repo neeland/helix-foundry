@@ -30,7 +30,7 @@ import (
 
 var syncDocuments = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "helix_foundry_sync_documents_total",
-	Help: "Connector documents by kind and what a sync did with each: added, replaced, updated, kept, over_cap, outside_window, paused, removed or truncated.",
+	Help: "Connector documents by kind and what a sync did with each: added, replaced, updated, kept, over_cap, outside_window, paused, dropped, removed, expired (left the source's retention) or truncated.",
 }, []string{"kind", "outcome"})
 
 // documentStore holds documents' bytes (document.Store).
@@ -133,6 +133,9 @@ type batch struct {
 	text   [][]byte // add's bytes, in order
 	update []model.ConnectorDocumentUpdate
 	remove []string
+	// expire are removals the stream says left the source's retention
+	// (connector.Stream.Expired): they leave every load.
+	expire []string
 	size   int
 	// held and gone are what the publish makes of the live index, by
 	// external id; no id is in both, and each of gone is held now.
@@ -142,7 +145,7 @@ type batch struct {
 	outcomes map[string]int
 }
 
-func (b *batch) empty() bool { return len(b.add)+len(b.update)+len(b.remove) == 0 }
+func (b *batch) empty() bool { return len(b.add)+len(b.update)+len(b.remove)+len(b.expire) == 0 }
 
 // openDocuments takes, after table selection, the kind's on streams whose
 // table the sync reads, makes sure each has its set (EnsureConnectorDocumentSet,
@@ -156,7 +159,7 @@ func (r *run) openDocuments(ctx context.Context, tables []connector.Table) (*doc
 		return d, nil
 	}
 	// Zero limits would cut every text to nothing or remove every document.
-	if r.s.Documents == nil || r.s.MonthBudget == nil || r.s.MaxDocumentBytes < 1 || r.s.MaxPerStream < 1 || r.s.PurgeGrace <= 0 {
+	if r.s.Documents == nil || r.s.MonthBudget == nil || r.s.MaxDocumentBytes < 1 || r.s.MaxPDFBytes < 1 || r.s.MaxPerStream < 1 || r.s.PurgeGrace <= 0 {
 		return nil, retryable(errors.New("the syncer's document store, budget or limits are not set"))
 	}
 	sets, err := r.s.DB.ListFoundryDocumentSets(ctx, r.sync.WorkspaceID)
@@ -372,7 +375,11 @@ func (d *documents) Want(name, externalID, version string) bool {
 // update in place when its bytes are the held document's, else a new
 // document that replaces the held one, if any. Under KeepNewest, the held
 // document at the same version, bytes and time is kept, with nothing
-// queued, and the window is then trimmed back to n (trim).
+// queued, and the window is then trimmed back to n (trim). A PDF stream's
+// document is the file whole: any bytes, never cut, and one over
+// MaxPDFBytes is dropped (Drop), which removes what the stream holds of it.
+// A new one is stored with its read queued (PublishConnectorDocuments); one
+// whose bytes are the held one's keeps the held one's read.
 func (d *documents) Put(ctx context.Context, name string, doc connector.Document) error {
 	if d.err != nil {
 		return d.err
@@ -381,6 +388,7 @@ func (d *documents) Put(ctx context.Context, name string, doc connector.Document
 	if err != nil {
 		return d.fail(err)
 	}
+	pdf := model.FoundryMediaType(s.Format.MediaType()).ReadKind() == model.FoundryReadPDF
 	reason := ""
 	switch {
 	case !s.wanted[doc.ExternalID]:
@@ -389,18 +397,26 @@ func (d *documents) Put(ctx context.Context, name string, doc connector.Document
 		reason = "its version must be 1 to 128 printable ASCII characters"
 	case doc.At.IsZero() || doc.At.Year() < 1000 || doc.At.Year() > 9999:
 		reason = "its time is missing or out of range"
-	case len(doc.Text) == 0 || !utf8.Valid(doc.Text):
-		reason = "its text is empty or not UTF-8"
+	case len(doc.Text) == 0:
+		reason = "it is empty"
+	case !pdf && !utf8.Valid(doc.Text):
+		reason = "its text is not UTF-8"
 	}
 	if reason != "" {
 		return d.fail(&connector.DocumentError{Stream: name, ExternalID: doc.ExternalID, Reason: reason})
+	}
+	if pdf && int64(len(doc.Text)) > d.r.s.MaxPDFBytes {
+		return d.Drop(name, doc.ExternalID)
 	}
 	delete(s.wanted, doc.ExternalID)
 	b := &s.batch
 	if b.held == nil {
 		b.held, b.gone, b.outcomes = map[string]model.ConnectorDocument{}, map[string]bool{}, map[string]int{}
 	}
-	text, truncated := truncate(doc.Text, d.r.s.MaxDocumentBytes)
+	text, truncated := doc.Text, false
+	if !pdf {
+		text, truncated = truncate(doc.Text, d.r.s.MaxDocumentBytes)
+	}
 	sum := sha256.Sum256(text)
 	// source_at holds microseconds, so a held time compares as it is stored.
 	at := doc.At.UTC().Truncate(time.Microsecond)
@@ -600,7 +616,7 @@ func (d *documents) flush(ctx context.Context, s *stream) error {
 	}
 	_, err := d.r.s.DB.PublishConnectorDocuments(ctx, model.ConnectorDocumentsPublish{
 		WorkspaceID: sync.WorkspaceID, ConnectorID: sync.ConnectorID, SetID: s.setID,
-		Add: b.add, Update: b.update, Remove: b.remove, Grace: d.r.s.PurgeGrace,
+		Add: b.add, Update: b.update, Remove: b.remove, Expire: b.expire, Grace: d.r.s.PurgeGrace,
 		Fan: model.FoundryDocumentFanOut{NewJobID: id.New, Budget: d.r.s.MonthBudget(d.r.s.now()), CanWrite: func(string) bool { return true },
 			SystemOnly: d.systemOnly},
 	}, sync.ID, leaseOwner(sync))
@@ -715,14 +731,21 @@ func (d *documents) prune(ctx context.Context) error {
 }
 
 // remove publishes the removal of the stream's documents of externalIDs, in
-// chunks of removeChunk.
+// chunks of removeChunk: expired, leaving every load, those the stream
+// says left the source's retention (connector.Stream.Expired).
 func (d *documents) remove(ctx context.Context, s *stream, externalIDs []string) error {
 	slices.Sort(externalIDs)
 	for chunk := range slices.Chunk(externalIDs, removeChunk) {
-		s.batch = batch{gone: map[string]bool{}, outcomes: map[string]int{"removed": len(chunk)}}
+		s.batch = batch{gone: map[string]bool{}, outcomes: map[string]int{}}
 		for _, externalID := range chunk {
 			s.batch.gone[externalID] = true
+			if s.Expired != nil && s.Expired(externalID) {
+				s.batch.expire = append(s.batch.expire, s.held[externalID].ID)
+				s.batch.outcomes["expired"]++
+				continue
+			}
 			s.batch.remove = append(s.batch.remove, s.held[externalID].ID)
+			s.batch.outcomes["removed"]++
 		}
 		if err := d.flush(ctx, s); err != nil {
 			return err

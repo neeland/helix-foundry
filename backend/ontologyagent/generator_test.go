@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/helixdb/helix-foundry/backend/agentquestion"
 	"github.com/helixdb/helix-foundry/backend/document"
 	"github.com/helixdb/helix-foundry/backend/ontologyagent/contracttest"
 	"github.com/helixdb/helix-foundry/backend/ontologygen"
@@ -122,6 +123,17 @@ func respond(status string) script {
 	return func(stream agentv1.Agent_TurnServer) error { return send(stream, testEvents, testResult(status, 1)) }
 }
 
+// asking is a result that ended needs_input at draft revision rev, its
+// question blocking.
+func asking(rev uint64) string {
+	return strings.Replace(testResult(`"needs_input"`, rev), `"blocking":false`, `"blocking":true`, 1)
+}
+
+// respondAsking sends the test events, then asking(rev).
+func respondAsking(rev uint64) script {
+	return func(stream agentv1.Agent_TurnServer) error { return send(stream, testEvents, asking(rev)) }
+}
+
 // refuse fails the call before any event, as the agent's own errors do.
 func refuse(code codes.Code) script {
 	return func(agentv1.Agent_TurnServer) error { return status.Error(code, "refused") }
@@ -162,6 +174,23 @@ type memStore struct {
 	consentErr error
 	// connectors are the workspace's connectors; nil is the Stripe one alone.
 	connectors []*model.Connector
+	// versions and generations are the ontology's, by id.
+	versions    map[string]*model.OntologyVersion
+	generations map[string]*model.OntologyGeneration
+}
+
+func (s *memStore) GetOntologyVersion(_ context.Context, ontologyID, id string) (*model.OntologyVersion, error) {
+	if v, ok := s.versions[id]; ok && v.OntologyID == ontologyID {
+		return v, nil
+	}
+	return nil, foundrystore.ErrNotFound
+}
+
+func (s *memStore) GetOntologyGeneration(_ context.Context, ontologyID, id string) (*model.OntologyGeneration, error) {
+	if g, ok := s.generations[id]; ok && g.OntologyID == ontologyID {
+		return g, nil
+	}
+	return nil, foundrystore.ErrNotFound
 }
 
 func (s *memStore) ListFoundryDocumentsByID(_ context.Context, workspaceID string, ids []string) (map[string]*model.FoundryDocument, error) {
@@ -459,7 +488,7 @@ func TestGenerator(t *testing.T) {
 		var h *harness
 		h = newHarness(t, func(stream agentv1.Agent_TurnServer) error {
 			staged = map[string]string{}
-			for _, name := range []string{"doc-md.md", "doc-mdx.md", "doc-txt.txt", "doc-inv.txt"} {
+			for _, name := range []string{"doc-md.md", "doc-mdx.md", "doc-txt.txt", "doc-vtt.txt", "doc-inv.txt"} {
 				body, _ := os.ReadFile(filepath.Join(h.generator.WorkDir, "generations", "gen-1", name))
 				staged[name] = string(body)
 			}
@@ -469,6 +498,7 @@ func TestGenerator(t *testing.T) {
 		h.documents.objects["ws/ws-1/documents/doc-txt/original"] = "Globex renews yearly."
 		h.documents.objects["ws/ws-1/documents/doc-mdx/original"] = "import X from 'x'\n\n# Guide\nInitech pays {total}.\n"
 		h.documents.objects["ws/ws-1/documents/doc-pdf/original"] = "%PDF-1.7"
+		h.documents.objects["ws/ws-1/documents/doc-vtt/original"] = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Ada>Initech renews in March.\n"
 		h.documents.objects["ws/ws-1/documents/doc-inv/original"] = "%PDF-1.7 the invoice"
 		invoiceText := "ws/ws-1/documents/doc-inv/read/standard-ab.txt"
 		h.documents.objects[invoiceText] = "Invoice 1042\n\fTerms\n"
@@ -485,6 +515,8 @@ func TestGenerator(t *testing.T) {
 				{ID: "doc-md", Name: "msa.md", MediaType: model.FoundryMediaMarkdown, SHA256: "aa", S3Key: "ws/ws-1/documents/doc-md/original"},
 				{ID: "doc-mdx", Name: "guide.mdx", MediaType: model.FoundryMediaMDX, SHA256: "ee", S3Key: "ws/ws-1/documents/doc-mdx/original"},
 				{ID: "doc-txt", Name: "renewals.txt", MediaType: model.FoundryMediaPlainText, SHA256: "bb", S3Key: "ws/ws-1/documents/doc-txt/original"},
+				// A transcript is staged as its turns, plain text.
+				{ID: "doc-vtt", Name: "renewal call.vtt", MediaType: model.FoundryMediaVTT, SHA256: "cc", S3Key: "ws/ws-1/documents/doc-vtt/original"},
 				// A read PDF is staged as the text its read stored.
 				{ID: "doc-inv", Name: "invoice.pdf", MediaType: model.FoundryMediaPDF, SHA256: "ff", S3Key: "ws/ws-1/documents/doc-inv/original",
 					Read: &model.FoundryFileRead{Status: model.FoundryFileReadSucceeded, ArtifactKey: &invoiceText}},
@@ -512,14 +544,16 @@ func TestGenerator(t *testing.T) {
 		// The fingerprint hashes the text staged, not the original, so an MDX
 		// blanked otherwise is measured afresh.
 		mdx := "                 \n\n# Guide\nInitech pays        .\n"
+		vtt := "[00:00:01] Ada: Initech renews in March.\n"
 		textHash := func(text string) string { sum := sha256.Sum256([]byte(text)); return hex.EncodeToString(sum[:]) }
 		fingerprint := sha256.Sum256([]byte("doc-md " + textHash("# MSA\nAcme Corp buys from us.") + "\ndoc-mdx " + textHash(mdx) +
-			"\ndoc-txt " + textHash("Globex renews yearly.") + "\ndoc-inv " + textHash("Invoice 1042\n\fTerms\n") + "\n"))
+			"\ndoc-txt " + textHash("Globex renews yearly.") + "\ndoc-vtt " + textHash(vtt) + "\ndoc-inv " + textHash("Invoice 1042\n\fTerms\n") + "\n"))
 		want := `{"id":"set-contracts","display_name":"Contracts","description":"Signed customer contracts","route":"extraction",` +
 			`"access":{"documents":{"files":[` +
 			`{"doc_id":"doc-md","path":"generations/gen-1/doc-md.md","media_type":"markdown","title":"msa.md"},` +
 			`{"doc_id":"doc-mdx","path":"generations/gen-1/doc-mdx.md","media_type":"markdown","title":"guide.mdx"},` +
 			`{"doc_id":"doc-txt","path":"generations/gen-1/doc-txt.txt","media_type":"plain_text","title":"renewals.txt"},` +
+			`{"doc_id":"doc-vtt","path":"generations/gen-1/doc-vtt.txt","media_type":"plain_text","title":"renewal call.vtt"},` +
 			`{"doc_id":"doc-inv","path":"generations/gen-1/doc-inv.txt","media_type":"plain_text","title":"invoice.pdf"}]}},` +
 			`"fingerprint":"` + hex.EncodeToString(fingerprint[:]) + `"}`
 		if len(req.Sources) != 4 || string(req.Sources[1]) != want {
@@ -534,6 +568,7 @@ func TestGenerator(t *testing.T) {
 			}
 		}
 		if staged["doc-md.md"] != "# MSA\nAcme Corp buys from us." || staged["doc-mdx.md"] != mdx || staged["doc-txt.txt"] != "Globex renews yearly." ||
+			staged["doc-vtt.txt"] != vtt ||
 			staged["doc-inv.txt"] != "Invoice 1042\n\fTerms\n" {
 			t.Fatalf("the agent found %q", staged)
 		}
@@ -570,25 +605,152 @@ func TestGenerator(t *testing.T) {
 		}
 	})
 
-	// A draft with open questions is still a draft; the website shows the questions.
-	t.Run("stores a draft that needs input, with its questions", func(t *testing.T) {
-		for status, want := range map[string]StatusKind{`"needs_input"`: StatusNeedsInput, `"budget_exhausted"`: StatusBudgetExhausted} {
-			h := newHarness(t, respond(status))
+	// A draft out of budget is still a draft, with its open questions; the
+	// website shows them.
+	t.Run("stores a draft out of budget, with its questions", func(t *testing.T) {
+		h := newHarness(t, respond(`"budget_exhausted"`))
+		result, err := h.generator.Run(ctx, generation())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var def Definition
+		if err := json.Unmarshal(result.Definition, &def); err != nil {
+			t.Fatal(err)
+		}
+		var questions []model.OntologyQuestion
+		if err := json.Unmarshal(def.Questions, &questions); err != nil || def.Status != StatusBudgetExhausted || result.Asked != nil ||
+			len(questions) != 1 || questions[0].ID != "q1" || questions[0].Text != "Is a customer an account?" {
+			t.Fatalf("definition %s", result.Definition)
+		}
+	})
+
+	// A turn that asks what only the user can answer stores no version: the
+	// generation waits for the answers with the state to carry on from.
+	t.Run("waits for answers to what it asked", func(t *testing.T) {
+		h := newHarness(t, respondAsking(4))
+		result, err := h.generator.Run(ctx, generation())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Definition != nil || result.Asked == nil || result.InputTokens != 1500 {
+			t.Fatalf("result = %+v", result)
+		}
+		want := []model.OntologyQuestion{{Question: agentquestion.Question{ID: "q1", Header: "Customers", Text: "Is a customer an account?", Blocking: true,
+			Choice: &agentquestion.Choice{Options: []agentquestion.Option{{Label: "An account", Description: "One customer per billing account"}, {Label: "A person"}}}, Recommended: "An account"}, Items: []string{"type.Customer"}}}
+		if result.Asked.DraftRev != 4 || string(result.Asked.State) != `{"draft_rev":4,"opaque":[1,2,3]}` || !reflect.DeepEqual(result.Asked.Questions, want) {
+			t.Fatalf("asked = %+v", result.Asked)
+		}
+	})
+
+	t.Run("fails a turn that waits on nothing it can be told", func(t *testing.T) {
+		for name, c := range map[string]struct {
+			result string
+			want   string
+		}{
+			"no blocking question":              {testResult(`"needs_input"`, 1), "without a question"},
+			"unreadable questions":              {strings.Replace(testResult(`"needs_input"`, 1), `"questions":[{`, `"questions":[7,{`, 1), "can't read"},
+			"a recommendation it doesn't offer": {strings.Replace(asking(1), `"default":"An account"`, `"default":"A team"`, 1), "can't read"},
+			"one option":                        {strings.Replace(asking(1), `,{"label":"A person"}`, ``, 1), "can't read"},
+			"a question twice": {strings.Replace(asking(1), `"blocking":true}]`,
+				`"blocking":true},{"id":"q1","items":[],"text":"Again?","blocking":true}]`, 1), "can't read"},
+			"too large a session": {strings.Replace(asking(1), `"opaque":[1,2,3]`, `"opaque":"`+strings.Repeat("x", maxStateBytes)+`"`, 1),
+				"keeps sessions of up to 4 MiB"},
+		} {
+			h := newHarness(t, func(stream agentv1.Agent_TurnServer) error { return send(stream, testEvents, c.result) })
 			result, err := h.generator.Run(ctx, generation())
-			if err != nil {
-				t.Fatalf("%s: %v", status, err)
+			if f := asFailure(t, err); !f.Permanent || !strings.Contains(f.Message, c.want) || result.Asked != nil {
+				t.Fatalf("%s: failure %+v, asked %+v", name, f, result.Asked)
 			}
-			var def Definition
-			if err := json.Unmarshal(result.Definition, &def); err != nil {
+		}
+	})
+
+	// Answers carry the session on from the state the asking turn kept,
+	// with the same sources, as feedback on the revision asked of.
+	t.Run("carries on from the answers", func(t *testing.T) {
+		h := newHarness(t, respond(`"done"`))
+		gen := generation()
+		gen.TurnState = json.RawMessage(`{"draft_rev":4,"opaque":[1,2,3]}`)
+		gen.Questions = &model.OntologyQuestions{DraftRev: 4, Asked: []model.OntologyQuestion{{Question: agentquestion.Question{ID: "q1", Text: "?", Blocking: true}}},
+			Answers: []agentquestion.Answer{{QuestionID: "q1", Options: []string{"An account"}, Text: "one per customer"}}}
+		result, err := h.generator.Run(ctx, gen)
+		if err != nil || result.Definition == nil || result.Asked != nil {
+			t.Fatalf("result = (%+v, %v)", result, err)
+		}
+		request := h.agent.calls()[0]
+		if err := contracttest.Validate(t, contracttest.Schema(t, "turn_request.json"), []byte(request)); err != nil {
+			t.Fatalf("request %s: %v", request, err)
+		}
+		var req struct {
+			SessionID string            `json:"session_id"`
+			RequestID string            `json:"request_id"`
+			State     json.RawMessage   `json:"state"`
+			Input     json.RawMessage   `json:"input"`
+			Sources   []json.RawMessage `json:"sources"`
+		}
+		if err := json.Unmarshal([]byte(request), &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.SessionID != "gen-1" || req.RequestID != "gen-1.4" || string(req.State) != `{"draft_rev":4,"opaque":[1,2,3]}` || len(req.Sources) != 1 ||
+			string(req.Input) != `{"feedback":{"draft_rev":4,"actions":[{"answer":{"question_id":"q1","options":["An account"],"text":"one per customer"}}]}}` {
+			t.Fatalf("request = %s", request)
+		}
+
+		// Without the state there is nothing to carry on from.
+		h = newHarness(t, respond(`"done"`))
+		gen.TurnState = nil
+		if _, err := h.generator.Run(ctx, gen); !asFailure(t, err).Permanent || len(h.agent.calls()) != 0 {
+			t.Fatalf("without state: %v after %d calls", err, len(h.agent.calls()))
+		}
+	})
+
+	// Answers to an earlier revision can't be applied: a new generation can.
+	t.Run("fails answers the agent finds stale", func(t *testing.T) {
+		h := newHarness(t, respond(`"stale_draft"`))
+		gen := generation()
+		gen.TurnState = json.RawMessage(`{}`)
+		gen.Questions = &model.OntologyQuestions{DraftRev: 2, Answers: []agentquestion.Answer{}}
+		if f := asFailure(t, func() error { _, err := h.generator.Run(ctx, gen); return err }()); !f.Permanent || !strings.Contains(f.Message, "earlier draft") {
+			t.Fatalf("failure %+v", f)
+		}
+	})
+
+	// A new version of an ontology names the sources its current version
+	// wasn't drafted from, so the agent asks about those first.
+	t.Run("names the sources new since the current version", func(t *testing.T) {
+		h := newHarness(t, respond(`"done"`))
+		h.store.sets = map[string]*model.FoundryDocumentSet{
+			"set-old": {ID: "set-old", WorkspaceID: "ws-1", Name: "Contracts"},
+			"set-new": {ID: "set-new", WorkspaceID: "ws-1", Name: "Renewals"},
+		}
+		drafter := "gen-0"
+		h.store.versions = map[string]*model.OntologyVersion{"v-1": {ID: "v-1", OntologyID: "ont-1", GenerationID: &drafter}, "v-hand": {ID: "v-hand", OntologyID: "ont-1"}}
+		h.store.generations = map[string]*model.OntologyGeneration{"gen-0": {ID: "gen-0", OntologyID: "ont-1", Input: model.OntologyGenerationInput{
+			Tables: []model.OntologyGenerationTable{{ConnectorID: "conn-1", Table: "invoices"}}, DocumentSetIDs: []string{"set-old"},
+		}}}
+		gen := generation()
+		gen.Input.DocumentSetIDs = []string{"set-old", "set-new"}
+		gen.Input.BaseVersionID = "v-1"
+		if _, err := h.generator.Run(ctx, gen); err != nil {
+			t.Fatal(err)
+		}
+		workflow := "customer billing health" + NewSourcesBrief([]Source{{ID: TableSourceID("conn-1", "customers")}, {ID: "set-new"}})
+		want, _ := json.Marshal(Start{Workflow: workflow, Goals: []string{"customer billing health"}})
+		if !strings.Contains(h.agent.calls()[0], `"input":`+string(want)) {
+			t.Fatalf("request = %s, want input %s", h.agent.calls()[0], want)
+		}
+
+		// A first draft, a hand-written current version and one whose
+		// generation is gone name nothing as new.
+		for _, base := range []string{"", "v-hand", "v-gone"} {
+			h := newHarness(t, respond(`"done"`))
+			h.store.versions = map[string]*model.OntologyVersion{"v-hand": {ID: "v-hand", OntologyID: "ont-1"}}
+			gen := generation()
+			gen.Input.BaseVersionID = base
+			if _, err := h.generator.Run(ctx, gen); err != nil {
 				t.Fatal(err)
 			}
-			var questions []struct {
-				ID   string `json:"id"`
-				Text string `json:"text"`
-			}
-			if err := json.Unmarshal(def.Questions, &questions); err != nil || def.Status != want ||
-				len(questions) != 1 || questions[0].ID != "q1" || questions[0].Text != "Is a customer an account?" {
-				t.Fatalf("%s: definition %s", status, result.Definition)
+			if !strings.Contains(h.agent.calls()[0], `"input":{"start":{"workflow":"customer billing health","goals"`) {
+				t.Fatalf("base %q: request = %s", base, h.agent.calls()[0])
 			}
 		}
 	})
@@ -633,7 +795,7 @@ func TestGenerator(t *testing.T) {
 
 	// The model recorded is the one the turn says it started on.
 	t.Run("records the model the turn started on", func(t *testing.T) {
-		started := `{"event":"turn_started","contract_version":"4.1.1","model":{"provider":"bedrock","name":"us.anthropic.claude-opus-5-5"}}`
+		started := `{"event":"turn_started","contract_version":"4.27.0","model":{"provider":"bedrock","name":"us.anthropic.claude-opus-5-5"}}`
 		h := newHarness(t, func(stream agentv1.Agent_TurnServer) error {
 			return send(stream, append([]string{started}, testEvents[1:]...), testResult(`"done"`, 1))
 		})
@@ -723,6 +885,30 @@ func TestGenerator(t *testing.T) {
 			_, err := h.generator.Run(ctx, generation())
 			if f := asFailure(t, err); !f.Permanent || !strings.Contains(f.Message, "larger than 32 MiB") {
 				t.Fatalf("%s: failure %+v", name, f)
+			}
+		}
+	})
+
+	// INTERNAL is the agent's own bug on this input (a panic it caught),
+	// whenever it comes: retried, marked for the worker's cap, worded for
+	// the customer with its code and description kept in Err only.
+	t.Run("marks the agent's internal error, before or after events", func(t *testing.T) {
+		const description = "the turn failed: a panic at crates/x.rs:1:2: boom"
+		for name, events := range map[string][]string{"before events": nil, "after events": testEvents[:1]} {
+			h := newHarness(t, func(stream agentv1.Agent_TurnServer) error {
+				if err := send(stream, events, ""); err != nil {
+					return err
+				}
+				return status.Error(codes.Internal, description)
+			})
+			_, err := h.generator.Run(ctx, generation())
+			f := asFailure(t, err)
+			if f.Permanent || !f.Internal || f.Message != "the ontology agent failed to draft this ontology on this input; Helix will retry once" ||
+				strings.Contains(f.Message, description) || strings.Contains(f.Message, "panic") {
+				t.Fatalf("%s: failure %+v", name, f)
+			}
+			if s := status.Convert(f.Err); s.Code() != codes.Internal || s.Message() != description {
+				t.Fatalf("%s: the cause was lost: %v", name, f.Err)
 			}
 		}
 	})
@@ -887,6 +1073,47 @@ func TestGenerator(t *testing.T) {
 			t.Fatalf("cache holds %v", entries)
 		}
 	})
+}
+
+// turnFailure keeps every code's class: the agent's refusals and a draft too
+// large fail for good, INTERNAL is retried as the agent's internal error
+// before or after events, and the rest is retried as an unavailable agent.
+func TestTurnFailure(t *testing.T) {
+	const unavailable = "the ontology agent is unavailable; Helix will retry"
+	panicked := status.Error(codes.Internal, "the turn failed: a panic at crates/x.rs:1:2: boom")
+	internal := ontologygen.Failure{Message: "the ontology agent failed to draft this ontology on this input; Helix will retry once", Internal: true}
+	for name, tc := range map[string]struct {
+		err         error
+		afterEvents bool
+		want        ontologygen.Failure
+	}{
+		"internal before events":    {panicked, false, internal},
+		"internal after events":     {panicked, true, internal},
+		"unavailable":               {status.Error(codes.Unavailable, "shutting down"), false, ontologygen.Failure{Message: unavailable}},
+		"busy":                      {status.Error(codes.ResourceExhausted, "busy"), false, ontologygen.Failure{Message: unavailable}},
+		"a deadline":                {status.Error(codes.DeadlineExceeded, "deadline"), true, ontologygen.Failure{Message: unavailable}},
+		"unknown":                   {status.Error(codes.Unknown, "?"), true, ontologygen.Failure{Message: unavailable}},
+		"a stream without a result": {ErrNoResult, true, ontologygen.Failure{Message: unavailable}},
+		"past the client's limit": {status.Error(codes.ResourceExhausted, "too large"), true,
+			ontologygen.Failure{Message: "the ontology agent's draft is larger than 32 MiB", Permanent: true}},
+		"past the agent's limit": {status.Error(codes.OutOfRange, "too large"), false,
+			ontologygen.Failure{Message: "the ontology agent's draft is larger than 32 MiB", Permanent: true}},
+		"invalid argument": {status.Error(codes.InvalidArgument, "no"), false, ontologygen.Failure{Message: "the ontology agent refused the request", Permanent: true}},
+		"unpriced models": {status.Error(codes.FailedPrecondition, "no"), false,
+			ontologygen.Failure{Message: "the ontology agent can't draft on these models", Permanent: true}},
+		"unimplemented": {status.Error(codes.Unimplemented, "no"), false, ontologygen.Failure{Message: "the ontology agent does not serve turns", Permanent: true}},
+	} {
+		f := asFailure(t, turnFailure(tc.err, tc.afterEvents))
+		if f.Message != tc.want.Message || f.Permanent != tc.want.Permanent || f.Internal != tc.want.Internal || f.Err != tc.err {
+			t.Fatalf("%s: failure %+v, want %+v", name, f, tc.want)
+		}
+	}
+}
+
+// InternalMessage names the step and the one retry, nothing of the cause.
+func ExampleInternalMessage() {
+	fmt.Println(InternalMessage("extract the documents"))
+	// Output: the ontology agent failed to extract the documents on this input; Helix will retry once
 }
 
 // TestSnapshotCacheBudget bounds the snapshots one attempt unpacks: the

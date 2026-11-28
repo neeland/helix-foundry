@@ -48,6 +48,43 @@ describe("workspaces", () => {
     ]);
   });
 
+  it("keeps a member's query access, when the WFE says it", () => {
+    const access = (queryRead?: { mode: string }) => ({
+      version: "2",
+      read: { mode: "all" },
+      ...(queryRead ? { queryRead } : {}),
+    });
+    const said: WhoamiResponse = {
+      user: me.user,
+      workspaces: [
+        {
+          workspaceId: "w1",
+          role: "WORKSPACE_ROLE_MEMBER",
+          projectAccess: access({ mode: "none" }),
+        },
+        {
+          workspaceId: "w2",
+          role: "WORKSPACE_ROLE_MEMBER",
+          projectAccess: access(),
+        },
+        {
+          workspaceId: "w3",
+          role: "WORKSPACE_ROLE_OWNER",
+          projectAccess: access({ mode: "all" }),
+        },
+        { workspaceId: "w4", role: "WORKSPACE_ROLE_MEMBER" },
+      ],
+    };
+    expect(
+      shellWorkspaces(said, [
+        { id: "w1" },
+        { id: "w2" },
+        { id: "w3" },
+        { id: "w4" },
+      ]).map((w) => w.queryRead),
+    ).toEqual([{ mode: "none" }, {}, undefined, undefined]);
+  });
+
   it("names the user", () => {
     expect(shellUser(me)).toEqual({
       id: "u1",
@@ -100,6 +137,48 @@ describe("workspaces", () => {
     };
     const refusal = (status: number, code: number, message: string) =>
       Response.json({ code, message, details: [] }, { status });
+
+    it("sends this browser's first touch, on a retry too", async () => {
+      const bodies: unknown[] = [];
+      vi.stubGlobal("localStorage", {
+        getItem: () =>
+          JSON.stringify({
+            source: "github",
+            landing_path: "/",
+            at: Date.now(),
+          }),
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url === "/papi/csrf")
+            return Response.json({ token: "t", expiresInSeconds: 3600 });
+          bodies.push(JSON.parse(String(init?.body)));
+          return bodies.length === 1
+            ? refusal(409, 6, "already exists")
+            : Response.json({ id: "ws_4" });
+        }),
+      );
+      await createWorkspace("Acme");
+      expect(bodies).toHaveLength(2);
+      for (const body of bodies)
+        expect(body).toMatchObject({ attribution: { utmSource: "github" } });
+    });
+
+    it("sends no attribution without a first touch", async () => {
+      const bodies: unknown[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url === "/papi/csrf")
+            return Response.json({ token: "t", expiresInSeconds: 3600 });
+          bodies.push(JSON.parse(String(init?.body)));
+          return Response.json({ id: "ws_5" });
+        }),
+      );
+      await createWorkspace("Acme");
+      expect(bodies[0]).not.toHaveProperty("attribution");
+    });
 
     it("sends the name's slug", async () => {
       const slugs = replies(Response.json({ id: "ws_1", slug: "acme-inc" }));

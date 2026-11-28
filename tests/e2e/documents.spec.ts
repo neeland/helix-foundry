@@ -1,16 +1,19 @@
-import { readFileSync } from "node:fs";
 import type { Page } from "@playwright/test";
 import {
   APP_ORIGIN,
+  CONTRACT,
   choose,
   csrfToken,
   dataTree,
   expect,
   explorer,
   file,
+  makeContractsCurrent,
   mock,
   signIn,
+  startContractsLoad,
   test,
+  uploadAndLoadContract,
   uploadCard as upload,
   uploadInData,
 } from "./support/mock";
@@ -25,9 +28,6 @@ import {
 // the contract's quote.
 
 const O = "/ontology/ont_acme_contracts";
-const CONTRACT = readFileSync(
-  new URL("../../mock/fixtures/contract.md", import.meta.url),
-);
 const row = (page: Page, name: string) =>
   page
     .getByRole("grid", { name: "Documents" })
@@ -56,37 +56,6 @@ async function drop(
   await target.dispatchEvent("drop", { dataTransfer: data });
 }
 
-// Makes the contracts draft (version 3) current, through the UI.
-async function makeContractsCurrent(page: Page) {
-  await page.goto(`${O}/versions/ver_seed_3`);
-  await page.getByRole("button", { name: "Make current" }).click();
-  await page
-    .getByRole("dialog", { name: "Make version 3 current?" })
-    .getByRole("button", { name: "Make current" })
-    .click();
-  await expect(page.getByText("Version 3 is now current.")).toBeVisible();
-}
-
-// Uploads the seeded contract, then loads version 3 and waits for the end.
-async function loadContract(page: Page) {
-  await uploadInData(page, [file("contract.md", CONTRACT)]);
-  await makeContractsCurrent(page);
-  await page.goto(O);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Version 3 isn’t loaded yet" })
-    .getByRole("button", { name: "Load data" })
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
-  await expect(page).toHaveURL(/\/loads\/load_/);
-  await expect(
-    page.getByRole("status").filter({ hasText: "Loaded" }).first(),
-  ).toBeVisible({ timeout: 20_000 });
-}
-
 test("uploads documents in Data, and lists what an ontology reads read only", async ({
   page,
 }) => {
@@ -113,7 +82,7 @@ test("uploads documents in Data, and lists what an ontology reads read only", as
   await expect(upload(page, "notes.txt")).toContainText("Uploaded");
   // A file that can't be read fails at once, with nothing to retry.
   await expect(upload(page, "deck.docx")).toContainText(
-    "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, or PDF files can be uploaded.",
+    "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, PDF, or WebVTT files can be uploaded.",
   );
   await expect(
     upload(page, "deck.docx").getByRole("button", { name: "Retry" }),
@@ -138,8 +107,8 @@ test("uploads documents in Data, and lists what an ontology reads read only", as
   ]);
 
   // Documents is no section of the sidebar; the ontology's overview (and its
-  // pages in the Ontologies panel) links to what it reads, read only:
-  // version 3 reads General.
+  // Connections in the Ontologies panel) links to what it reads, read only:
+  // version 3 reads the Stripe connection's customers and General.
   await makeContractsCurrent(page);
   await page.goto(O);
   await expect(
@@ -148,10 +117,24 @@ test("uploads documents in Data, and lists what an ontology reads read only", as
       .getByRole("link", { name: "Documents" }),
   ).toHaveCount(0);
   await page.getByRole("link", { name: "2 documents" }).click();
-  await expect(page).toHaveURL(`${O}/documents`);
+  await expect(page).toHaveURL(`${O}/connections`);
   await expect(
-    page.getByRole("heading", { level: 1, name: "Documents" }),
+    page.getByRole("heading", { level: 1, name: "Connections" }),
   ).toBeVisible();
+  const connections = page.getByRole("grid", { name: "Connections" });
+  await expect(connections.getByRole("row")).toHaveCount(2);
+  const stripe = connections.getByRole("row").nth(1);
+  await expect(stripe).toContainText("Stripe");
+  await expect(stripe).toContainText("Synced");
+  await expect(stripe).toContainText("customers");
+  await expect(stripe.getByRole("link", { name: /Stripe/ })).toHaveAttribute(
+    "href",
+    "/data/connections/conn_acme_stripe",
+  );
+  const read = page.getByRole("list", { name: "Document sets" });
+  await expect(read.getByRole("listitem")).toHaveText([
+    /^General2 documents · Its routes read what they hold\.Reads$/,
+  ]);
   await expect(
     page.getByText("Documents are read when you load the ontology"),
   ).toBeVisible();
@@ -174,9 +157,11 @@ test("uploads documents in Data, and lists what an ontology reads read only", as
   ).toHaveCount(2);
   await page.getByRole("searchbox", { name: "Search documents" }).fill("");
   await choose(page.getByLabel("Status"), "Couldn’t be read");
-  await expect(page).toHaveURL(/\/documents\?status=failed$/);
+  await expect(page).toHaveURL(/\/connections\?status=failed$/);
   await expect(page.getByText("No documents match.")).toBeVisible();
+  // The list's old address opens Connections with its filter.
   await page.goto(`${O}/documents?status=waiting`);
+  await expect(page).toHaveURL(`${O}/connections?status=waiting`);
   await expect(page.getByLabel("Status")).toHaveText("Waiting");
   await expect(
     page.getByRole("grid", { name: "Documents" }).getByRole("row"),
@@ -265,17 +250,32 @@ test("loads the current draft and reads the contract back from the database", as
   await expect(done).toContainText(
     "2 chunks of table rows and 1 document written into contracts; 1 item from your documents needs review.",
   );
+  // What it made of its documents: the set its version reads, read.
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "1 document set, 1 read into the graph" }),
+  ).toContainText(
+    "1 of 1 document was read for the names and facts it holds. The document read made 2 fact writes and wrote 2 values (each counts once for each document that states it) and left 1 review. 1 name matched no one record: its review is among them. A review settled since stays counted until this load writes the decision, and a disputed value stays counted once chosen.",
+  );
+  // Values written show beside fact writes in its details (contract 4.16.0's
+  // DocumentCounts.attributes, read since 4.12.0).
+  await expect(page.getByText("Values written from documents")).toBeVisible();
 
   // Its details link to what the ontology reads; Review documents opens
   // what needs review.
   await expect(page.getByRole("link", { name: "1 of 1" })).toHaveAttribute(
     "href",
-    `${O}/documents`,
+    `${O}/connections`,
   );
   await done.getByRole("link", { name: "Review documents" }).click();
-  await expect(page).toHaveURL(/\/documents\?status=review$/);
+  await expect(page).toHaveURL(/\/connections\?status=review$/);
   await expect(page.getByLabel("Status")).toHaveText("Needs review");
   await expect(row(page, "contract.md")).toContainText("Needs review · 1");
+  // The grid counts the values each document wrote beside its facts.
+  await expect(
+    page.getByRole("columnheader", { name: "Values" }),
+  ).toBeVisible();
   await row(page, "contract.md")
     .getByRole("link", { name: "contract.md" })
     .click();
@@ -316,6 +316,7 @@ test("loads the current draft and reads the contract back from the database", as
   await expect(reviews).toContainText("suggested link: signed_with");
   await page.getByRole("tab", { name: /^Details/ }).click();
   await expect(page.getByText("claude-haiku-5-5")).toBeVisible();
+  await expect(page.getByText("Values written", { exact: true })).toBeVisible();
 
   // The Stripe customer the contract names is one entity: its row and the
   // contract's quote.
@@ -389,22 +390,13 @@ test("shows an MDX document as written, with what a load read marked inside its 
   await expect(shown).toContainText("{props.renewsOn}");
 
   await makeContractsCurrent(page);
-  await page.goto(O);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Version 3 isn’t loaded yet" })
-    .getByRole("button", { name: "Load data" })
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
+  await startContractsLoad(page);
   // On the load's page: the overview's "isn’t loaded yet" would match too.
   await expect(page).toHaveURL(/\/loads\/load_/);
   await expect(
     page.getByRole("status").filter({ hasText: "Loaded" }).first(),
   ).toContainText("1 document written into contracts", { timeout: 20_000 });
-  await page.goto(`${O}/documents`);
+  await page.goto(`${O}/connections`);
   await row(page, "renewal.mdx")
     .getByRole("link", { name: "renewal.mdx" })
     .click();
@@ -425,22 +417,81 @@ test("shows an MDX document as written, with what a load read marked inside its 
   ).toHaveCount(1);
 });
 
+test("shows a WebVTT transcript as its turns, and a load reads them", async ({
+  page,
+}) => {
+  await mock.configure({ loadStepMs: 300 });
+  await signIn(page);
+  const vtt = [
+    "WEBVTT",
+    "",
+    "1",
+    "00:00:03.120 --> 00:00:05.200",
+    "<v Ada Lovelace>Globex Corporation renews in January.</v>",
+    "",
+    "2",
+    "00:00:05.200 --> 00:00:08.000",
+    "<v Ada Lovelace>For three years.</v>",
+    "",
+    "3",
+    "00:01:02.000 --> 00:01:04.000",
+    "<v Grace Hopper>Initech LLC wants the same terms.</v>",
+    "",
+  ].join("\n");
+  await uploadInData(page, [file("renewal call.vtt", vtt)]);
+  // In Data, as ontologies read it: a turn a speaker, their cues in a row
+  // one turn, each with its start; its cues are a click away.
+  await dataTree(page).getByRole("link", { name: "renewal call.vtt" }).click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "renewal call.vtt" }),
+  ).toBeVisible();
+  await expect(
+    page.getByLabel("Transcript", { exact: true }).getByRole("listitem"),
+  ).toHaveText([
+    "00:00:03Ada Lovelace: Globex Corporation renews in January. For three years.",
+    "00:01:02Grace Hopper: Initech LLC wants the same terms.",
+  ]);
+  await page
+    .getByRole("radiogroup", { name: "View" })
+    .getByRole("radio", { name: "Source" })
+    .click();
+  await expect(page).toHaveURL(/[?&]view=source$/);
+  await expect(page.getByLabel("Document text")).toContainText(
+    "<v Ada Lovelace>Globex Corporation renews in January.</v>",
+  );
+
+  await makeContractsCurrent(page);
+  await startContractsLoad(page);
+  await expect(page).toHaveURL(/\/loads\/load_/);
+  await expect(
+    page.getByRole("status").filter({ hasText: "Loaded" }).first(),
+  ).toContainText("1 document written into contracts", { timeout: 20_000 });
+  await page.goto(`${O}/documents`);
+  await row(page, "renewal call.vtt")
+    .getByRole("link", { name: "renewal call.vtt" })
+    .click();
+  // The load read its turns, a line each, and found the names in them.
+  const text = page.getByLabel("Document text");
+  await expect(text).toContainText(
+    "[00:00:03] Ada Lovelace: Globex Corporation renews in January. For three years.",
+  );
+  await expect(text).not.toContainText("-->");
+  await expect(text.locator("mark.is-mention")).toContainText([
+    "Globex Corporation",
+    "Initech LLC",
+  ]);
+});
+
 test("says nothing was read from a document a load couldn't read", async ({
   page,
 }) => {
-  await mock.configure({ documentOutcome: "fail" });
+  await mock.configure({ documentOutcome: "store_fail" });
   await signIn(page);
   await uploadInData(page, [file("notes.md", "# Notes\n\nGlobex renewed.\n")]);
   await makeContractsCurrent(page);
-  await page.goto(O);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "isn’t loaded yet" })
-    .getByRole("button", { name: "Load data" })
-    .click();
-  await page.getByRole("dialog").getByRole("button", { name: "Load" }).click();
+  await startContractsLoad(page);
   await expect(page).toHaveURL(/\/loads\/load_/);
-  await page.goto(`${O}/documents`);
+  await page.goto(`${O}/connections`);
   await row(page, "notes.md").getByRole("link", { name: "notes.md" }).click();
   await expect(
     page.getByRole("alert").filter({ hasText: "It couldn’t be read" }),
@@ -455,7 +506,7 @@ test("explores the loaded database and opens an entity's page from it", async ({
 }) => {
   await mock.configure({ loadStepMs: 200 });
   await signIn(page);
-  await loadContract(page);
+  await uploadAndLoadContract(page);
   await page.getByRole("link", { name: "Open Explorer" }).click();
   await expect(
     page.getByRole("application", { name: /^Graph of contracts: \d+ nodes/ }),
@@ -483,7 +534,7 @@ test("hides Foundry's own records in the Explorer until they're shown", async ({
 }) => {
   await mock.configure({ loadStepMs: 200 });
   await signIn(page);
-  await loadContract(page);
+  await uploadAndLoadContract(page);
   await page.goto("/explore/ont_acme_contracts");
   const graph = page.getByRole("application", {
     name: /^Graph of contracts: \d+ nodes/,
@@ -551,16 +602,7 @@ test("says why a load failed: its tables were re-synced while it ran", async ({
   await mock.configure({ loadStepMs: 200, loadOutcome: "sources_changed" });
   await signIn(page);
   await makeContractsCurrent(page);
-  await page.goto(O);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Version 3 isn’t loaded yet" })
-    .getByRole("button", { name: "Load data" })
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
+  await startContractsLoad(page);
   const failed = page.getByRole("alert").filter({
     hasText: "The tables changed while it ran",
   });
@@ -588,16 +630,7 @@ test("shows a live load on the overview and stops at the spending cap", async ({
     file("notes.txt", "Initech asked for a discount."),
   ]);
   await makeContractsCurrent(page);
-  await page.goto(O);
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Version 3 isn’t loaded yet" })
-    .getByRole("button", { name: "Load data" })
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
+  await startContractsLoad(page);
   await expect(page).toHaveURL(/\/loads\/load_/);
   await page.goto(O);
   const live = page
@@ -616,7 +649,13 @@ test("shows a live load on the overview and stops at the spending cap", async ({
 
 test("shows a plain member the documents without uploads", async ({ page }) => {
   await signIn(page, "alan@example.com");
-  await page.goto(`${O}/documents`);
+  await page.goto(`${O}/connections`);
+  // Version 1, current, reads the Stripe connection; nothing to change here.
+  await expect(
+    page.getByRole("grid", { name: "Connections" }).getByRole("row").nth(1),
+  ).toContainText("Stripe");
+  await expect(page.getByRole("link", { name: "Generate" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Add data" })).toHaveCount(0);
   // The page's own word, not the Ontologies panel's.
   await expect(
     page.getByText("No documents yet", { exact: true }),

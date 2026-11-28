@@ -60,6 +60,9 @@ export function mockEnv({ mock, app }: MockPorts): Record<string, string> {
     HELIX_CSRF_SECRET: "mock-only-csrf-secret-0123456789abcdefghij",
     // Documentation addresses (RFC 5737), never a real stamp's.
     NEXT_PUBLIC_HELIX_EGRESS_IPS: "192.0.2.10,192.0.2.11",
+    // Shared dashboards' snapshots come from the mock's stand-in for
+    // Foundry's door (src/server/share.ts).
+    HELIX_INGEST_ORIGIN: mockOrigin,
     MOCK_PORT: String(mock),
     MOCK_ORIGIN: mockOrigin,
     NEXT_TELEMETRY_DISABLED: "1",

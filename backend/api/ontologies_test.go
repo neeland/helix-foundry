@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/helixdb/helix-foundry/backend/config"
@@ -47,8 +49,10 @@ type foundryStore struct {
 	layouts map[string]*foundrymodel.FoundryDataLayout
 	// extractions are by load, then document.
 	extractions map[string]map[string]*foundrymodel.FoundryDocumentExtraction
-	loads       []*foundrymodel.FoundryLoad
-	jobs        []*foundrymodel.FoundryGraphJob
+	// unread answers ListFoundryLoadUnread for a load in place of counting.
+	unread map[string]foundrymodel.FoundryLoadUnread
+	loads  []*foundrymodel.FoundryLoad
+	jobs   []*foundrymodel.FoundryGraphJob
 	// deletesQueued are the delete job ids the store was handed.
 	deletesQueued []string
 	spent         int64
@@ -413,7 +417,7 @@ func (s *foundryStore) ListFoundryDocumentsByID(_ context.Context, workspaceID s
 
 // ListFoundryOntologyDocuments keeps the provider's rule: the load's
 // members and the scope's uploaded documents; filters are the MySQL tests'.
-func (s *foundryStore) ListFoundryOntologyDocuments(_ context.Context, workspaceID, loadID string, scope []string, _ foundrymodel.FoundryDocumentFilter,
+func (s *foundryStore) ListFoundryOntologyDocuments(_ context.Context, workspaceID, loadID string, scope []string, _ *[]string, _ foundrymodel.FoundryDocumentFilter,
 	pageToken string, _ int) ([]*foundrymodel.FoundryDocument, string, error) {
 	if err := s.listPage(pageToken); err != nil {
 		return nil, "", err
@@ -548,6 +552,82 @@ func (s *foundryStore) ListFoundryLoadSources(context.Context, []string) (map[st
 	return map[string][]foundrymodel.FoundryLoadSource{}, nil
 }
 
+// ListFoundryLoadDocumentSets counts the load's members that are still
+// uploaded, by set, as the provider does: each by how its extraction into
+// the load ended, a member with none waiting.
+func (s *foundryStore) ListFoundryLoadDocumentSets(_ context.Context, loadID string) ([]foundrymodel.FoundryLoadDocumentSet, error) {
+	bySet := map[string]*foundrymodel.FoundryLoadDocumentSet{}
+	for _, d := range s.documents {
+		if !slices.Contains(s.members[loadID], d.ID) || d.Status != foundrymodel.FoundryDocumentUploaded {
+			continue
+		}
+		set := bySet[d.SetID]
+		if set == nil {
+			set = &foundrymodel.FoundryLoadDocumentSet{SetID: d.SetID}
+			bySet[d.SetID] = set
+		}
+		set.Documents++
+		e, ok := s.extractions[loadID][d.ID]
+		if !ok {
+			set.Waiting++
+			continue
+		}
+		switch e.Status {
+		case foundrymodel.FoundryExtractionExtracted:
+			set.Read++
+		case foundrymodel.FoundryExtractionDuplicate:
+			set.Duplicate++
+		case foundrymodel.FoundryExtractionFailed:
+			set.Failed++
+		case foundrymodel.FoundryExtractionOutOfScope:
+			set.NotRead++
+		}
+		set.Facts += int64(e.Counts.Facts)
+		set.Reviews += int64(e.Counts.Reviews)
+		set.Unresolved += int64(e.Counts.Unresolved)
+	}
+	out := make([]foundrymodel.FoundryLoadDocumentSet, 0, len(bySet))
+	for _, id := range slices.Sorted(maps.Keys(bySet)) {
+		out = append(out, *bySet[id])
+	}
+	return out, nil
+}
+
+// ListFoundryLoadUnread counts each load's extractions as the store does:
+// read (extracted or duplicate), failed by the model by class, and, with a
+// failure, its uploaded members with none as unrecorded. unread, when set
+// for a load, answers for it instead (its jobs, live or ended).
+func (s *foundryStore) ListFoundryLoadUnread(_ context.Context, loadIDs []string) (map[string]foundrymodel.FoundryLoadUnread, error) {
+	out := map[string]foundrymodel.FoundryLoadUnread{}
+	for _, id := range loadIDs {
+		if u, ok := s.unread[id]; ok {
+			out[id] = u
+			continue
+		}
+		var u foundrymodel.FoundryLoadUnread
+		for _, e := range s.extractions[id] {
+			switch {
+			case e.Status == foundrymodel.FoundryExtractionExtracted || e.Status == foundrymodel.FoundryExtractionDuplicate:
+				u.Read++
+			case e.Status == foundrymodel.FoundryExtractionFailed && e.Error != nil && e.Error.Code == foundrymodel.FoundryExtractionModel:
+				if u.Failed == nil {
+					u.Failed = map[string]int{}
+				}
+				u.Failed[e.Error.ModelFailure]++
+			}
+		}
+		if u.Failures() > 0 {
+			for _, d := range s.documents {
+				if _, ok := s.extractions[id][d.ID]; !ok && slices.Contains(s.members[id], d.ID) && d.Status == foundrymodel.FoundryDocumentUploaded {
+					u.Unrecorded++
+				}
+			}
+		}
+		out[id] = u
+	}
+	return out, nil
+}
+
 // ListFoundryLoadJobs lists each load's newest jobs, newest first, and
 // counts and adds up all of them.
 func (s *foundryStore) ListFoundryLoadJobs(_ context.Context, loadIDs []string, newest int) (map[string]foundrymodel.FoundryLoadJobs, error) {
@@ -606,7 +686,7 @@ func (s *foundryStore) load(id string) *foundrymodel.FoundryLoad {
 	return nil
 }
 
-func (s *foundryStore) SetCurrentFoundryLoad(_ context.Context, _, ontologyID, loadID string, extract *foundrymodel.FoundryGraphJob,
+func (s *foundryStore) SetCurrentFoundryLoad(_ context.Context, _, ontologyID, loadID string, extract, _ *foundrymodel.FoundryGraphJob,
 	_ foundrymodel.FoundryGraphBudget) (bool, error) {
 	l := s.load(loadID)
 	switch {
@@ -1900,6 +1980,267 @@ func TestFoundryLoadRPCs(t *testing.T) {
 		}
 	})
 
+	// A load says what it made of its documents, set by set: a caller who
+	// reads only its jobs sees every document "done", though a set no route
+	// of its version reads added nothing to the graph. Twelve sets of ten
+	// documents, two of them routed: the ten unrouted sets are told apart
+	// from the routed ones whether or not their documents were reached yet.
+	// A load the model left documents unread of says so in the list and
+	// alone, with when Helix reads them again: never while a job of the
+	// ontology is live or the month's budget for work no one started is
+	// spent, when the sync worker queues none.
+	t.Run("says what the model left unread, and a re-read only when one can be queued", func(t *testing.T) {
+		s, store, _ := foundryService(t)
+		store.versions = append(store.versions, draft("done"))
+		created, err := load(s, "v-done", "load-u")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadID := created.GetLoad().GetId()
+		ended(store, loadID, foundrymodel.FoundryLoadPartial, true)
+		finished := time.Now().Add(-time.Hour)
+		store.load(loadID).FinishedAt = &finished
+		store.unread = map[string]foundrymodel.FoundryLoadUnread{loadID: {Read: 6, Failed: map[string]int{"quota": 3}, LastEnd: &finished}}
+		get := func() *foundryv1.FoundryLoad {
+			t.Helper()
+			got, err := s.GetFoundryLoad(ctx, &foundryv1.GetFoundryLoadRequest{WorkspaceId: "ws-1", OntologyId: "ont-1", Id: loadID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			listed, err := s.ListFoundryLoads(ctx, &foundryv1.ListFoundryLoadsRequest{WorkspaceId: "ws-1", OntologyId: "ont-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(listed.GetLoads()[0].GetUnread(), got.GetLoad().GetUnread()) {
+				t.Fatalf("listed %v, alone %v", listed.GetLoads()[0].GetUnread(), got.GetLoad().GetUnread())
+			}
+			return got.GetLoad()
+		}
+		u := get().GetUnread()
+		if u.GetDocuments() != 3 || u.GetReason() != "provider quota" || !u.GetRereadAt().AsTime().Equal(finished.Add(15*time.Minute)) {
+			t.Fatalf("unread = %v", u)
+		}
+		store.spent = 1 << 40
+		if u := get().GetUnread(); u.GetDocuments() != 3 || u.GetRereadAt() != nil {
+			t.Fatalf("with the month spent: %v", u)
+		}
+		store.spent = 0
+		store.jobs = append(store.jobs, &foundrymodel.FoundryGraphJob{ID: "j-live", OntologyID: "ont-1", LoadID: "other",
+			Status: foundrymodel.FoundryGraphJobRunning})
+		if u := get().GetUnread(); u.GetRereadAt() != nil {
+			t.Fatalf("with a job live: %v", u)
+		}
+	})
+
+	t.Run("counts what a load made of its documents by set", func(t *testing.T) {
+		s, store, _ := foundryService(t)
+		v := draft("done")
+		v.Definition, _ = json.Marshal(map[string]any{"format": "agent_bundle", "status": "done", "ontology_toml": "",
+			"mappings_toml": "[extractions.memos]\ndocuments = [\"set-01\", \"set-02\"]\n", "rules": map[string]int{"count": 0, "evaluated": 0}})
+		store.versions = append(store.versions, v)
+		created, err := load(s, "v-done", "load-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadID := created.GetLoad().GetId()
+		if created.GetLoad().GetDocumentSets() != nil {
+			t.Fatalf("a load with no documents counts %v", created.GetLoad().GetDocumentSets())
+		}
+		for set := 1; set <= 12; set++ {
+			for doc := range 10 {
+				d := &foundrymodel.FoundryDocument{ID: fmt.Sprintf("d-%02d-%d", set, doc), WorkspaceID: "ws-1", SetID: fmt.Sprintf("set-%02d", set),
+					Status: foundrymodel.FoundryDocumentUploaded}
+				store.documents = append(store.documents, d)
+				store.members[loadID] = append(store.members[loadID], d.ID)
+				e := &foundrymodel.FoundryDocumentExtraction{DocumentID: d.ID, Status: foundrymodel.FoundryExtractionOutOfScope}
+				switch {
+				case set == 12 && doc >= 4:
+					continue // not reached yet
+				case set == 1 && doc == 0:
+					e.Status = foundrymodel.FoundryExtractionFailed
+				case set == 1 && doc == 1:
+					e.Status = foundrymodel.FoundryExtractionDuplicate
+				case set <= 2:
+					e.Status = foundrymodel.FoundryExtractionExtracted
+					e.Counts = foundrymodel.FoundryExtractionCounts{Facts: 1, Reviews: 4, Unresolved: 2}
+				}
+				store.extracted(loadID, e)
+			}
+		}
+		// A deleted document is on its way out of the load, and counts nowhere.
+		gone := &foundrymodel.FoundryDocument{ID: "d-gone", WorkspaceID: "ws-1", SetID: "set-01", Status: foundrymodel.FoundryDocumentDeleted}
+		store.documents = append(store.documents, gone)
+		store.members[loadID] = append(store.members[loadID], gone.ID)
+		store.extracted(loadID, &foundrymodel.FoundryDocumentExtraction{DocumentID: gone.ID, Status: foundrymodel.FoundryExtractionExtracted,
+			Counts: foundrymodel.FoundryExtractionCounts{Facts: 100}})
+
+		got, err := s.GetFoundryLoad(ctx, &foundryv1.GetFoundryLoadRequest{WorkspaceId: "ws-1", OntologyId: "ont-1", Id: loadID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sets := got.GetLoad().GetDocumentSets()
+		if len(sets) != 12 {
+			t.Fatalf("%d sets, want 12: %v", len(sets), sets)
+		}
+		want := map[string]*foundryv1.FoundryLoadDocumentSet{
+			"set-01": {SetId: "set-01", Routed: true, Documents: 10, Read: 8, Duplicate: 1, Failed: 1, Facts: 8, Reviews: 32, Unresolved: 16},
+			"set-02": {SetId: "set-02", Routed: true, Documents: 10, Read: 10, Facts: 10, Reviews: 40, Unresolved: 20},
+			"set-03": {SetId: "set-03", Documents: 10, NotRead: 10},
+			"set-12": {SetId: "set-12", Documents: 10, NotRead: 4, Waiting: 6},
+		}
+		routed, read, notRead := 0, int32(0), int32(0)
+		for i, set := range sets {
+			if set.GetSetId() != fmt.Sprintf("set-%02d", i+1) {
+				t.Fatalf("set %d is %s: sets come in id order", i, set.GetSetId())
+			}
+			if w, ok := want[set.GetSetId()]; ok && !proto.Equal(set, w) {
+				t.Fatalf("%s = %v, want %v", set.GetSetId(), set, w)
+			}
+			if set.GetDocuments() != set.GetRead()+set.GetDuplicate()+set.GetFailed()+set.GetNotRead()+set.GetWaiting() {
+				t.Fatalf("%s: its documents don't add up: %v", set.GetSetId(), set)
+			}
+			if set.GetRouted() {
+				routed++
+			}
+			read, notRead = read+set.GetRead(), notRead+set.GetNotRead()
+		}
+		if routed != 2 || read != 18 || notRead != 94 {
+			t.Fatalf("%d sets routed, %d documents read, %d not read; want 2, 18 and 94", routed, read, notRead)
+		}
+		// A list stays small: the Loads page polls it.
+		list, err := s.ListFoundryLoads(ctx, &foundryv1.ListFoundryLoadsRequest{WorkspaceId: "ws-1", OntologyId: "ont-1"})
+		if err != nil || len(list.GetLoads()) != 1 || list.GetLoads()[0].GetDocumentSets() != nil {
+			t.Fatalf("list = (%+v, %v)", list, err)
+		}
+	})
+
+	// A version whose routes can't be read still has its documents counted,
+	// and nothing is refused: a set is then routed exactly when the load read
+	// a document of it, so no set says "not routed" over documents it read.
+	// The same holds when the version's mappings can't be read at all.
+	t.Run("counts a load's documents when its version's routes can't be read", func(t *testing.T) {
+		for name, lose := range map[string]func(*foundryStore){
+			"routes that don't parse": func(*foundryStore) {},
+			"a version that is gone":  func(store *foundryStore) { store.versions = nil },
+		} {
+			s, store, _ := foundryService(t)
+			v := draft("done")
+			v.Definition, _ = json.Marshal(map[string]any{"format": "agent_bundle", "status": "done", "ontology_toml": "",
+				"mappings_toml": "[extractions.memos]\ndocuments = 7\n", "rules": map[string]int{"count": 0, "evaluated": 0}})
+			store.versions = append(store.versions, v)
+			created, err := load(s, "v-done", "load-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			loadID := created.GetLoad().GetId()
+			for _, d := range []struct{ id, set string }{{"d-1", "set-01"}, {"d-2", "set-02"}, {"d-3", "set-02"}} {
+				store.documents = append(store.documents, &foundrymodel.FoundryDocument{ID: d.id, WorkspaceID: "ws-1", SetID: d.set,
+					Status: foundrymodel.FoundryDocumentUploaded})
+				store.members[loadID] = append(store.members[loadID], d.id)
+			}
+			store.extracted(loadID, &foundrymodel.FoundryDocumentExtraction{DocumentID: "d-2", Status: foundrymodel.FoundryExtractionExtracted,
+				Counts: foundrymodel.FoundryExtractionCounts{Facts: 2}})
+			lose(store)
+			got, err := s.GetFoundryLoad(ctx, &foundryv1.GetFoundryLoadRequest{WorkspaceId: "ws-1", OntologyId: "ont-1", Id: loadID})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			want := []*foundryv1.FoundryLoadDocumentSet{
+				{SetId: "set-01", Documents: 1, Waiting: 1},
+				{SetId: "set-02", Routed: true, Documents: 2, Read: 1, Waiting: 1, Facts: 2},
+			}
+			sets := got.GetLoad().GetDocumentSets()
+			if len(sets) != 2 || !proto.Equal(sets[0], want[0]) || !proto.Equal(sets[1], want[1]) {
+				t.Fatalf("%s: sets = %v, want %v", name, sets, want)
+			}
+		}
+	})
+
+	// The load's page and an MCP wait poll a running load every second or
+	// two, and counting reads every document it holds: while a job of the
+	// load is live its counts are kept a few seconds. Once its jobs end they
+	// are counted afresh, so the last counts a caller reads are final.
+	t.Run("keeps a busy load's document counts a few seconds", func(t *testing.T) {
+		s, store, _ := foundryService(t)
+		now := time.Now()
+		s.loadDocuments.now = func() time.Time { return now }
+		store.versions = append(store.versions, draft("done"))
+		created, err := load(s, "v-done", "load-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadID := created.GetLoad().GetId()
+		add := func(id string) {
+			store.documents = append(store.documents, &foundrymodel.FoundryDocument{ID: id, WorkspaceID: "ws-1", SetID: "set-01",
+				Status: foundrymodel.FoundryDocumentUploaded})
+			store.members[loadID] = append(store.members[loadID], id)
+		}
+		counted := func() int32 {
+			t.Helper()
+			got, err := s.GetFoundryLoad(ctx, &foundryv1.GetFoundryLoadRequest{WorkspaceId: "ws-1", OntologyId: "ont-1", Id: loadID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var documents int32
+			for _, set := range got.GetLoad().GetDocumentSets() {
+				documents += set.GetDocuments()
+			}
+			return documents
+		}
+		add("d-1")
+		if got := counted(); got != 1 {
+			t.Fatalf("first read counts %d documents, want 1", got)
+		}
+		add("d-2")
+		if got := counted(); got != 1 {
+			t.Fatalf("a read within the keep counts %d documents, want the kept 1", got)
+		}
+		now = now.Add(loadDocumentSetsTTL)
+		if got := counted(); got != 2 {
+			t.Fatalf("a read past the keep counts %d documents, want 2", got)
+		}
+		// Its job ends between two polls: the next read is the final count,
+		// though the kept one is still fresh.
+		add("d-3")
+		ended(store, loadID, foundrymodel.FoundryLoadReady, true)
+		if got := counted(); got != 3 {
+			t.Fatalf("an ended load counts %d documents, want 3", got)
+		}
+		// A load with no live job is never kept.
+		add("d-4")
+		if got := counted(); got != 4 {
+			t.Fatalf("an ended load counts %d documents, want 4", got)
+		}
+	})
+
+	// Counting reads every document of the load, so only GetFoundryLoad
+	// does it: the calls that change a load answer without the counts, and
+	// can't fail on them after the change is made.
+	t.Run("only a read of a load counts its documents", func(t *testing.T) {
+		s, store, _ := foundryService(t)
+		store.versions = append(store.versions, draft("done"))
+		first, _ := load(s, "v-done", "load-1")
+		loadID := first.GetLoad().GetId()
+		store.documents = append(store.documents, &foundrymodel.FoundryDocument{ID: "d-1", WorkspaceID: "ws-1", SetID: "set-01",
+			Status: foundrymodel.FoundryDocumentUploaded})
+		store.members[loadID] = []string{"d-1"}
+		again, err := load(s, "v-done", "load-1")
+		if err != nil || again.GetLoad().GetId() != loadID || again.GetLoad().GetDocumentSets() != nil {
+			t.Fatalf("the same token's load = (%+v, %v), want it without document sets", again, err)
+		}
+		ended(store, loadID, foundrymodel.FoundryLoadPartial, false)
+		current, err := s.SetCurrentFoundryLoad(ports.WithActor(ctx, person), &foundryv1.SetCurrentFoundryLoadRequest{
+			WorkspaceId: "ws-1", OntologyId: "ont-1", Id: loadID,
+		})
+		if err != nil || !current.GetLoad().GetCurrent() || current.GetLoad().GetDocumentSets() != nil {
+			t.Fatalf("set current = (%+v, %v), want it without document sets", current, err)
+		}
+		got, err := s.GetFoundryLoad(ctx, &foundryv1.GetFoundryLoadRequest{WorkspaceId: "ws-1", OntologyId: "ont-1", Id: loadID})
+		if err != nil || len(got.GetLoad().GetDocumentSets()) != 1 {
+			t.Fatalf("get = (%+v, %v), want one document set", got, err)
+		}
+	})
+
 	// Going back to an older load: it becomes current and the store is
 	// handed an extract (with its requester) for what it lacks. A load that
 	// can't serve reads is refused with why.
@@ -2039,7 +2380,7 @@ func TestFoundryOntologyRefreshSetting(t *testing.T) {
 // The loads list tells a refresh from a load someone started.
 func TestFoundryLoadOrigin(t *testing.T) {
 	load := &foundrymodel.FoundryLoad{ID: "l1", Version: 2, Status: foundrymodel.FoundryLoadReady, Origin: foundrymodel.FoundryLoadByRefresh, CreatedAt: time.Now()}
-	if got := foundryLoadToProto(load, &foundrymodel.FoundryOntology{}, foundrymodel.FoundryLoadJobs{}, nil, nil).GetOrigin(); got != "refresh" {
+	if got := foundryLoadToProto(load, &foundrymodel.FoundryOntology{}, foundrymodel.FoundryLoadJobs{}, nil, nil, foundrymodel.FoundryLoadUnread{}, false).GetOrigin(); got != "refresh" {
 		t.Fatalf("origin = %q", got)
 	}
 }

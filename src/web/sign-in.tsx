@@ -1,17 +1,27 @@
 import "./sign-in.css";
-import { useState, type ReactNode } from "react";
-import { Navigate, useSearchParams } from "react-router-dom";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { signInStarted } from "./analytics";
+import { ArrowRight, Check } from "lucide-react";
+import { signInStarted, trackBeforeLeaving, trackEvent } from "./analytics";
 import { signOut } from "./api";
-import { Button, useTitle } from "./kit";
+import { Button, ButtonAnchor, useTitle } from "./kit";
+import {
+  chromeIntent,
+  inAppBrowser,
+  type InAppBrowser,
+} from "./in-app-browser";
+import { PasswordSignIn } from "./password";
 import { whoamiQuery } from "./workspaces";
 import { LOCAL } from "../shared/deployment";
-import { parseReturnPath } from "../shared/return-path";
+import { parseReturnPath, signInPath } from "../shared/return-path";
 
-// Sign-in, outside the shell. Each provider is a full-page navigation to
-// /auth/login, which starts the WFE-brokered WorkOS flow; WorkOS returns to
-// /login/callback, which lands back here with ?error=<reason> if it failed.
+// Sign-in, outside the shell, with a provider or an email and password
+// (./password.tsx). Each provider is a full-page navigation to /auth/login,
+// which starts the WFE-brokered WorkOS flow; WorkOS returns to
+// /login/callback, which lands back here with ?error=<reason> if it failed,
+// on /login/verify when WorkOS emailed a code to check the address first, or
+// goes through the company's single sign-on when it requires it.
 
 type Provider = { id: "github" | "google" | "microsoft"; label: string };
 const providers: Provider[] = [
@@ -20,18 +30,62 @@ const providers: Provider[] = [
   { id: "microsoft", label: "Microsoft" },
 ];
 
-const errors: Record<string, { title: string; text: string }> = {
+// Why sign-in came back here, one reason per cause, as sign_in_failed reports
+// it: /auth/login's (`request`, `unavailable`), /login/callback's (the
+// provider, the callback's link, this browser's cookie and the WFE's code
+// exchange) and /auth/verify-email's.
+const errors = {
   request: {
     title: "Sign-in couldn’t start.",
-    text: "Choose a provider below to try again.",
+    text: "Choose a way to sign in below to try again.",
   },
   unavailable: {
     title: "Sign-in is unavailable right now.",
     text: "Helix couldn’t start sign-in. Try again in a moment.",
   },
-  callback: {
+  provider_error: {
+    title: "Sign-in was cancelled.",
+    text: "The provider didn’t sign you in. Choose a way to sign in to try again.",
+  },
+  missing_code: {
+    title: "Sign-in didn’t finish.",
+    text: "The sign-in link came back incomplete. Try again.",
+  },
+  invalid_state: {
+    title: "Sign-in didn’t finish.",
+    text: "The sign-in link came back incomplete. Try again.",
+  },
+  missing_flow_cookie: {
+    title: "Sign-in didn’t finish.",
+    text: "This browser lost the sign-in it started: it took over 10 minutes, or an app’s built-in browser dropped it. Try again in your browser.",
+  },
+  flow_cookie_invalid: {
+    title: "Sign-in ran out of time.",
+    text: "Start again: a sign-in lasts 10 minutes.",
+  },
+  login_session_unknown: {
+    title: "Sign-in ran out of time.",
+    text: "Helix no longer holds that sign-in. Start again.",
+  },
+  state_mismatch: {
+    title: "Sign-in didn’t finish.",
+    text: "The sign-in link isn’t the one this browser started. Try again in one tab.",
+  },
+  code_exchange_failed: {
     title: "Sign-in didn’t finish.",
     text: "The sign-in link expired or was already used. Try again.",
+  },
+  exchange_unavailable: {
+    title: "Sign-in didn’t finish.",
+    text: "Helix couldn’t reach sign-in. Try again in a moment.",
+  },
+  verify_start_failed: {
+    title: "Sign-in didn’t finish.",
+    text: "Helix couldn’t start checking your email. Try again, or choose another way to sign in.",
+  },
+  session_failed: {
+    title: "Sign-in didn’t finish.",
+    text: "Helix couldn’t open your session. Try again in a moment.",
   },
   denied: {
     title: "This account can’t sign in here.",
@@ -39,13 +93,18 @@ const errors: Record<string, { title: string; text: string }> = {
   },
   verify: {
     title: "Your email isn’t verified yet.",
-    text: "Verify it with your provider, or sign in with another provider.",
+    text: "The code ran out or was tried too many times. Sign in again to get a new one.",
   },
   sso: {
     title: "Your company signs in with single sign-on.",
-    text: "Single sign-on isn’t available on Helix Foundry yet. Sign in to the Helix dashboard instead.",
+    text: "Helix couldn’t start your company’s sign-in. Try again in a moment, or ask whoever manages Helix at your company.",
   },
-};
+} satisfies Record<string, { title: string; text: string }>;
+
+/** Why sign-in came back here: the ?error= of /auth/login and /login/callback. */
+export type SignInError = keyof typeof errors;
+const isSignInError = (code: string | null): code is SignInError =>
+  !!code && Object.hasOwn(errors, code);
 
 function ProviderLogo({ id }: { id: Provider["id"] }) {
   if (id === "github")
@@ -101,7 +160,7 @@ export function SignedInAs({ email }: { email?: string }) {
     <p className="hf-gate-account">
       {email && (
         <>
-          Signed in as <strong>{email}</strong>
+          Signed in as <strong data-replay-block>{email}</strong>
           <span aria-hidden> · </span>
         </>
       )}
@@ -120,24 +179,27 @@ export function SignedInAs({ email }: { email?: string }) {
 }
 
 // The narrow page every gate screen shares. `account` is the signed-in
-// user's email, for a page they may need to leave by signing out.
+// user's email, for a page they may need to leave by signing out. `aside`
+// sits beside the card on a wide screen and under it on a phone.
 export function GatePage({
   title,
   lede,
   wide,
   account,
+  aside,
   children,
 }: {
   title: string;
   lede?: ReactNode;
   wide?: boolean;
   account?: string;
+  aside?: ReactNode;
   children?: ReactNode;
 }) {
   useTitle(title);
   return (
     <div className="hf-app">
-      <main className="hf-gate">
+      <main className={"hf-gate" + (aside ? " has-aside" : "")}>
         <div className={"hf-gate-card" + (wide ? " is-wide" : "")}>
           <a href="/" className="hf-gate-brand" aria-label="Helix Foundry">
             <span className="hf-brand-name">
@@ -149,6 +211,7 @@ export function GatePage({
           {children}
           {account !== undefined && <SignedInAs email={account} />}
         </div>
+        {aside}
       </main>
     </div>
   );
@@ -157,8 +220,24 @@ export function GatePage({
 export function SignInPage() {
   const [params] = useSearchParams(),
     [pending, setPending] = useState<Provider["id"] | null>(null);
-  const error = errors[params.get("error") || ""],
+  const code = params.get("error"),
+    error = isSignInError(code) ? errors[code] : undefined,
     returnTo = parseReturnPath(params.get("return_to"));
+  // An app's built-in browser can lose the sign-in on its way back.
+  const [inApp] = useState(() =>
+    LOCAL ? null : inAppBrowser(navigator.userAgent),
+  );
+  useEffect(() => {
+    if (isSignInError(code)) trackEvent("sign_in_failed", { reason: code });
+  }, [code]);
+  useEffect(() => {
+    if (inApp)
+      trackEvent("in_app_browser_shown", {
+        app: inApp.app,
+        os: inApp.os,
+        failed: isSignInError(code),
+      });
+  }, [inApp, code]);
   // Already signed in: go straight on.
   const me = useQuery(whoamiQuery);
   if (me.data) return <Navigate to={returnTo || "/"} replace />;
@@ -172,7 +251,8 @@ export function SignInPage() {
   return (
     <GatePage
       title="Sign in to Helix Foundry"
-      lede="Use the account you use for Helix. Your workspaces come with it."
+      lede="Use your Helix account, or continue to create one."
+      aside={LOCAL ? undefined : <Pitch />}
     >
       {error && (
         <div role="alert" className="hf-gate-alert">
@@ -180,6 +260,7 @@ export function SignInPage() {
           <span>{error.text}</span>
         </div>
       )}
+      {inApp && <InAppNotice inApp={inApp} />}
       <div className="hf-gate-body">
         {providers.map((p) => (
           <Button
@@ -195,10 +276,276 @@ export function SignInPage() {
           </Button>
         ))}
       </div>
+      <PasswordSignIn returnTo={returnTo} disabled={!!pending} />
+      {DEMO_URL && (
+        <p className="hf-gate-fine">
+          Not ready to sign in?{" "}
+          <a
+            href={DEMO_URL}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
+                return trackEvent("demo_clicked");
+              e.preventDefault();
+              void trackBeforeLeaving("demo_clicked").then(() =>
+                window.location.assign(DEMO_URL),
+              );
+            }}
+          >
+            See it without an account
+          </a>
+        </p>
+      )}
+      <Terms />
+    </GatePage>
+  );
+}
+
+/**
+ * The stamp's public sample demo (next.config.ts): none yet, and never in a
+ * local build, which hides the link.
+ */
+const DEMO_URL = process.env.NEXT_PUBLIC_FOUNDRY_DEMO_URL || "";
+
+/**
+ * Asks a reader in an app's built-in browser to sign in from their own: by
+ * Chrome's intent on Android, the app's menu on iOS, or the copied link.
+ */
+function InAppNotice({ inApp }: { inApp: InAppBrowser }) {
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  // This page, without the failure it came back with.
+  const here = new URL(location.href);
+  here.searchParams.delete("error");
+  const left = (via: "chrome" | "copy_link") =>
+    trackBeforeLeaving("in_app_browser_left", {
+      app: inApp.app,
+      os: inApp.os,
+      via,
+    });
+  return (
+    <div role="status" className="hf-gate-notice">
+      <strong>Open in your browser to sign in</strong>
+      <span>
+        {inApp.name ? `${inApp.name}’s` : "This app’s"} built-in browser can
+        lose your sign-in before it finishes.
+        {inApp.os === "ios" &&
+          " Tap ··· or the share button, then Open in Safari (or Open in browser)."}
+      </span>
+      <div className="hf-gate-notice-actions">
+        {inApp.os === "android" && (
+          <ButtonAnchor
+            variant="primary"
+            size="sm"
+            href={chromeIntent(here)}
+            onClick={() => void left("chrome")}
+          >
+            Open in Chrome
+          </ButtonAnchor>
+        )}
+        <Button
+          size="sm"
+          onClick={() =>
+            // A web view may have no clipboard at all.
+            void Promise.resolve()
+              .then(() => navigator.clipboard.writeText(here.href))
+              .then(
+                () => {
+                  setCopy("copied");
+                  void left("copy_link");
+                },
+                () => setCopy("failed"),
+              )
+          }
+        >
+          {copy === "copied" ? "Link copied" : "Copy link"}
+        </Button>
+      </div>
+      {copy === "failed" && (
+        <span>
+          Copy this address into your browser: <code>{here.href}</code>
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The Ask demo on Foundry's landing page (helix-website's `#foundry-ask`). */
+const ASK_DEMO_URL =
+  "https://www.helix-db.com/?utm_source=foundry&utm_medium=login&utm_campaign=pitch#foundry-ask";
+
+/** What Foundry is, in a line and three points, beside every hosted sign-in. */
+function Pitch() {
+  return (
+    <section className="hf-gate-pitch" aria-labelledby="sign-in-pitch">
+      <h2 id="sign-in-pitch" className="hf-gate-pitch-title">
+        Your company’s data as one graph your agents can query.
+      </h2>
+      <ul className="hf-gate-pitch-list">
+        <li>
+          <Check size={14} aria-hidden />
+          <span>Connect Postgres, Stripe, Linear, Slack, Notion and more.</span>
+        </li>
+        <li>
+          <Check size={14} aria-hidden />
+          <span>
+            Agents query it over MCP, and every answer cites its source.
+          </span>
+        </li>
+        <li>
+          <Check size={14} aria-hidden />
+          <span>
+            Open source: use it hosted, or run <code>docker compose up</code>.
+          </span>
+        </li>
+      </ul>
+      <a className="hf-gate-pitch-link" href={ASK_DEMO_URL}>
+        See it answer a question
+        <ArrowRight size={14} aria-hidden />
+      </a>
+    </section>
+  );
+}
+
+/** The terms a new account agrees to, under the sign-in and sign-up forms. */
+export function Terms() {
+  return (
+    <p className="hf-gate-fine">
+      By continuing, you agree to the HelixDB{" "}
+      <a href="https://www.helix-db.com/terms">Terms</a> and acknowledge the{" "}
+      <a href="https://www.helix-db.com/privacy">Privacy Policy</a>.
+    </p>
+  );
+}
+
+/** What /auth/verify-email answers (src/app/auth/verify-email/route.ts). */
+export type VerifyEmailAnswer =
+  // GET: the sign-in waits for the code sent to `email`.
+  | { email: string; returnTo: string }
+  // Where to go next: signed in, the company's single sign-on, or the
+  // sign-in page saying why it ended.
+  | { redirectTo: string }
+  // POST: a wrong code, or the check couldn't run; try again.
+  | { error: "code" | "unavailable" };
+
+const codeErrors = {
+  code: "That code isn’t right. Check the email and try again.",
+  unavailable: "Helix couldn’t check the code. Try again in a moment.",
+} as const;
+
+/**
+ * /login/verify?flow=: WorkOS hasn't seen this address verified (a GitHub
+ * or Microsoft account, often) and emailed it a code; the sign-in the
+ * callback kept waits for it. Once it's right, the page the sign-in started
+ * from opens.
+ */
+export function VerifyEmailPage() {
+  const [params] = useSearchParams();
+  const flow = params.get("flow") ?? "";
+  const [code, setCode] = useState(""),
+    [pending, setPending] = useState(false),
+    [error, setError] = useState<keyof typeof codeErrors | null>(null);
+  const waiting = useQuery({
+    queryKey: ["sign-in", "verify-email", flow],
+    queryFn: async () => {
+      const res = await fetch(
+        `/auth/verify-email?${new URLSearchParams({ flow })}`,
+        { cache: "no-store" },
+      );
+      return (await res.json()) as VerifyEmailAnswer;
+    },
+    staleTime: Infinity,
+    retry: false,
+  });
+  const answer = waiting.data,
+    email = answer && "email" in answer ? answer.email : "",
+    returnTo = answer && "returnTo" in answer ? answer.returnTo : null;
+  const shown = !!answer && "email" in answer;
+  useEffect(() => {
+    if (shown) trackEvent("email_verification_shown");
+  }, [shown]);
+  if (answer && "redirectTo" in answer)
+    return <Navigate to={answer.redirectTo} replace />;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setPending(true);
+    setError(null);
+    let next: VerifyEmailAnswer;
+    try {
+      const res = await fetch("/auth/verify-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ flow, code }),
+      });
+      next = (await res.json()) as VerifyEmailAnswer;
+    } catch {
+      next = { error: "unavailable" };
+    }
+    if ("redirectTo" in next && typeof next.redirectTo === "string") {
+      // The sign-in page says itself why a sign-in ended (sign_in_failed).
+      if (!next.redirectTo.startsWith("/login"))
+        await trackBeforeLeaving("email_verified");
+      window.location.assign(next.redirectTo);
+      return;
+    }
+    const reason =
+      "error" in next && next.error === "code" ? "code" : "unavailable";
+    trackEvent("email_verification_failed", { reason });
+    setError(reason);
+    setPending(false);
+  };
+
+  return (
+    <GatePage
+      title="Check your email"
+      lede={
+        email ? (
+          <>
+            Enter the code we sent to <strong data-replay-block>{email}</strong>{" "}
+            to finish signing in.
+          </>
+        ) : (
+          "Enter the code we emailed you to finish signing in."
+        )
+      }
+    >
+      <form className="hf-gate-body" onSubmit={(e) => void submit(e)}>
+        <label className="hf-field">
+          <span>Verification code</span>
+          <input
+            name="code"
+            autoFocus
+            required
+            autoComplete="one-time-code"
+            inputMode="numeric"
+            spellCheck={false}
+            maxLength={32}
+            value={code}
+            aria-invalid={error === "code" || undefined}
+            aria-describedby={error ? "verify-email-error" : undefined}
+            onChange={(e) => {
+              setCode(e.target.value);
+              setError(null);
+            }}
+          />
+        </label>
+        {error && (
+          <p id="verify-email-error" role="alert" className="hf-form-error">
+            {codeErrors[error]}
+          </p>
+        )}
+        <Button
+          type="submit"
+          variant="primary"
+          size="lg"
+          pending={pending}
+          disabled={!code.trim()}
+        >
+          Verify email
+        </Button>
+      </form>
       <p className="hf-gate-fine">
-        By continuing, you agree to the HelixDB{" "}
-        <a href="https://www.helix-db.com/terms">Terms</a> and acknowledge the{" "}
-        <a href="https://www.helix-db.com/privacy">Privacy Policy</a>.
+        No email? Check your spam folder, or{" "}
+        <Link to={signInPath(returnTo)}>sign in again</Link> to get a new code.
       </p>
     </GatePage>
   );

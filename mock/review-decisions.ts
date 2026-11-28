@@ -2,6 +2,7 @@ import { parse } from "smol-toml";
 import type {
   FoundryPropValue,
   FoundryReviewDecision,
+  FoundryReviewLabel,
 } from "../src/shared/wfe";
 import { normName } from "./graph/extract";
 import { onReset } from "./state";
@@ -11,11 +12,45 @@ import { onReset } from "./state";
 // load, extract and retry jobs all read that copy, so settling or removing
 // one never changes a load already started.
 export const decisions = new Map<string, FoundryReviewDecision[]>();
-/** A copy of an ontology's decisions now, for a load being created. */
-export const decisionsFor = (o: string): FoundryReviewDecision[] => [
-  ...(decisions.get(o) || []),
-];
+/**
+ * A copy of an ontology's decisions now, for a load being created: every one
+ * an Extract takes. A rejection is the pages' to read, and no load holds one.
+ */
+export const decisionsFor = (o: string): FoundryReviewDecision[] =>
+  (decisions.get(o) || []).filter((d) => d.kind !== "reject");
 onReset(() => decisions.clear());
+/**
+ * Labels of claims, by ontology (the backend's foundry_review_labels): a
+ * person's word on a claim the review queue drew at random, or a second
+ * person's re-check, kept to measure precision and read into nothing else.
+ */
+export const labels = new Map<string, FoundryReviewLabel[]>();
+onReset(() => labels.clear());
+/** A label's claim: its document, place and key. One label per person and claim. */
+export const labelClaim = (l: FoundryReviewLabel) =>
+  JSON.stringify([
+    l.docId,
+    l.claimSection,
+    l.claimStart,
+    l.claimEnd,
+    l.claimKey ?? null,
+    l.factKey ?? null,
+  ]);
+/**
+ * Keeps `label`, replacing the same person's label of the same claim (whose
+ * id it keeps), as the backend's SaveFoundryReviewLabel does.
+ */
+export function saveLabel(ontology: string, label: FoundryReviewLabel) {
+  const own = labels.get(ontology) || [];
+  const previous = own.find(
+    (l) =>
+      l.decidedByUserId === label.decidedByUserId &&
+      labelClaim(l) === labelClaim(label),
+  );
+  const saved = { ...label, id: previous?.id ?? label.id };
+  labels.set(ontology, [...own.filter((l) => l !== previous), saved]);
+  return saved;
+}
 
 export type DecisionTypes = Record<
   string,
@@ -43,6 +78,26 @@ export function decisionTypes(
   }
 }
 
+/**
+ * Whether a version's TOML declares `link` to hold one value
+ * (`cardinality = "one"`; many by default), as the backend reads it
+ * (FoundryOneValuedLink): false for a link it lacks or TOML that doesn't
+ * parse.
+ */
+export function holdsOne(
+  definition: Record<string, unknown> | undefined,
+  link: string,
+): boolean {
+  try {
+    const doc = parse(String(definition?.ontology_toml || "")) as {
+      links?: Record<string, { cardinality?: string }>;
+    };
+    return doc.links?.[link]?.cardinality === "one";
+  } catch {
+    return false;
+  }
+}
+
 // schema's is_iso_date: YYYY, YYYY-MM or YYYY-MM-DD with a real month and day.
 const isDate = (s: string) => {
   const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(s);
@@ -56,8 +111,10 @@ const isDate = (s: string) => {
   return d.getUTCDate() === +m[3] && d.getUTCMonth() === month - 1;
 };
 
-// An RFC 3339 instant as schema keeps a datetime: UTC, Z, its fraction in
-// groups of three; undefined when it isn't one or its UTC year isn't 4 digits.
+// An RFC 3339 instant as schema keeps a datetime (Instant's Display, which the
+// backend's foundryDateTime matches): UTC, Z, truncated to the millisecond,
+// no fraction when that is 0 and three digits otherwise; undefined when it
+// isn't one or its UTC year isn't 4 digits.
 function dateTime(s: string): string | undefined {
   const m =
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(
@@ -73,16 +130,8 @@ function dateTime(s: string): string | undefined {
   at.setUTCMinutes(at.getUTCMinutes() - offset);
   const year = at.getUTCFullYear();
   if (year < 0 || year > 9999) return undefined;
-  const ns = (m[7] || "").padEnd(9, "0");
-  const fraction =
-    ns === "000000000"
-      ? ""
-      : ns.endsWith("000000")
-        ? `.${ns.slice(0, 3)}`
-        : ns.endsWith("000")
-          ? `.${ns.slice(0, 6)}`
-          : `.${ns}`;
-  return `${at.toISOString().slice(0, 19)}${fraction}Z`;
+  const ms = (m[7] || "").slice(0, 3).padEnd(3, "0");
+  return `${at.toISOString().slice(0, 19)}${ms === "000" ? "" : `.${ms}`}Z`;
 }
 
 const INT64 = { min: -(2n ** 63n), max: 2n ** 63n - 1n };
@@ -144,6 +193,13 @@ export function decisionFits(
   d: FoundryReviewDecision,
   types: DecisionTypes,
 ): boolean {
+  if (d.kind === "release" || d.kind === "reject" || d.kind === "withdraw")
+    return (
+      !!d.docId.trim() &&
+      !!d.claimKey &&
+      !!d.statementHash &&
+      d.claimStart < d.claimEnd
+    );
   const t = types[d.type];
   if (!t) return false;
   const key = d.entityKey;

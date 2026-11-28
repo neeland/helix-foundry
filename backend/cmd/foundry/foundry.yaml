@@ -12,12 +12,23 @@
 # 127.0.0.1 addresses.
 
 local:
-  # Only REST listens beyond this namespace: the site calls it with the site
+  # Where the browser reaches the site, its FOUNDRY_ORIGIN: the links agents
+  # are given start here.
+  site_origin: "http://localhost:3000"
+  # Only REST listens beyond this namespace: the site and the owner's agents
+  # (MCP and HTTP Ask, published on the host's loopback) call it with the site
   # token. gRPC and health stay on loopback.
   listen:
     rest: ":8081"
     grpc: "127.0.0.1:50061"
     health: "127.0.0.1:8083"
+  # Helix's Slack relay: once the owner links the install to a Helix
+  # workspace (Settings › Slack), Slack reaches it through Helix's door, and
+  # the link is made on Helix's site. Pinned to Helix's own hosts unless
+  # allow_custom_host (Helix's development stamps).
+  relay:
+    url: "https://ingest.helix-db.com"
+    site_url: "https://foundry.helix-db.com"
   # The public helix-db image: one database every ontology's loads share.
   helix_url: "http://helix:8080"
   # The browser PUTs documents to URLs presigned for this address, so it is
@@ -36,7 +47,7 @@ billing:
       plans:
         - code: local
           display_name: Local
-          kinds: [stripe, workos, posthog, github, linear, calcom, granola, slack, notion, google, events, postgres, mysql, s3]
+          kinds: [stripe, workos, posthog, github, linear, calcom, granola, slack, notion, google, databuddy, attio, events, postgres, mysql, s3]
           sync: { every: 15m, shortest: 15m, capture: [full, cursor, events, log], reconcile_every: 24h, refresh_every: 15m }
 
 backend:
@@ -59,7 +70,7 @@ foundry:
   # http, and a local model on a CPU is slow: a call gets half an hour and a
   # probe a quarter of an hour to pass.
   ai:
-    kinds: [ollama, anthropic, openai, azure_openai, openai_compatible, bedrock]
+    kinds: [ollama, anthropic, openai, azure_openai, openai_compatible, bedrock, cohere]
     allow_private_hosts: true
     call_timeout: "30m"
     probe: { timeout: "15m", lease: "20m" }
@@ -98,6 +109,42 @@ foundry:
     max_usd: 0.5
     max_steps: 20
     max_wall_secs: 299
+    # Each read of a question: 30 s and 100,000 matches, so a month of one
+    # type's rows (50,000 orders of a 300,000-order load: 6 to 8 s) answers,
+    # where the agent's own 5 s and 20,000 stop it. Each Helix request of a
+    # read ends at helix_timeout_secs, kept as long as a read may run.
+    read_wall_ms: 30000
+    read_scan_entities: 100000
+    helix_timeout_secs: 30
     monthly_usd: 30
     max_running: 2
     per_hour: 30
+    grantee_monthly_usd: 10
+    grantee_per_hour: 10
+  # The Assistant: Foundry's own agent, which the owner talks to in the site
+  # and which prepares actions they run with a click. Its turns run on the
+  # install's model provider (the ask model) under these caps, apart from
+  # questions'.
+  agent:
+    enabled: true
+    http: { listen: "127.0.0.1:8102" }
+    max_usd: 0.5
+    max_steps: 20
+    max_wall_secs: 240
+    monthly_usd: 30
+  # Automations: the owner's graphs of steps the install runs as them when a
+  # schedule fires or a sync, load, upload or draft ends. Their Assistant
+  # steps run as the Assistant's turns, under a monthly budget of their own.
+  # An install sends no email, so a notify step is recorded as skipped.
+  automations:
+    enabled: true
+    http: { listen: "127.0.0.1:8103" }
+    monthly_usd: 20
+    max_usd: 0.5
+  # Helix Foundry for Slack, through Helix's relay: idle until the owner
+  # links the install to Helix in Settings › Slack. Its bot answers as the
+  # owner: their own Slack account in full, and the Slack users they allow
+  # read-only.
+  slack:
+    enabled: true
+    http: { listen: "127.0.0.1:8104" }

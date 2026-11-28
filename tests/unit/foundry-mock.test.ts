@@ -17,6 +17,10 @@ import {
 } from "../../mock/review-decisions";
 import { routes } from "../../mock/routes";
 import { tenantGraph } from "../../mock/routes/databases";
+import { decideValue } from "../../mock/graph/extract";
+import { HelixDateTime, MockGraph } from "../../mock/graph/store";
+import stripeRows from "../../mock/fixtures/stripe-rows.json";
+import { owePendingValue } from "../../mock/routes/loads";
 import { MAX_PAGES, textPdf } from "../../mock/pdf-text";
 import { FORMATS, handleDocumentUpload } from "../../mock/routes/documents";
 import { sendPieces } from "../../mock/routes/event-sources";
@@ -422,6 +426,101 @@ describe("mock Helix projects and databases", () => {
   });
 });
 
+describe("mock date_time parameters", () => {
+  it("read one as a DateTime through query-read, and refuse what isn't RFC 3339", async () => {
+    const g = tenantGraph("ten_acme_sandbox");
+    g.addNode("T", { at: new HelixDateTime(Date.UTC(2026, 2, 14, 8, 30)) });
+    g.addNode("T", { at: "2026-03-14T08:30:00.000Z" });
+    const at = (p: string, type: string) => ({
+      request_type: "read",
+      query: {
+        read: {
+          entries: [
+            {
+              query: {
+                name: "r",
+                root: {
+                  values: {
+                    input: {
+                      nodes_where: {
+                        predicate: {
+                          eq: {
+                            left: { property: "at" },
+                            right: { param: "p" },
+                          },
+                        },
+                      },
+                    },
+                    properties: ["$id", "at"],
+                  },
+                },
+              },
+            },
+          ],
+          returns: ["r"],
+        },
+      },
+      parameters: { p },
+      parameter_types: { p: type },
+    });
+    // The DateTime only, rendered as Helix renders one.
+    expect(
+      (
+        await read(
+          "ten_acme_sandbox",
+          at("2026-03-14T09:30:00+01:00", "date_time"),
+        )
+      ).body,
+    ).toEqual({ r: [{ $id: 0, at: "2026-03-14T08:30:00.000Z" }] });
+    // As text, the text only.
+    expect(
+      (await read("ten_acme_sandbox", at("2026-03-14T08:30:00.000Z", "string")))
+        .body,
+    ).toEqual({ r: [{ $id: 1, at: "2026-03-14T08:30:00.000Z" }] });
+    const bad = await read("ten_acme_sandbox", at("today", "date_time"));
+    expect([bad.statusCode, bad.body.error]).toEqual([
+      400,
+      "invalid_query_json",
+    ]);
+  });
+});
+
+describe("a mock decision of a datetime prop", () => {
+  it("is written as Helix's DateTime, and as text only for a prop declared otherwise", () => {
+    const g = new MockGraph().view("load_1");
+    const id = g.addNode("Invoice", {
+      entity_key: "sin_1",
+      created_at: new HelixDateTime(Date.UTC(2026, 0, 5, 9)),
+      note: "x",
+    });
+    const decided = (prop: string, text: string) => ({
+      id: `dec_${prop}`,
+      kind: "prop" as const,
+      type: "Invoice",
+      entityKey: "sin_1",
+      prop,
+      value: { text },
+    });
+    const decisions = [
+      decided("created_at", "2026-01-06T16:00:00.250Z"),
+      decided("note", "2026-01-06T16:00:00Z"),
+    ] as unknown as Parameters<typeof decideValue>[4];
+    expect(
+      decideValue(g, "Invoice", "sin_1", "created_at", decisions, true),
+    ).toBe(true);
+    expect(decideValue(g, "Invoice", "sin_1", "note", decisions, false)).toBe(
+      true,
+    );
+    expect(g.node(id)!.props.created_at).toEqual(
+      new HelixDateTime(Date.UTC(2026, 0, 6, 16, 0, 0, 250)),
+    );
+    expect(g.node(id)!.props.note).toBe("2026-01-06T16:00:00Z");
+    expect(
+      decideValue(g, "Invoice", "sin_2", "created_at", decisions, true),
+    ).toBe(false);
+  });
+});
+
 describe("mock ontologies", () => {
   it("binds one ontology to one live database of the workspace", async () => {
     const list = await call("GET", W);
@@ -496,6 +595,39 @@ describe("mock ontologies", () => {
         )
       ).status,
     ).toBe(403);
+  });
+
+  it("loads an invoice's created as Helix's DateTime, as its mapping parses it", async () => {
+    await call("POST", `${O}:set-current`, {
+      versionId: "ver_seed_3",
+      expectedCurrentVersionId: "ver_seed_1",
+    });
+    Object.assign(config, { loadStepMs: 100 });
+    await call("POST", `${O}/loads`, {
+      versionId: "ver_seed_3",
+      clientToken: "l",
+    });
+    vi.setSystemTime(Date.now() + 10_000);
+    expect((await read("ten_acme_contracts", count("Invoice"))).body).toEqual({
+      n: 65,
+    });
+    const created = new Map(
+      [...tenantGraph("ten_acme_contracts").nodes.values()]
+        .filter((n) => n.label === "Invoice")
+        .map((n) => [n.props.invoice_id, n.props.created_at]),
+    );
+    // The table's `created`, as the Stripe sync writes it: every one a
+    // DateTime.
+    expect(created.get("in_1001")).toEqual(
+      new HelixDateTime(Date.UTC(2026, 0, 5, 9)),
+    );
+    for (const [id, , , , at] of stripeRows.invoices)
+      expect(created.get(id), String(id)).toEqual(
+        HelixDateTime.parse(String(at)),
+      );
+    expect([...created.values()].every((v) => v instanceof HelixDateTime)).toBe(
+      true,
+    );
   });
 
   it("deletes Foundry's rows and its loads, never the database's own data", async () => {
@@ -844,27 +976,29 @@ describe("mock document sets", () => {
     expect(await read(terms)).toBeNull();
   });
 
-  it("holds a CSV, a JSON, a PDF and a scan in Acme's General for dev:mock only", async () => {
+  it("holds a CSV, a JSON, a PDF, a scan and a transcript in Acme's General for dev:mock only", async () => {
     const general = async () =>
       (await call("GET", `${DOCS}?setId=${GENERAL}`)).body.documents;
     expect(await general()).toEqual([]);
     vi.stubEnv("MOCK_DOCUMENT_FIXTURES", "1");
     try {
       resetState();
-      // Each is read as the mock starts; the scan has no text to read.
+      // Each is read as the mock starts; the scan has no text to read, and
+      // the transcript, text, is ready as it is.
       await vi.waitFor(async () =>
         expect(
           (await general()).map(
             (d: { read: { state: string } }) => d.read.state,
           ),
         ).toEqual([
+          "FOUNDRY_FILE_READ_STATE_READY",
           "FOUNDRY_FILE_READ_STATE_FAILED",
           ...Array(3).fill("FOUNDRY_FILE_READ_STATE_READY"),
         ]),
       );
-      const [scan, ...docs] = await general();
+      const [transcript, scan, ...docs] = await general();
       expect(
-        [scan, ...docs].map(
+        [transcript, scan, ...docs].map(
           (d: { name: string; mediaType: string; status: string }) => [
             d.name,
             d.mediaType,
@@ -872,6 +1006,7 @@ describe("mock document sets", () => {
           ],
         ),
       ).toEqual([
+        ["renewal-call.vtt", "text/vtt", "uploaded"],
         ["signed-order-form.pdf", "application/pdf", "uploaded"],
         ["renewal-terms.pdf", "application/pdf", "uploaded"],
         ["pricing.json", "application/json", "uploaded"],
@@ -893,6 +1028,12 @@ describe("mock document sets", () => {
         "customer,plan,seats,renews_on,owner",
       );
       expect(docs[2].sha256).toBe(sha(Buffer.from(csv.text)));
+      // The transcript's :content is its cues, as uploaded.
+      const vtt = (await call("GET", `${DOCS}/${transcript.id}:content`)).body;
+      expect(vtt.text).toMatch(
+        /^WEBVTT\n\n7b2f3c1e-[\w-]+\/12-0\n00:00:03\.120 --> /,
+      );
+      expect(transcript.read.kind).toBe("FOUNDRY_READ_KIND_TEXT");
     } finally {
       vi.unstubAllEnvs();
     }
@@ -1133,7 +1274,9 @@ describe("mock document sets", () => {
       versionId: v,
       expectedCurrentVersionId: "ver_seed_1",
     });
-    await call("POST", `${O}/loads`, { versionId: v, clientToken: "l" });
+    const created = (
+      await call("POST", `${O}/loads`, { versionId: v, clientToken: "l" })
+    ).body.load;
     vi.setSystemTime(Date.now() + 10_000);
     const docs = (await call("GET", `${O}/documents`)).body.documents;
     expect(docs.map((d: { id: string }) => d.id)).toEqual([stored.id]);
@@ -1143,6 +1286,31 @@ describe("mock document sets", () => {
       entities: 0,
       usdMicros: "0",
     });
+    expect(docs[0].extraction).not.toHaveProperty("unresolved");
+    // The load says so itself, by set: its job counts the document as done.
+    const load = (await call("GET", `${O}/loads/${created.id}`)).body.load;
+    expect(load.jobs[0].progress).toMatchObject({ documentsDone: 1 });
+    expect(load.documentSets).toEqual([
+      {
+        setId: other,
+        routed: false,
+        documents: 1,
+        read: 0,
+        duplicate: 0,
+        failed: 0,
+        notRead: 1,
+        waiting: 0,
+        facts: "0",
+        attributes: "0",
+        reviews: "0",
+        unresolved: "0",
+      },
+    ]);
+    // The list, which pages poll, carries none, and nor did the answer to
+    // the call that made the load.
+    const listed = (await call("GET", `${O}/loads`)).body.loads;
+    expect(listed.every((l: object) => !("documentSets" in l))).toBe(true);
+    expect(created).not.toHaveProperty("documentSets");
     expect(
       (await call("GET", `${O}/documents?status=out_of_scope`)).body.documents,
     ).toHaveLength(1);
@@ -1226,7 +1394,10 @@ describe("mock document sets", () => {
           documentSetIds: all,
         }),
       ),
-    ).toEqual([409, "an ontology generation is already queued or running"]);
+    ).toEqual([
+      409,
+      "an ontology generation is already queued, running or waiting for answers: answer or cancel it first",
+    ]);
   });
 
   it("keeps in a version's scope only the sets that are live when it is stored", async () => {
@@ -1501,7 +1672,7 @@ describe("mock documents and loads", () => {
       });
     expect(refusal(await make({ name: "deck.docx" }))).toEqual([
       400,
-      'Foundry takes Markdown (.md, .markdown), MDX (.mdx), plain text (.txt), JSON (.json), CSV (.csv), TSV (.tsv), JSONL (.jsonl, .ndjson), Parquet (.parquet) and PDF (.pdf) documents; "deck.docx" is none of them',
+      'Foundry takes Markdown (.md, .markdown), MDX (.mdx), plain text (.txt), JSON (.json), CSV (.csv), TSV (.tsv), JSONL (.jsonl, .ndjson), Parquet (.parquet), PDF (.pdf) and WebVTT (.vtt) documents; "deck.docx" is none of them',
     ]);
     // Every format, by its own extension; a type it doesn't know, never.
     for (const [mediaType, name] of [
@@ -1639,6 +1810,19 @@ describe("mock documents and loads", () => {
       facts: 2,
       reviews: 1,
     });
+    // The load adds its documents up by set: read, and what the reads wrote.
+    expect(finished.documentSets).toMatchObject([
+      {
+        setId: doc.setId,
+        routed: true,
+        documents: 1,
+        read: 1,
+        notRead: 0,
+        waiting: 0,
+        facts: "2",
+        reviews: "1",
+      },
+    ]);
     const ontology = (await call("GET", O)).body.ontology;
     expect(ontology).toMatchObject({
       currentLoad: { id: load.id, version: "foundry-v3" },
@@ -1703,6 +1887,31 @@ describe("mock documents and loads", () => {
       progress: { chunksDone: 2 },
     });
     expect(config).toMatchObject({ startingQueries: { contracts: 0 } });
+  });
+
+  it("retries a load's attempt while its database builds its indexes", async () => {
+    Object.assign(config, { loadStepMs: 100, indexesPending: 1 });
+    const id = (
+      await call("POST", `${O}/loads`, {
+        versionId: "ver_seed_3",
+        clientToken: "go",
+      })
+    ).body.load.id;
+    const at = async (ms: number) => {
+      vi.setSystemTime(Date.now() + ms);
+      return (await call("GET", `${O}/loads/${id}`)).body.load.jobs[0];
+    };
+    expect(await at(350)).toMatchObject({
+      status: "queued",
+      phase: "ingest",
+      error: "the database is still indexing its data; Helix will retry",
+    });
+    expect(await at(10_000)).toMatchObject({
+      status: "succeeded",
+      error: "",
+      progress: { chunksDone: 2 },
+    });
+    expect(config).toMatchObject({ indexesPending: 0 });
   });
 
   it("writes foundry_load on every node and edge, and a marker per load", async () => {
@@ -2218,14 +2427,24 @@ describe("mock documents and loads", () => {
       error:
         "the tables were synced again while this load was written; start a new load",
     });
+    // Every document failed on the model's quota: the load failed, saying
+    // so, never ready with nothing read.
     Object.assign(config, { loadOutcome: "succeed", documentOutcome: "fail" });
-    expect((await load("b")).status).toBe("ready");
-    expect(
-      (await call("GET", `${O}/documents`)).body.documents[0].extraction,
-    ).toMatchObject({
+    const unread = await load("b");
+    expect(unread).toMatchObject({
       status: "failed",
-      error: { code: "model", retryable: true },
+      unread: { documents: 1, modelFailure: "quota", reason: "provider quota" },
     });
+    expect(unread.unread.rereadAt).toBeNull();
+    expect(unread.jobs[0]).toMatchObject({
+      status: "failed",
+      error:
+        "none of the load's documents could be read (1 document): the model provider's quota or credit ran out; start a new load to read them",
+    });
+    // A failed load is no one's current load, so the ontology's documents
+    // say nothing of it; its unread above carries the class each row keeps.
+    Object.assign(config, { documentOutcome: "succeed" });
+    expect(await load("b2")).toMatchObject({ status: "ready", current: true });
     Object.assign(config, {
       loadOutcome: "budget_exhausted",
       documentOutcome: "succeed",
@@ -2381,7 +2600,7 @@ describe("mock documents and loads", () => {
     expect(r.status).toBe(200);
     const result = JSON.parse(r.body.resultJson);
     expect(contractErrors("read_result", result)).toEqual([]);
-    expect(result.as_of).toBe("2026-10-18");
+    expect(result.asked_at).toBe("2026-10-18");
     const [entity, explain, violations, unknown] = result.results;
     expect(entity.ok.flags.map((f: { name: string }) => f.name).sort()).toEqual(
       ["invoiced", "under_contract"],
@@ -2438,6 +2657,43 @@ describe("mock documents and loads", () => {
         limit: 64,
       },
     ]);
+    // As of a day, every read but view and evidence is refused current_only,
+    // never read as of now; the result echoes the day.
+    const dated = JSON.parse(
+      (
+        await call("POST", `${O}/loads/${load.id}:read`, {
+          readsJson: JSON.stringify([
+            { entity: globex },
+            { evidence: { entity: msa, prop: "signed_on" } },
+            { view: {} },
+          ]),
+          validAt: "2026-10-01",
+        })
+      ).body.resultJson,
+    );
+    expect(contractErrors("read_result", dated)).toEqual([]);
+    expect(dated).toMatchObject({
+      asked_at: "2026-10-18",
+      valid_at: "2026-10-01",
+    });
+    expect(dated.results[0].error).toEqual({
+      code: "current_only",
+      message:
+        "an entity read gives what rules derive now, so it can't answer as of 2026-10-01 (valid_at)",
+    });
+    expect(dated.results[1].ok.kind).toBe("evidence");
+    expect(dated.results[2].ok.kind).toBe("view");
+    expect(
+      refusal(
+        await call("POST", `${O}/loads/${load.id}:read`, {
+          readsJson: JSON.stringify([{ view: {} }]),
+          validAt: "2026-10-19",
+        }),
+      ),
+    ).toEqual([
+      400,
+      "valid_at 2026-10-19 is after today (2026-10-18, UTC): no load records the future",
+    ]);
     // Refusals, as the WFE's.
     expect(refusal(await reads([]))).toEqual([
       400,
@@ -2488,6 +2744,11 @@ describe("review decisions", () => {
       norm_name: "globexx corporation",
     });
     expect(rv.props.candidates).toContain("cus_GLOBEX01");
+    // A name that matched no record counts on the load, not on the document.
+    const counted = (await call("GET", `${O}/loads`)).body.loads[0].id;
+    expect(
+      (await call("GET", `${O}/loads/${counted}`)).body.load.documentSets,
+    ).toMatchObject([{ read: 1, unresolved: "1" }]);
     const at = `${O}/reviews/${rv.props.review_key}:settle`;
     const saved = (
       await call("POST", at, {
@@ -2500,6 +2761,18 @@ describe("review decisions", () => {
       docId: expect.any(String),
       normName: "globexx corporation",
       entityKey: "cus_GLOBEX01",
+    });
+    // A name the load links to no one applies at once (contract 4.22.0): it
+    // waits, and this load, read before names could be settled in place,
+    // leaves it to the next load; its review stays.
+    expect(saved.applied).toEqual({ status: "pending" });
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(
+      (await call("GET", `${O}/review-decisions`)).body.decisions[0].applied,
+    ).toEqual({
+      status: "refused",
+      reason: "not_replayed",
+      at: expect.any(String),
     });
     expect(reviews(old)).toHaveLength(1);
     expect(
@@ -2525,6 +2798,98 @@ describe("review decisions", () => {
     expect(
       (await call("DELETE", `${O}/review-decisions/${saved.id}`)).status,
     ).toBe(404);
+  });
+
+  it("settles a batch: per item refusals by reason, another person's decision kept, whole-batch refusals", async () => {
+    await uploaded("variant.md", variant);
+    const g = await loaded("batch");
+    const rv = reviews(g)[0]!;
+    g.addNode(FOUNDRY_NODES.Review, {
+      ...rv.props,
+      review_key: "billed",
+      reason: "prop_conflict",
+      type: "Customer",
+      entity_key: "cus_GLOBEX01",
+      prop: "currency",
+    } as never);
+    const load = (await call("GET", `${O}/loads`)).body.loads[0].id;
+    const batch = (items: unknown[], user = "usr_ada", expectOpen = true) =>
+      call(
+        "POST",
+        `${O}/reviews:batchSettle`,
+        { loadId: load, items, expectOpen },
+        user,
+      );
+    const link = {
+      reviewId: rv.props.review_key,
+      decision: { resolve: { entityKey: "cus_GLOBEX01" } },
+    };
+    const gbp = { reviewId: "billed", decision: { prop: { text: "GBP" } } };
+    // Whole-batch refusals, nothing saved.
+    expect((await batch([])).status).toBe(400);
+    expect(
+      (
+        await batch([
+          link,
+          { ...link, decision: { resolve: { notInData: true } } },
+        ])
+      ).status,
+    ).toBe(400);
+    expect(
+      refusal(
+        await call("POST", `${O}/reviews:batchSettle`, {
+          loadId: "load_old",
+          items: [link],
+        }),
+      ),
+    ).toEqual([400, "another load became current: read the cards again"]);
+    expect(decisions.get("ont_acme_contracts") ?? []).toHaveLength(0);
+    // FULL and STALE per item, beside one saved.
+    Object.assign(config, { valueDecisionsFull: true, settleRefusals: 1 });
+    const first = await batch([
+      link,
+      gbp,
+      { reviewId: "missing", decision: link.decision },
+    ]);
+    expect(
+      first.body.results.map((r: any) => r.refused?.reason ?? "saved"),
+    ).toEqual([
+      "FOUNDRY_REVIEW_SETTLE_REFUSAL_REASON_STALE",
+      "FOUNDRY_REVIEW_SETTLE_REFUSAL_REASON_FULL",
+      "FOUNDRY_REVIEW_SETTLE_REFUSAL_REASON_NOT_FOUND",
+    ]);
+    Object.assign(config, { valueDecisionsFull: false });
+    const saved = (await batch([link, gbp])).body.results;
+    expect(saved.map((r: any) => r.decision?.decidedByUserId)).toEqual([
+      "usr_ada",
+      "usr_ada",
+    ]);
+    // Ada's own choice again is settled again; Alan (an admin) is told Ada
+    // decided it, and her decision stands.
+    expect((await batch([link])).body.results[0].decision.id).toBe(
+      saved[0].decision.id,
+    );
+    Object.assign(config, { alanRole: "WORKSPACE_ROLE_ADMIN" });
+    const alan = await batch(
+      [{ ...link, decision: { resolve: { notInData: true } } }],
+      "usr_alan",
+    );
+    expect(alan.body.results[0].refused).toMatchObject({
+      reason: "FOUNDRY_REVIEW_SETTLE_REFUSAL_REASON_DECIDED",
+      decided: { id: saved[0].decision.id, decidedByUserId: "usr_ada" },
+    });
+    expect(
+      decisions
+        .get("ont_acme_contracts")!
+        .find((d) => d.id === saved[0].decision.id),
+    ).toMatchObject({ entityKey: "cus_GLOBEX01" });
+    // Without expect open, the last word wins, as a single settle does.
+    const replaced = await batch(
+      [{ ...link, decision: { resolve: { notInData: true } } }],
+      "usr_alan",
+      false,
+    );
+    expect(replaced.body.results[0].decision.decidedByUserId).toBe("usr_alan");
   });
 
   it("settles the current review after an unchanged reload retains the same review key", async () => {
@@ -2624,14 +2989,29 @@ describe("review decisions", () => {
       prop: "term_months",
       value: { integer: "36" },
     });
+    // It joins the load's decisions, and waits for its job.
+    expect(saved.body.decision.applied).toEqual({ status: "pending" });
     expect(contract.props.term_months).toBeUndefined();
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(contract.props.term_months).toBe(36);
     const next = await loaded("next");
     expect(
       next.find("Contract", "norm_name", "master services agreement")!.props
         .term_months,
     ).toBe(36);
-    expect(reviews(next).some((n) => n.props.reason === "prop_conflict")).toBe(
-      false,
+    // From contract 4.14.0 a load given the decision lists the documents'
+    // conflict too, which the decision settles.
+    const kept = reviews(next).find((n) => n.props.reason === "prop_conflict");
+    expect(kept?.props).toMatchObject({ prop: "term_months" });
+    expect(
+      JSON.parse(String(kept!.props.values))
+        .map((v: { value: number }) => v.value)
+        .sort(),
+    ).toEqual(
+      JSON.parse(String(rv.props.values))
+        .map((v: { value: number }) => v.value)
+        .sort(),
     );
     expect(
       [...next.nodes()].filter(
@@ -2642,7 +3022,7 @@ describe("review decisions", () => {
   });
 
   it("seeds an opt-in adjudicated review and undoes it on the next load", async () => {
-    Object.assign(config, { documentAdjudicated: true });
+    Object.assign(config, { documentLinked: "adjudicated" });
     await uploaded("variant.md", variant);
     const g = await loaded("first"),
       rv = reviews(g)[0]!;
@@ -2792,8 +3172,72 @@ describe("review decisions", () => {
       "the review is missing its decision identity",
     ]);
     expect(
-      refusal(await settle({ reason: "unverified" }, body.decision)),
+      refusal(await settle({ reason: "violation" }, body.decision)),
     ).toEqual([400, "this review kind cannot be settled"]);
+    expect(
+      refusal(await settle({ reason: "unverified" }, body.decision)),
+    ).toEqual([400, "this review requires a release or a reject decision"]);
+    const held = (key = "a".repeat(64)) => ({
+      reason: "low_confidence",
+      type: "",
+      claim_key: key,
+      suggested_link: "signed_with",
+      statement: "{}",
+    });
+    const release = { release: { statementHash: "0".repeat(64) } };
+    expect(refusal(await settle(held(""), release))).toEqual([
+      400,
+      "this review is missing its identity; start a new load before settling it",
+    ]);
+    expect(
+      refusal(await settle({ ...held(), statement: "" }, release)),
+    ).toEqual([
+      400,
+      "this review is missing its identity; start a new load before settling it",
+    ]);
+    expect(refusal(await settle(held(), release))).toEqual([
+      400,
+      "this claim reads differently now; reload the review and decide on what it says",
+    ]);
+    // A rejection is bound to what was read as an approval is, and is one
+    // choice: never with another.
+    expect(
+      refusal(
+        await settle(held(), { reject: { statementHash: "0".repeat(64) } }),
+      ),
+    ).toEqual([
+      400,
+      "this claim reads differently now; reload the review and decide on what it says",
+    ]);
+    for (const choice of [
+      { reject: true },
+      { reject: {} },
+      { reject: { statementHash: "0".repeat(64) }, ...release },
+      {
+        reject: { statementHash: "0".repeat(64) },
+        resolve: { notInData: true },
+      },
+    ])
+      expect(
+        (await settle(held(), choice)).status,
+        JSON.stringify(choice),
+      ).toBe(400);
+    expect(
+      refusal(
+        await settle(
+          { reason: "unresolved" },
+          { reject: { statementHash: "0".repeat(64) } },
+        ),
+      ),
+    ).toEqual([400, "this review requires a resolve decision"]);
+    expect(refusal(await settle({ reason: "unresolved" }, release))).toEqual([
+      400,
+      "this review requires a resolve decision",
+    ]);
+    expect(refusal(await settle(held(), { release: true }))).toEqual([
+      400,
+      "choose a candidate, not in data, or a property value",
+    ]);
     expect(
       refusal(
         await settle({ reason: "ambiguous" }, { prop: { integer: "1" } }),
@@ -2876,9 +3320,12 @@ describe("review decisions", () => {
       kind: "prop",
       value: { null: null },
     });
-    // The removal applies from the next load.
+    // The removal applies to this load at once, and to the next.
     const contract = g.find("Contract", "norm_name", "variant contract")!;
     contract.props.signed_on = "2026-01-01";
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(contract.props).not.toHaveProperty("signed_on");
     const next = await loaded("next");
     expect(
       next.find("Contract", "norm_name", "variant contract")!.props,
@@ -2966,17 +3413,42 @@ describe("review decisions", () => {
       { decision: { prop: { text: "GBP" } } },
     );
     expect(saved.status).toBe(200);
+    // This load is sent it at once, and the next reads it.
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(customer.props.currency).toBe("GBP");
     const next = await loaded("next");
     expect(
       next.find("Customer", "entity_key", "cus_GLOBEX01")!.props.currency,
     ).toBe("GBP");
-    expect(reviews(next).some((n) => n.props.reason === "prop_conflict")).toBe(
-      false,
+    // From contract 4.14.0 its review is weighed without the decision: the
+    // quote that disagrees with the table's value, listed in every load.
+    const kept = reviews(next).filter(
+      (n) => n.props.reason === "prop_conflict",
     );
+    expect(kept).toHaveLength(1);
+    expect(
+      JSON.parse(String(kept[0]!.props.values)).map(
+        (v: { value: string }) => v.value,
+      ),
+    ).toEqual(["GBP"]);
+    // Removed, the table's value is back at once, and the review stays.
+    const id = saved.body.decision.id;
+    expect((await call("DELETE", `${O}/review-decisions/${id}`)).status).toBe(
+      200,
+    );
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(
+      next.find("Customer", "entity_key", "cus_GLOBEX01")!.props.currency,
+    ).toBe("usd");
+    expect(
+      reviews(next).filter((n) => n.props.reason === "prop_conflict"),
+    ).toHaveLength(1);
   });
 
   it("lists an adjudicated review's choice only", async () => {
-    Object.assign(config, { documentAdjudicated: true });
+    Object.assign(config, { documentLinked: "adjudicated" });
     await uploaded("variant.md", variant);
     const rv = reviews(await loaded("first"))[0]!;
     expect(rv.props).toMatchObject({
@@ -2984,6 +3456,1195 @@ describe("review decisions", () => {
       entity_key: "cus_GLOBEX01",
       candidates: ["cus_GLOBEX01"],
     });
+  });
+
+  it("lists a legal form review's choice only, and settles it by a name", async () => {
+    Object.assign(config, { documentLinked: "legal_form" });
+    await uploaded("variant.md", variant);
+    const g = await loaded("first"),
+      rv = reviews(g)[0]!;
+    expect(rv.props).toMatchObject({
+      reason: "legal_form",
+      entity_key: "cus_GLOBEX01",
+      candidates: ["cus_GLOBEX01"],
+    });
+    expect(
+      [...g.nodes()].some((n) => n.props.resolved_by === "legal_form"),
+    ).toBe(true);
+    const key = String(rv.props.review_key);
+    const settled = await call("POST", `${O}/reviews/${key}:settle`, {
+      decision: { resolve: { notInData: true } },
+    });
+    expect(settled.status).toBe(200);
+  });
+
+  // Contract 4.13.0's links, each with a review that names its row only
+  // and, as no model judged it, no confidence.
+  it.each(["part_name", "own_name"] as const)(
+    "links a name by %s with its review, keeps the link as a person's or undoes it",
+    async (linked) => {
+      Object.assign(config, { documentLinked: linked });
+      await uploaded("variant.md", variant);
+      const g = await loaded("first"),
+        rv = reviews(g)[0]!;
+      expect(rv.props).toMatchObject({
+        reason: linked,
+        type: "Customer",
+        norm_name: "globexx corporation",
+        entity_key: "cus_GLOBEX01",
+        candidates: ["cus_GLOBEX01"],
+      });
+      expect(rv.props).not.toHaveProperty("confidence");
+      const by = (load: typeof g, how: string) =>
+        [...load.nodes()].some((n) => n.props.resolved_by === how);
+      expect(by(g, linked)).toBe(true);
+      const settle = (resolve: object) =>
+        call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+          decision: { resolve },
+        });
+      // Kept: the next load's link is the person's, with no review.
+      const kept = await settle({ entityKey: "cus_GLOBEX01" });
+      expect(kept.status).toBe(200);
+      const next = await loaded("kept");
+      expect([by(next, linked), by(next, "user")]).toEqual([false, true]);
+      expect(reviews(next)).toHaveLength(0);
+      // Overturned: the load after leaves the name unlinked.
+      await call("DELETE", `${O}/review-decisions/${kept.body.decision.id}`);
+      const again = await loaded("again");
+      expect(by(again, linked)).toBe(true);
+      const undo = reviews(again)[0]!;
+      expect(
+        (
+          await call("POST", `${O}/reviews/${undo.props.review_key}:settle`, {
+            decision: { resolve: { notInData: true } },
+          })
+        ).status,
+      ).toBe(200);
+      const last = await loaded("undone");
+      expect([by(last, linked), by(last, "user")]).toEqual([false, false]);
+      expect(reviews(last)).toHaveLength(0);
+    },
+  );
+
+  it.each(["part_name", "own_name"] as const)(
+    "keeps a claim approved at a %s end held, in the engine's word, beside the name's review",
+    async (weak) => {
+      Object.assign(config, { documentHeld: weak });
+      await uploaded(
+        "variant.md",
+        Buffer.from(
+          "# Hedged deal\n\nReportedly, Globex Corporation may have signed.\n",
+        ),
+      );
+      const g = await loaded("first");
+      const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+      const name = reviews(g).find((n) => n.props.reason === weak)!;
+      expect(name.props).toMatchObject({
+        type: "Customer",
+        norm_name: "globex corporation",
+        candidates: ["cus_GLOBEX01"],
+        // At the name, as the engine writes it, not at the claim's sentence.
+        quote: "Globex Corporation",
+        section: rv.props.section,
+      });
+      expect(Number(name.props.start)).toBeGreaterThan(Number(rv.props.start));
+      const statementHash = createHash("sha256")
+        .update(`signed_with\u001f${String(rv.props.statement)}`)
+        .digest("hex");
+      await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { release: { statementHash } },
+      });
+      vi.setSystemTime(Date.now() + 10_000);
+      const [d] = (await call("GET", `${O}/review-decisions`)).body.decisions;
+      expect(d.applied).toEqual({
+        status: "refused",
+        reason: weak,
+        at: expect.any(String),
+      });
+      expect(
+        reviews(g).filter((n) => n.props.reason === "low_confidence"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("applies an approval of a held claim to the current load at once", async () => {
+    const hedged = Buffer.from(
+      "# Hedged deal\n\nGlobex Corporation may have signed.\n",
+    );
+    await uploaded("variant.md", hedged);
+    const g = await loaded("first");
+    const held = () =>
+      reviews(g).filter((n) => n.props.reason === "low_confidence");
+    const rv = held()[0]!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    const approve = () =>
+      call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { release: { statementHash } },
+      });
+    const listed = async () =>
+      (await call("GET", `${O}/review-decisions`)).body.decisions;
+    const facts = () =>
+      [...g.nodes()].filter(
+        (n) =>
+          n.label === FOUNDRY_NODES.Evidence && n.props.link === "signed_with",
+      );
+    const document = async () =>
+      (await call("GET", `${O}/documents`)).body.documents.find(
+        (d: { name: string }) => d.name === "variant.md",
+      ).extraction;
+    expect(await document()).toMatchObject({ facts: 0, reviews: 1 });
+    const cost = (await document()).usdMicros;
+
+    // It joins the load's decisions, and waits for its job.
+    const saved = (await approve()).body.decision;
+    expect(saved.applied).toEqual({ status: "pending" });
+    expect((await listed())[0].applied).toEqual({ status: "pending" });
+    expect(held()).toHaveLength(1);
+    expect(facts()).toHaveLength(0);
+    // Taken back before the job ran, it is written nowhere.
+    await call("DELETE", `${O}/review-decisions/${saved.id}`);
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(await listed()).toEqual([]);
+    expect(held()).toHaveLength(1);
+
+    // Approved again: a job's step later the claim is a fact of the same
+    // load, its review gone, and the document counts it.
+    const section = [...g.nodes()].find(
+      (n) =>
+        n.label === FOUNDRY_NODES.Section &&
+        n.props.doc_id === rv.props.doc_id &&
+        n.props.ordinal === rv.props.section,
+    )!;
+    Object.assign(section.props, {
+      model: "commit-extractor",
+      verifier: "commit-verifier",
+      prompt_version: "6",
+    });
+    const again = (await approve()).body.decision;
+    vi.setSystemTime(Date.now() + 10_000);
+    const [written] = await listed();
+    expect(written.id).toBe(again.id);
+    expect(written.applied).toEqual({
+      status: "written",
+      at: expect.any(String),
+      takesBack: true,
+    });
+    expect(held()).toHaveLength(0);
+    expect(facts()).toHaveLength(1);
+    expect(facts()[0]!.props).toMatchObject({
+      doc_id: rv.props.doc_id,
+      quote: "Globex Corporation may have signed.",
+      confidence: 0.72,
+    });
+    // Contract 4.17.0: written from what the load keeps, its quote names the
+    // model work the commit recorded for its section (set apart here from
+    // the workspace's models), and costs nothing.
+    expect(facts()[0]!.props).toMatchObject({
+      model: "commit-extractor",
+      verifier: "commit-verifier",
+      prompt_version: "6",
+    });
+    expect(await document()).toMatchObject({
+      facts: 1,
+      reviews: 0,
+      usdMicros: cost,
+    });
+    // Its review is gone, so it can't be approved twice.
+    expect(refusal(await approve())).toEqual([
+      404,
+      "review not found in the current load",
+    ]);
+
+    // A later load copies the decision, and its commit says what became of it.
+    const next = await loaded("next");
+    expect(reviews(next).filter((n) => n.props.claim_key)).toHaveLength(0);
+    expect((await listed())[0].applied).toMatchObject({ status: "written" });
+  });
+
+  // Contract 4.17.0: the load holds the claim's document with other text
+  // than a resend sends, so the engine refuses the approval in place, writes
+  // nothing and spends nothing; a new load reads the text afresh and writes it.
+  it("refuses an approval in place as document_changed, and a new load writes it", async () => {
+    Object.assign(config, { documentChanged: true });
+    await uploaded(
+      "variant.md",
+      Buffer.from("# Hedged deal\n\nGlobex Corporation may have signed.\n"),
+    );
+    const g = await loaded("first");
+    const held = () =>
+      reviews(g).filter((n) => n.props.reason === "low_confidence");
+    const rv = held()[0]!;
+    const document = async () =>
+      (await call("GET", `${O}/documents`)).body.documents.find(
+        (d: { name: string }) => d.name === "variant.md",
+      ).extraction;
+    const before = await document();
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+      decision: { release: { statementHash } },
+    });
+    vi.setSystemTime(Date.now() + 10_000);
+    const listed = async () =>
+      (await call("GET", `${O}/review-decisions`)).body.decisions;
+    expect((await listed())[0].applied).toEqual({
+      status: "refused",
+      reason: "document_changed",
+      at: expect.any(String),
+    });
+    expect(held()).toHaveLength(1);
+    expect(await document()).toEqual(before);
+    const next = await loaded("next");
+    expect(
+      reviews(next).filter((n) => n.props.reason === "low_confidence"),
+    ).toHaveLength(0);
+    expect((await listed())[0].applied).toMatchObject({ status: "written" });
+  });
+
+  it("approves a claim held as a conflict only on a link that holds one value, where it replaces what the link held", async () => {
+    Object.assign(config, { documentHeld: "conflict" });
+    await uploaded(
+      "variant.md",
+      Buffer.from(
+        "# Hedged deal\n\nInitech LLC signed. Globex Corporation may have signed.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "conflict")!;
+    expect(rv.props).toMatchObject({
+      suggested_link: "signed_with",
+      claim_key: expect.any(String),
+      statement: expect.any(String),
+    });
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    const approve = () =>
+      call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { release: { statementHash } },
+      });
+    const signedWith = (load: typeof g) => {
+      const deal = load.find("Contract", "norm_name", "hedged deal")!;
+      return [...load.graph.edges.values()]
+        .filter((e) => e.label === "signed_with" && e.from === deal.id)
+        .map((e) => String(load.node(e.to)!.props.entity_key))
+        .sort();
+    };
+    const quotes = (load: typeof g) =>
+      [...load.nodes()]
+        .filter(
+          (n) =>
+            n.label === FOUNDRY_NODES.Evidence &&
+            n.props.link === "signed_with",
+        )
+        .map((n) => String(n.props.quote))
+        .sort();
+    expect(signedWith(g)).toEqual(["cus_INITECH2"]);
+    // signed_with holds many here: a conflict is a property that differs,
+    // which no approval changes, so neither an approval nor a rejection.
+    expect(refusal(await approve())).toEqual([
+      400,
+      "this claim conflicts with a property of a fact the graph holds; only a conflict on a link that holds one value can be approved",
+    ]);
+    expect(
+      (
+        await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+          decision: { reject: { statementHash } },
+        })
+      ).status,
+    ).toBe(400);
+    expect((await call("GET", `${O}/review-decisions`)).body.decisions).toEqual(
+      [],
+    );
+
+    // Where it holds one value, the approval decides the link: Globex
+    // replaces Initech LLC, whose quote stays as evidence.
+    Object.assign(config, { oneValuedLinks: ["signed_with"] });
+    expect((await approve()).status).toBe(200);
+    vi.setSystemTime(Date.now() + 10_000);
+    const [d] = (await call("GET", `${O}/review-decisions`)).body.decisions;
+    expect(d.applied).toEqual({
+      status: "written",
+      at: expect.any(String),
+      takesBack: true,
+    });
+    expect(reviews(g).filter((n) => n.props.reason === "conflict")).toEqual([]);
+    expect(signedWith(g)).toEqual(["cus_GLOBEX01"]);
+    expect(quotes(g)).toEqual([
+      "Globex Corporation may have signed.",
+      "Initech LLC signed.",
+    ]);
+
+    // A new load given the approval holds the same.
+    const next = await loaded("next");
+    expect(signedWith(next)).toEqual(["cus_GLOBEX01"]);
+    expect(quotes(next)).toEqual(quotes(g));
+    expect(reviews(next).filter((n) => n.props.reason === "conflict")).toEqual(
+      [],
+    );
+  });
+
+  it("ranks one link's approvals by when each was first approved, in place as in a new load", async () => {
+    // Refused first: neither is written yet.
+    Object.assign(config, {
+      documentHeld: "refused",
+      oneValuedLinks: ["signed_with"],
+    });
+    await uploaded(
+      "variant.md",
+      Buffer.from(
+        "# Hedged deal\n\nGlobex Corporation and Initech may have signed.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const held = (name: string) =>
+      reviews(g).find(
+        (n) =>
+          n.props.reason === "low_confidence" &&
+          String(n.props.statement).includes(name),
+      )!;
+    const approve = async (name: string) => {
+      const rv = held(name);
+      const statementHash = createHash("sha256")
+        .update(`signed_with\u001f${String(rv.props.statement)}`)
+        .digest("hex");
+      const { body } = await call(
+        "POST",
+        `${O}/reviews/${rv.props.review_key}:settle`,
+        { decision: { release: { statementHash } } },
+      );
+      // A job's step later a read applies it.
+      vi.setSystemTime(Date.now() + 10_000);
+      await call("GET", `${O}/review-decisions`);
+      return body.decision;
+    };
+    const signedWith = (load: typeof g) => {
+      const deal = load.find("Contract", "norm_name", "hedged deal")!;
+      return [...load.graph.edges.values()]
+        .filter((e) => e.label === "signed_with" && e.from === deal.id)
+        .map((e) => String(load.node(e.to)!.props.entity_key));
+    };
+    const globex = await approve("Globex");
+    Object.assign(config, { documentHeld: undefined });
+    // Initech, approved later, is written and holds the link.
+    await approve("Initech");
+    expect(signedWith(g)).toEqual(["cus_INITECH2"]);
+    // Globex approved again keeps when it was first approved, and by whom,
+    // as the backend does: written now, it is the older approval, so its
+    // quote is evidence and Initech keeps the link.
+    const again = await approve("Globex");
+    expect(again).toMatchObject({
+      id: globex.id,
+      decidedAt: globex.decidedAt,
+      decidedByUserId: globex.decidedByUserId,
+    });
+    expect(held("Globex")).toBeUndefined();
+    expect(signedWith(g)).toEqual(["cus_INITECH2"]);
+    expect(
+      [...g.nodes()].filter(
+        (n) =>
+          n.label === FOUNDRY_NODES.Evidence &&
+          n.props.quote === "Globex Corporation and Initech may have signed.",
+      ),
+    ).toHaveLength(2);
+    // A new load given both holds the same.
+    expect(signedWith(await loaded("next"))).toEqual(["cus_INITECH2"]);
+  });
+
+  it("binds an approval to its claim under the key a rebuild gave it, as the engine and the backend do", async () => {
+    Object.assign(config, { documentHeld: "refused" });
+    await uploaded(
+      "variant.md",
+      Buffer.from("# Hedged deal\n\nGlobex Corporation may have signed.\n"),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    const settle = async (choice: "release" | "reject") => {
+      const { body } = await call(
+        "POST",
+        `${O}/reviews/${rv.props.review_key}:settle`,
+        { decision: { [choice]: { statementHash } } },
+      );
+      vi.setSystemTime(Date.now() + 10_000);
+      await call("GET", `${O}/review-decisions`);
+      return body.decision;
+    };
+    const listed = async () =>
+      (await call("GET", `${O}/review-decisions`)).body.decisions;
+    const first = await settle("release");
+    expect((await listed())[0].applied).toMatchObject({ status: "refused" });
+    // A rebuild keys the sentence otherwise: its review, here, the same.
+    const moved = "f".repeat(64);
+    rv.props.claim_key = moved;
+    // Approved at the new key: the decision approved again, under it.
+    const again = await settle("release");
+    expect(again).toMatchObject({
+      id: first.id,
+      decidedAt: first.decidedAt,
+      claimKey: moved,
+    });
+    expect(await listed()).toHaveLength(1);
+    // Rejected there: no approval of the claim is left, and none waits.
+    rv.props.claim_key = "e".repeat(64);
+    const no = await settle("reject");
+    expect(no).toMatchObject({ kind: "reject", claimKey: "e".repeat(64) });
+    expect((await listed()).map((d: { kind: string }) => d.kind)).toEqual([
+      "reject",
+    ]);
+    // Approved after all, under yet another key: the rejection goes.
+    rv.props.claim_key = "d".repeat(64);
+    Object.assign(config, { documentHeld: undefined });
+    await settle("release");
+    expect(
+      (await listed()).map((d: { kind: string; applied?: unknown }) => [
+        d.kind,
+        d.applied,
+      ]),
+    ).toEqual([
+      [
+        "release",
+        { status: "written", at: expect.any(String), takesBack: true },
+      ],
+    ]);
+  });
+
+  it("writes an approval saved under the key the claim had, by its place and statement", async () => {
+    await uploaded(
+      "variant.md",
+      Buffer.from("# Hedged deal\n\nGlobex Corporation may have signed.\n"),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+      decision: { release: { statementHash } },
+    });
+    // The load's review is keyed otherwise before the job runs.
+    rv.props.claim_key = "f".repeat(64);
+    vi.setSystemTime(Date.now() + 10_000);
+    const [d] = (await call("GET", `${O}/review-decisions`)).body.decisions;
+    expect(d.applied).toMatchObject({ status: "written" });
+    expect(
+      reviews(g).filter((n) => n.props.reason === "low_confidence"),
+    ).toHaveLength(0);
+  });
+
+  it.each([
+    ["the older approval's document first", ["a-older.md", "b-newer.md"]],
+    ["the newer approval's document first", ["b-newer.md", "a-older.md"]],
+  ])(
+    "holds a one-valued link for the newer of two approvals in two documents, %s",
+    async (_, order) => {
+      Object.assign(config, { oneValuedLinks: ["signed_with"] });
+      const text: Record<string, string> = {
+        "a-older.md": "# Deal\n\nInitech may have signed.\n",
+        "b-newer.md": "# Deal\n\nGlobex Corporation may have signed.\n",
+      };
+      for (const name of order) await uploaded(name, Buffer.from(text[name]!));
+      const g = await loaded("first");
+      const approve = async (name: string) => {
+        const rv = reviews(g).find(
+          (n) =>
+            n.props.reason === "low_confidence" &&
+            String(n.props.statement).includes(name),
+        )!;
+        const statementHash = createHash("sha256")
+          .update(`signed_with\u001f${String(rv.props.statement)}`)
+          .digest("hex");
+        await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+          decision: { release: { statementHash } },
+        });
+        vi.setSystemTime(Date.now() + 10_000);
+        await call("GET", `${O}/review-decisions`);
+      };
+      await approve("Initech");
+      await approve("Globex");
+      const signedWith = (load: typeof g) => {
+        const deal = load.find("Contract", "norm_name", "deal")!;
+        return [...load.graph.edges.values()]
+          .filter((e) => e.label === "signed_with" && e.from === deal.id)
+          .map((e) => String(load.node(e.to)!.props.entity_key));
+      };
+      expect(signedWith(g)).toEqual(["cus_GLOBEX01"]);
+      expect(signedWith(await loaded("next"))).toEqual(["cus_GLOBEX01"]);
+    },
+  );
+
+  it.each([
+    ["the approved document first", ["a-held.md", "b-plain.md"]],
+    ["the plain document first", ["b-plain.md", "a-held.md"]],
+  ])(
+    "holds a one-valued link's approval against another document's statement, %s",
+    async (_, order) => {
+      Object.assign(config, { oneValuedLinks: ["signed_with"] });
+      const text: Record<string, string> = {
+        "a-held.md": "# Deal\n\nInitech may have signed.\n",
+        "b-plain.md": "# Deal\n\nGlobex Corporation signed.\n",
+      };
+      for (const name of order) await uploaded(name, Buffer.from(text[name]!));
+      const g = await loaded("first");
+      const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+      const statementHash = createHash("sha256")
+        .update(`signed_with\u001f${String(rv.props.statement)}`)
+        .digest("hex");
+      await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { release: { statementHash } },
+      });
+      vi.setSystemTime(Date.now() + 10_000);
+      await call("GET", `${O}/review-decisions`);
+      const signedWith = (load: typeof g) => {
+        const deal = load.find("Contract", "norm_name", "deal")!;
+        return [...load.graph.edges.values()]
+          .filter((e) => e.label === "signed_with" && e.from === deal.id)
+          .map((e) => String(load.node(e.to)!.props.entity_key));
+      };
+      expect(signedWith(g)).toEqual(["cus_INITECH2"]);
+      expect(signedWith(await loaded("next"))).toEqual(["cus_INITECH2"]);
+    },
+  );
+
+  it("says why the current load kept an approved claim held", async () => {
+    Object.assign(config, { documentHeld: "legal_form" });
+    await uploaded(
+      "variant.md",
+      Buffer.from("# Hedged deal\n\nGlobex Corporation may have signed.\n"),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+      decision: { release: { statementHash } },
+    });
+    vi.setSystemTime(Date.now() + 10_000);
+    const [d] = (await call("GET", `${O}/review-decisions`)).body.decisions;
+    expect(d.applied).toEqual({
+      status: "refused",
+      reason: "legal_form",
+      at: expect.any(String),
+    });
+    expect(
+      reviews(g).filter((n) => n.props.reason === "low_confidence"),
+    ).toHaveLength(1);
+    // A name the load links already (here by its legal form) is the next
+    // load's: the engine keeps that link in place, so nothing is applied.
+    const name = reviews(g).find((n) => n.props.reason === "legal_form")!;
+    const resolved = (
+      await call("POST", `${O}/reviews/${name.props.review_key}:settle`, {
+        decision: { resolve: { notInData: true } },
+      })
+    ).body.decision;
+    expect(resolved.applied).toBeUndefined();
+  });
+
+  it("keeps how the review queue drew a decision, and labels that measure precision", async () => {
+    await uploaded("contract.md", CONTRACT);
+    await uploaded(
+      "variant.md",
+      Buffer.from(
+        "# Hedged deal\n\nGlobex Corporation and Initech may have signed.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    const at = `${O}/reviews/${rv.props.review_key}:settle`;
+    const labels = async (user = "usr_ada") =>
+      (await call("GET", `${O}/review-labels`, undefined, user)).body.labels;
+    // A draw the backend doesn't know is refused, and nothing is saved.
+    expect(
+      refusal(
+        await call("POST", at, {
+          decision: { release: { statementHash } },
+          drawn: "lucky",
+        }),
+      ),
+    ).toEqual([400, 'drawn must be ranked or random, not "lucky"']);
+    expect(await labels()).toEqual([]);
+    // Drawn at random: the decision says so, and is a label of the claim,
+    // with the score its review was read at.
+    const approved = (
+      await call("POST", at, {
+        decision: { release: { statementHash } },
+        drawn: "random",
+      })
+    ).body.decision;
+    expect(approved.drawn).toBe("random");
+    expect(await labels()).toMatchObject([
+      {
+        drawn: "random",
+        verdict: "right",
+        docId: rv.props.doc_id,
+        claimKey: rv.props.claim_key,
+        claimSection: rv.props.section,
+        statementHash,
+        link: "signed_with",
+        confidence: rv.props.confidence,
+        decisionId: approved.id,
+        decidedByUserId: "usr_ada",
+      },
+    ]);
+    expect(
+      (await call("GET", `${O}/review-decisions`)).body.decisions[0].drawn,
+    ).toBe("random");
+
+    // An accepted fact's quote, labelled as the load holds it.
+    const graph = tenantGraph("ten_acme_contracts");
+    const quote = [...g.nodes()].find(
+      (n) =>
+        n.label === FOUNDRY_NODES.Evidence &&
+        typeof n.props.doc_id === "string" &&
+        typeof n.props.fact_key === "string" &&
+        Number(n.props.confidence) >= 0.9,
+    )!;
+    const section = graph.nodes.get(
+      (graph.outgoing.get(quote.id) || [])
+        .map((e) => graph.edges.get(e)!)
+        .find((e) => e.label === "FOUNDRY_FROM_SECTION")!.to,
+    )!.props.ordinal as number;
+    const fact = {
+      docId: quote.props.doc_id,
+      section,
+      start: quote.props.start,
+      end: quote.props.end,
+      factKey: quote.props.fact_key,
+    };
+    const label = (body: unknown, user = "usr_ada") =>
+      call("POST", `${O}/review-labels`, body, user);
+    const wrong = (await label({ fact, verdict: "wrong", drawn: "random" }))
+      .body.label;
+    expect(wrong).toMatchObject({
+      drawn: "random",
+      verdict: "wrong",
+      factKey: quote.props.fact_key,
+      link: quote.props.link,
+      confidence: quote.props.confidence,
+    });
+    // Said again: the same label.
+    expect(
+      (await label({ fact, verdict: "right", drawn: "random" })).body.label,
+    ).toMatchObject({ id: wrong.id, verdict: "right" });
+    expect(
+      refusal(
+        await label({
+          fact: { ...fact, section: section + 1 },
+          verdict: "right",
+          drawn: "random",
+        }),
+      ),
+    ).toEqual([404, "the current load holds no such quote of the fact"]);
+    expect(
+      (await label({ fact, verdict: "maybe", drawn: "random" })).status,
+    ).toBe(400);
+    // A member settles nothing, and labels nothing.
+    expect(
+      (await label({ fact, verdict: "right", drawn: "random" }, "usr_alan"))
+        .status,
+    ).toBe(403);
+
+    // A second person re-checks: the decision, or the label, of another.
+    Object.assign(config, { alanRole: "WORKSPACE_ROLE_ADMIN" });
+    expect(
+      refusal(
+        await label({
+          decisionId: approved.id,
+          verdict: "right",
+          drawn: "recheck",
+        }),
+      ),
+    ).toEqual([
+      400,
+      "a re-check is another person's word, not the decision's own",
+    ]);
+    expect(
+      (
+        await label(
+          { decisionId: approved.id, verdict: "wrong", drawn: "recheck" },
+          "usr_alan",
+        )
+      ).body.label,
+    ).toMatchObject({
+      drawn: "recheck",
+      verdict: "wrong",
+      against: "right",
+      decisionId: approved.id,
+      confidence: rv.props.confidence,
+    });
+    // Ada's label of the fact, by its id: against what it says.
+    expect(
+      (
+        await label(
+          { labelId: wrong.id, verdict: "wrong", drawn: "recheck" },
+          "usr_alan",
+        )
+      ).body.label,
+    ).toMatchObject({
+      drawn: "recheck",
+      against: "right",
+      factKey: quote.props.fact_key,
+      link: quote.props.link,
+    });
+    expect(
+      refusal(
+        await label({ labelId: wrong.id, verdict: "right", drawn: "recheck" }),
+      ),
+    ).toEqual([
+      400,
+      "a re-check is another person's word, not the label's own",
+    ]);
+    // A fact is labelled when drawn, never re-checked by itself; a decision
+    // or a label is re-checked, never drawn.
+    expect(
+      refusal(await label({ fact, verdict: "right", drawn: "recheck" })),
+    ).toEqual([400, "a claim the load holds is labelled when drawn at random"]);
+    expect(
+      refusal(
+        await label({
+          decisionId: approved.id,
+          verdict: "wrong",
+          drawn: "random",
+        }),
+      ),
+    ).toEqual([400, "a decision or a label is re-checked, never drawn"]);
+    // A re-check stands: the same person drawing the claim later can't
+    // replace it with a random label.
+    expect(
+      refusal(
+        await label({ fact, verdict: "wrong", drawn: "random" }, "usr_alan"),
+      ),
+    ).toEqual([400, "you have re-checked this claim; that word stands"]);
+    // A held claim someone decided, drawn at random: labelled from its
+    // review, its decision left as it is.
+    const other = reviews(g).find(
+      (n) =>
+        n.props.reason === "low_confidence" &&
+        n.props.review_key !== rv.props.review_key,
+    );
+    expect(other).toBeDefined();
+    const held = (
+      await label(
+        {
+          reviewId: other!.props.review_key,
+          verdict: "right",
+          drawn: "random",
+        },
+        "usr_alan",
+      )
+    ).body.label;
+    expect(held).toMatchObject({
+      drawn: "random",
+      claimKey: other!.props.claim_key,
+      link: "signed_with",
+    });
+    // One who labelled the claim at random re-checks no one's word on it.
+    const otherHash = createHash("sha256")
+      .update(`signed_with\u001f${String(other!.props.statement)}`)
+      .digest("hex");
+    const rejected = (
+      await call("POST", `${O}/reviews/${other!.props.review_key}:settle`, {
+        decision: { reject: { statementHash: otherHash } },
+      })
+    ).body.decision;
+    expect(
+      refusal(
+        await label(
+          { decisionId: rejected.id, verdict: "right", drawn: "recheck" },
+          "usr_alan",
+        ),
+      ),
+    ).toEqual([
+      400,
+      "you have labelled this claim already; a re-check is another person's",
+    ]);
+    expect(
+      refusal(
+        await label({ reviewId: "nope", verdict: "right", drawn: "random" }),
+      ),
+    ).toEqual([404, "review not found in the current load"]);
+  });
+
+  it("seeds random labels of a band, and refuses the next settles, for the walkthrough's tests", async () => {
+    const labels = async () =>
+      (await call("GET", `${O}/review-labels`)).body.labels as {
+        id: string;
+        confidence: number;
+        verdict: string;
+        claimStart: number;
+        decidedByUserId: string;
+      }[];
+    Object.assign(config, {
+      seedReviewLabels: { band: "0.7", right: 3, wrong: 1 },
+    });
+    // No current load: nothing is seeded.
+    expect(await labels()).toEqual([]);
+    await uploaded(
+      "variant.md",
+      Buffer.from("# Hedged deal\n\nGlobex Corporation may have signed.\n"),
+    );
+    const g = await loaded("first");
+    const seeded = await labels();
+    expect(seeded.map((l) => [l.confidence, l.verdict])).toEqual([
+      [0.75, "right"],
+      [0.75, "right"],
+      [0.75, "right"],
+      [0.75, "wrong"],
+    ]);
+    // Each at a place of its own, the caller's own.
+    expect(new Set(seeded.map((l) => l.claimStart)).size).toBe(4);
+    expect(seeded.every((l) => l.decidedByUserId === "usr_ada")).toBe(true);
+
+    const rv = reviews(g).find((n) => n.props.reason === "low_confidence")!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    const settle = () =>
+      call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { release: { statementHash } },
+      });
+    Object.assign(config, { settleRefusals: 1 });
+    expect(refusal(await settle())).toEqual([
+      400,
+      "this claim reads differently now; reload the review and decide on what it says",
+    ]);
+    expect((await call("GET", `${O}/review-decisions`)).body.decisions).toEqual(
+      [],
+    );
+    // The next is saved.
+    expect((await settle()).status).toBe(200);
+    expect(
+      (await call("GET", `${O}/review-decisions`)).body.decisions,
+    ).toHaveLength(1);
+  });
+
+  it("saves a rejection of a held claim, and tells no load", async () => {
+    await uploaded(
+      "variant.md",
+      Buffer.from("# Hedged deal\n\nGlobex Corporation may have signed.\n"),
+    );
+    const g = await loaded("first");
+    const held = () =>
+      reviews(g).filter((n) => n.props.reason === "low_confidence");
+    const rv = held()[0]!;
+    const statementHash = createHash("sha256")
+      .update(`signed_with\u001f${String(rv.props.statement)}`)
+      .digest("hex");
+    const settle = (kind: "release" | "reject") =>
+      call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { [kind]: { statementHash } },
+      });
+    const listed = async () =>
+      (await call("GET", `${O}/review-decisions`)).body.decisions;
+    const facts = () =>
+      [...g.nodes()].filter(
+        (n) =>
+          n.label === FOUNDRY_NODES.Evidence && n.props.link === "signed_with",
+      );
+    const before = [...g.nodes()].length;
+
+    // The decision names the review as an approval does, and says nothing of
+    // a load: no job, and the graph as it was.
+    const rejected = (await settle("reject")).body.decision;
+    expect(rejected).toMatchObject({
+      kind: "reject",
+      type: "",
+      docId: rv.props.doc_id,
+      claimKey: rv.props.claim_key,
+      claimSection: rv.props.section,
+      claimStart: rv.props.start,
+      claimEnd: rv.props.end,
+      statementHash,
+    });
+    expect(rejected.applied).toBeUndefined();
+    expect((await call("GET", O)).body.ontology.activeJob).toBeNull();
+    vi.setSystemTime(Date.now() + 10_000);
+    expect((await listed()).map((d: { kind: string }) => d.kind)).toEqual([
+      "reject",
+    ]);
+    expect(held()).toHaveLength(1);
+    expect(facts()).toHaveLength(0);
+    expect([...g.nodes()]).toHaveLength(before);
+    // Rejected again, it is the same decision.
+    expect((await settle("reject")).body.decision.id).toBe(rejected.id);
+
+    // Approved instead, the rejection gives way, and the claim is written.
+    const approved = (await settle("release")).body.decision;
+    expect(approved.applied).toEqual({ status: "pending" });
+    expect((await listed()).map((d: { kind: string }) => d.kind)).toEqual([
+      "release",
+    ]);
+    // Rejected before its job ran, the approval is taken back: nothing is
+    // written of a claim a person said is wrong.
+    const again = (await settle("reject")).body.decision;
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(
+      (await listed()).map((d: { id: string; kind: string }) => [d.id, d.kind]),
+    ).toEqual([[again.id, "reject"]]);
+    expect(held()).toHaveLength(1);
+    expect(facts()).toHaveLength(0);
+
+    // A later load holds the claim again and copies no rejection: the
+    // decision is still the ontology's, for pages to read.
+    const next = await loaded("next");
+    expect(
+      reviews(next).filter((n) => n.props.reason === "low_confidence"),
+    ).toHaveLength(1);
+    expect((await listed())[0]).toMatchObject({ id: again.id, kind: "reject" });
+    expect((await listed())[0].applied).toBeUndefined();
+
+    // Removed, nothing is left of it.
+    expect(
+      (await call("DELETE", `${O}/review-decisions/${again.id}`)).status,
+    ).toBe(200);
+    expect(await listed()).toEqual([]);
+  });
+
+  it("applies a chosen value to the current load at once, and takes it back", async () => {
+    await uploaded("contract.md", CONTRACT);
+    await uploaded(
+      "amendment.md",
+      Buffer.from(
+        "# Master services agreement\n\nGlobex Corporation signed. The Agreement runs for 36 months.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "prop_conflict")!;
+    const contract = g.find(
+      "Contract",
+      "norm_name",
+      "master services agreement",
+    )!;
+    const choose = async (months: string) =>
+      (
+        await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+          decision: { prop: { integer: months } },
+        })
+      ).body.decision;
+    const listed = async () =>
+      (await call("GET", `${O}/review-decisions`)).body.decisions;
+    const live = async () => (await call("GET", O)).body.ontology.activeJob;
+    const jobs = async () =>
+      (await call("GET", `${O}/loads`)).body.loads[0].jobs.map(
+        (j: { kind: string; status: string }) => [j.kind, j.status],
+      );
+    expect(await live()).toBeNull();
+
+    // One job sends the load its decisions: the value shows in the same load.
+    const saved = await choose("36");
+    expect(saved.applied).toEqual({ status: "pending" });
+    expect(await live()).toMatchObject({ kind: "resend" });
+    expect(contract.props.term_months).toBeUndefined();
+    vi.setSystemTime(Date.now() + 10_000);
+    expect((await listed())[0].applied).toEqual({
+      status: "applied",
+      at: expect.any(String),
+    });
+    expect(contract.props.term_months).toBe(36);
+    expect(await live()).toBeNull();
+    expect(await jobs()).toEqual([
+      ["resend", "succeeded"],
+      ["load", "succeeded"],
+    ]);
+    // Its review stays: every load lists it (contract 4.14.0).
+    expect(reviews(g).some((n) => n.props.reason === "prop_conflict")).toBe(
+      true,
+    );
+
+    // Another value chosen: a new decision in place of the first, since the
+    // engine keeps a decision once, by its id.
+    const again = await choose("24");
+    expect(again.id).not.toBe(saved.id);
+    expect(again.applied).toEqual({ status: "pending" });
+    expect((await listed()).map((d: { id: string }) => d.id)).toEqual([
+      again.id,
+    ]);
+    expect(contract.props.term_months).toBe(36);
+    vi.setSystemTime(Date.now() + 10_000);
+    expect((await listed())[0].applied).toMatchObject({ status: "applied" });
+    expect(contract.props.term_months).toBe(24);
+
+    // The same value chosen again is the decision that stands, sent again.
+    const same = await choose("24");
+    expect(same).toMatchObject({
+      id: again.id,
+      decidedAt: again.decidedAt,
+      applied: { status: "pending" },
+    });
+    vi.setSystemTime(Date.now() + 10_000);
+    expect((await listed())[0].applied).toMatchObject({ status: "applied" });
+    expect(contract.props.term_months).toBe(24);
+
+    // Removed: a job sends the load its decisions without it, and the
+    // property holds what its documents give again, which is nothing.
+    await call("DELETE", `${O}/review-decisions/${again.id}`);
+    expect(await listed()).toEqual([]);
+    expect(await live()).toMatchObject({ kind: "resend" });
+    expect(contract.props.term_months).toBe(24);
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(await live()).toBeNull();
+    expect(contract.props.term_months).toBeUndefined();
+
+    // Removed before its job ran, it changes nothing.
+    const brief = await choose("36");
+    await call("DELETE", `${O}/review-decisions/${brief.id}`);
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(await listed()).toEqual([]);
+    expect(contract.props.term_months).toBeUndefined();
+  });
+
+  it("keeps a value decision once, by its id, as the engine does", async () => {
+    await uploaded("contract.md", CONTRACT);
+    await uploaded(
+      "amendment.md",
+      Buffer.from(
+        "# Master services agreement\n\nGlobex Corporation signed. The Agreement runs for 36 months.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "prop_conflict")!;
+    const contract = g.find(
+      "Contract",
+      "norm_name",
+      "master services agreement",
+    )!;
+    const saved = (
+      await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { prop: { integer: "36" } },
+      })
+    ).body.decision;
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(contract.props.term_months).toBe(36);
+
+    // The load is sent another value under the id it holds, as a backend
+    // that kept the id of a changed decision would send it: the job ends,
+    // the decision reads applied, and the property holds what it held.
+    owePendingValue("ont_acme_contracts", {
+      ...saved,
+      value: { integer: "24" },
+    });
+    vi.setSystemTime(Date.now() + 10_000);
+    const [sent] = (await call("GET", `${O}/review-decisions`)).body.decisions;
+    expect(sent.applied).toMatchObject({ status: "applied" });
+    expect(contract.props.term_months).toBe(36);
+  });
+
+  it("gives a table's value back when the value chosen over it is removed", async () => {
+    await uploaded(
+      "billing.md",
+      Buffer.from(
+        "# Billing terms\n\nGlobex Corporation is billed in GBP. Globex Corporation signed.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "prop_conflict")!;
+    const globex = g.find("Customer", "entity_key", "cus_GLOBEX01")!;
+    expect(globex.props.currency).toBe("usd");
+    const saved = (
+      await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { prop: { text: "GBP" } },
+      })
+    ).body.decision;
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(globex.props.currency).toBe("GBP");
+    await call("DELETE", `${O}/review-decisions/${saved.id}`);
+    vi.setSystemTime(Date.now() + 10_000);
+    await call("GET", `${O}/review-decisions`);
+    expect(globex.props.currency).toBe("usd");
+  });
+
+  it("leaves a chosen value unconfirmed when its job fails, until it is chosen again", async () => {
+    await uploaded("contract.md", CONTRACT);
+    await uploaded(
+      "amendment.md",
+      Buffer.from(
+        "# Master services agreement\n\nGlobex Corporation signed. The Agreement runs for 36 months.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "prop_conflict")!;
+    const contract = g.find(
+      "Contract",
+      "norm_name",
+      "master services agreement",
+    )!;
+    const choose = () =>
+      call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { prop: { integer: "36" } },
+      });
+    Object.assign(config, { loadOutcome: "fail" });
+    await choose();
+    vi.setSystemTime(Date.now() + 10_000);
+    const [failed] = (await call("GET", `${O}/review-decisions`)).body
+      .decisions;
+    expect(failed.applied).toEqual({
+      status: "unconfirmed",
+      reason: "job_failed",
+    });
+    expect(contract.props.term_months).toBeUndefined();
+    expect((await call("GET", O)).body.ontology.activeJob).toBeNull();
+    Object.assign(config, { loadOutcome: "succeed" });
+    await choose();
+    vi.setSystemTime(Date.now() + 10_000);
+    const [sent] = (await call("GET", `${O}/review-decisions`)).body.decisions;
+    expect(sent.applied).toMatchObject({ status: "applied" });
+    expect(contract.props.term_months).toBe(36);
+  });
+
+  it("carries a value chosen while a load is written to that load", async () => {
+    await uploaded("contract.md", CONTRACT);
+    await uploaded(
+      "amendment.md",
+      Buffer.from(
+        "# Master services agreement\n\nGlobex Corporation signed. The Agreement runs for 36 months.\n",
+      ),
+    );
+    const g = await loaded("first");
+    const rv = reviews(g).find((n) => n.props.reason === "prop_conflict")!;
+    const writing = (
+      await call("POST", `${O}/loads`, {
+        versionId: "ver_seed_3",
+        clientToken: "second",
+      })
+    ).body.load;
+    const saved = (
+      await call("POST", `${O}/reviews/${rv.props.review_key}:settle`, {
+        decision: { prop: { integer: "36" } },
+      })
+    ).body.decision;
+    // The load job holds the database: the value waits for its end.
+    expect(saved.applied).toEqual({ status: "pending" });
+    expect((await call("GET", O)).body.ontology.activeJob).toMatchObject({
+      kind: "load",
+    });
+    vi.setSystemTime(Date.now() + 30_000);
+    const [carried] = (await call("GET", `${O}/review-decisions`)).body
+      .decisions;
+    expect(carried.applied).toMatchObject({ status: "applied" });
+    expect((await call("GET", O)).body.ontology.currentLoad.id).toBe(
+      writing.id,
+    );
+    const second = tenantGraph("ten_acme_contracts").view(writing.id);
+    expect(
+      second.find("Contract", "norm_name", "master services agreement")!.props
+        .term_months,
+    ).toBe(36);
+    // The load it was chosen on never got it: it is no longer current.
+    expect(
+      g.find("Contract", "norm_name", "master services agreement")!.props
+        .term_months,
+    ).toBeUndefined();
   });
 
   it("reads into a load the decisions saved when it was created, catch-up extracts included", async () => {
@@ -3003,7 +4664,8 @@ describe("review decisions", () => {
         })
       ).status,
     ).toBe(200);
-    // An upload reads into the current load, with the decisions it started with.
+    // An upload reads into the current load, with the decisions it holds by
+    // then: the value chosen stands over the one the new document states.
     await uploaded(
       "third.md",
       Buffer.from(
@@ -3021,13 +4683,15 @@ describe("review decisions", () => {
       "norm_name",
       "master services agreement",
     )!;
-    expect(contract.props.term_months).toBeUndefined();
+    expect(contract.props.term_months).toBe(36);
+    // The review is weighed without the decision (contract 4.14.0): the new
+    // document's value joins the ones in dispute, and the decision holds.
     expect(
       JSON.parse(String(rv.props.values)).map(
         (v: { value: number }) => v.value,
       ),
     ).toEqual([24, 36, 48]);
-    // The next load applies it.
+    // The next load reads it too.
     expect(
       (await loaded("next")).find(
         "Contract",
@@ -3036,19 +4700,281 @@ describe("review decisions", () => {
       )!.props.term_months,
     ).toBe(36);
   });
+
+  describe("review cards", () => {
+    const knobs = config as typeof config & {
+      reviewCardsPage?: number;
+      reviewIndexing?: boolean;
+      reviewModelAdvice?: boolean;
+      reviewModelAdviceRationale?: string;
+    };
+    const SUMMARY = "/v1/workspaces/ws_acme/foundry/review-summary";
+    const hedged = Buffer.from(
+      "# Hedged deal\n\nGlobex Corporation and Initech may have signed.\n",
+    );
+    const summaryOf = async (user = "usr_ada") =>
+      (await call("GET", SUMMARY, undefined, user)).body.ontologies?.find(
+        (x: { ontologyId: string }) => x.ontologyId === "ont_acme_contracts",
+      );
+    /** Every open card to decide, a page at a time. */
+    async function walk(query = "") {
+      const cards: any[] = [];
+      let token = "";
+      do {
+        const page = await call(
+          "GET",
+          `${O}/review-cards?${query}${token ? `&pageToken=${encodeURIComponent(token)}` : ""}`,
+        );
+        expect(page.status, JSON.stringify(page.body)).toBe(200);
+        cards.push(...page.body.cards);
+        token = page.body.nextPageToken;
+      } while (token);
+      return cards;
+    }
+    // A card's decisions to decide: itself, and a name's open held claims.
+    const decisionsOf = (cards: any[]) =>
+      cards.reduce((n, c) => n + 1 + (c.name?.held?.length ?? 0), 0);
+
+    it("counts, orders and pages the current load's open cards", async () => {
+      await uploaded("contract.md", CONTRACT);
+      await uploaded("variant.md", variant);
+      await uploaded("hedged.md", hedged);
+      expect(refusal(await call("GET", `${O}/review-cards`))).toEqual([
+        400,
+        "load the ontology before reading its reviews",
+      ]);
+      const g = await loaded("first");
+      const summary = await summaryOf();
+      expect(summary).toMatchObject({
+        loadId: expect.any(String),
+        more: false,
+        indexing: false,
+      });
+      expect(summary.open).toBeGreaterThan(1);
+      const all = await walk();
+      expect(decisionsOf(all)).toBe(summary.open);
+      expect(new Set(all.map((c) => c.cardId)).size).toBe(all.length);
+      // A page at a time: the same cards in the same order.
+      knobs.reviewCardsPage = 1;
+      expect((await walk()).map((c) => c.cardId)).toEqual(
+        all.map((c) => c.cardId),
+      );
+      const first = await call("GET", `${O}/review-cards`);
+      expect(first.body.precision).toEqual({
+        bands: [],
+        rechecksAgreed: 0,
+        rechecksTotal: 0,
+      });
+      expect(
+        (
+          await call(
+            "GET",
+            `${O}/review-cards?pageToken=${encodeURIComponent(first.body.nextPageToken)}`,
+          )
+        ).body.precision,
+      ).toBeUndefined();
+      // Filters: a kind, a type, a document.
+      knobs.reviewCardsPage = 50;
+      const kinds = await walk("kind=FOUNDRY_REVIEW_CARD_KIND_CLAIM");
+      expect(kinds.every((c) => c.claim)).toBe(true);
+      expect(kinds.length).toBeGreaterThan(0);
+      const doc = all[0].docId;
+      expect(
+        (await walk(`documentId=${doc}`)).every((c) => c.docId === doc),
+      ).toBe(true);
+      expect(
+        refusal(await call("GET", `${O}/review-cards?lane=SIDEWAYS`)),
+      ).toEqual([400, "lane is DECIDE or FYI"]);
+      expect(refusal(await call("GET", `${O}/review-cards?kind=FACT`))).toEqual(
+        [400, "kind is NAME, CLAIM or VALUE"],
+      );
+      expect(
+        refusal(await call("GET", `${O}/review-cards?pageToken=nope`)),
+      ).toEqual([400, "page_token is not one this list returned"]);
+      // A decision closes its card, and the summary counts one fewer.
+      const claim = kinds[0].claim;
+      const rv = [...g.nodes()].find(
+        (n) => n.props.review_key === claim.reviewKey,
+      )!;
+      const statementHash = createHash("sha256")
+        .update(`signed_with\u001f${String(rv.props.statement)}`)
+        .digest("hex");
+      await call("POST", `${O}/reviews/${claim.reviewKey}:settle`, {
+        decision: { reject: { statementHash } },
+      });
+      expect((await summaryOf()).open).toBe(summary.open - 1);
+      expect(
+        (await walk()).some((c) => c.claim?.reviewKey === claim.reviewKey),
+      ).toBe(false);
+      // Another load made current: a token of the first is refused.
+      knobs.reviewCardsPage = 1;
+      const token = (await call("GET", `${O}/review-cards`)).body.nextPageToken;
+      await loaded("second");
+      expect(
+        refusal(
+          await call(
+            "GET",
+            `${O}/review-cards?pageToken=${encodeURIComponent(token)}`,
+          ),
+        ),
+      ).toEqual([
+        400,
+        "another load became current since the first page: list the cards again",
+      ]);
+      // The index is still being built.
+      knobs.reviewIndexing = true;
+      expect((await summaryOf()).indexing).toBe(true);
+      expect((await call("GET", `${O}/review-cards`)).body.indexing).toBe(true);
+    });
+
+    it("serves Founder's model's advice on names and values, unless it is off", async () => {
+      await uploaded("contract.md", CONTRACT);
+      await uploaded(
+        "tied.md",
+        Buffer.from("# Tied\n\nGlobex Initech Holdings signed order form 9.\n"),
+      );
+      await loaded("first");
+      const all = await walk();
+      const advised = all.filter((c) => c.modelAdvice);
+      expect(advised.length).toBeGreaterThan(0);
+      for (const c of advised) {
+        expect(c.claim).toBeUndefined();
+        expect(c.modelAdvice.offered).toContainEqual(c.modelAdvice.choice);
+        expect(c.modelAdvice.cites).toHaveLength(1);
+        expect(c.modelAdvice.rationale).toBeTruthy();
+      }
+      const tied = advised.find((c) => c.name?.normName.includes("initech"));
+      // Two candidates or more, then Not in data.
+      expect(tied?.modelAdvice.offered.length).toBeGreaterThanOrEqual(3);
+      knobs.reviewModelAdviceRationale = "<b>Read</b> https://x.test";
+      expect(
+        (await walk()).find((c) => c.cardId === tied.cardId).modelAdvice
+          .rationale,
+      ).toBe("<b>Read</b> https://x.test");
+      knobs.reviewModelAdvice = false;
+      expect((await walk()).some((c) => c.modelAdvice)).toBe(false);
+    });
+
+    it("draws spot checks once, the same for everyone, and a drawn claim is no card to decide", async () => {
+      await uploaded("contract.md", CONTRACT);
+      await uploaded("hedged.md", hedged);
+      await loaded("first");
+      const before = (await summaryOf()).open;
+      const read = (user = "usr_ada") =>
+        call("GET", `${O}/review-spot-checks`, undefined, user);
+      expect((await read()).body.draws).toEqual([]);
+      const load = (await read()).body.loadId;
+      expect(
+        refusal(
+          await call("POST", `${O}/review-spot-checks:draw`, {
+            loadId: "load_other",
+          }),
+        ),
+      ).toEqual([
+        400,
+        "load_id is not the current load: read the spot checks again",
+      ]);
+      const drawn = (
+        await call("POST", `${O}/review-spot-checks:draw`, { loadId: load })
+      ).body.draws;
+      expect(drawn.length).toBeGreaterThan(0);
+      expect(drawn.length).toBeLessThanOrEqual(5);
+      expect(drawn.map((d: { seq: string }) => d.seq)).toEqual(
+        drawn.map((_: unknown, i: number) => String(i)),
+      );
+      // Drawn again, or read by someone else: the same.
+      expect(
+        (await call("POST", `${O}/review-spot-checks:draw`, { loadId: load }))
+          .body.draws,
+      ).toEqual(drawn);
+      expect((await read("usr_alan")).body.draws).toEqual(drawn);
+      // A held claim drawn is a spot check, not a card to decide.
+      const held = drawn.filter((d: { held?: unknown }) => d.held).length;
+      expect((await summaryOf()).open).toBe(before - held);
+      // A quote labelled at random is done; the next draw tops up.
+      const quote = drawn.find((d: { quote?: unknown }) => d.quote);
+      if (quote) {
+        await call("POST", `${O}/review-labels`, {
+          fact: {
+            docId: quote.docId,
+            section: Number(quote.span.section),
+            start: Number(quote.span.start),
+            end: Number(quote.span.end),
+            factKey: quote.quote.factKey,
+          },
+          verdict: "right",
+          drawn: "random",
+        });
+        const again = (
+          await call("POST", `${O}/review-spot-checks:draw`, { loadId: load })
+        ).body;
+        expect(
+          again.draws.find((d: { seq: string }) => d.seq === quote.seq).done,
+        ).toBe(true);
+        expect(again.labels).toHaveLength(1);
+      }
+    });
+
+    it("reads decisions by id, at most 100, never with a page token", async () => {
+      await uploaded("contract.md", CONTRACT);
+      await uploaded("variant.md", variant);
+      const g = await loaded("first");
+      const [a, b] = [...g.nodes()]
+        .filter(
+          (n) =>
+            n.label === FOUNDRY_NODES.Review &&
+            ["unresolved", "low_confidence"].includes(String(n.props.reason)),
+        )
+        .slice(0, 2);
+      const settle = (n: typeof a) =>
+        n!.props.reason === "unresolved"
+          ? { resolve: { notInData: true } }
+          : {
+              reject: {
+                statementHash: createHash("sha256")
+                  .update(`signed_with\u001f${String(n!.props.statement)}`)
+                  .digest("hex"),
+              },
+            };
+      const da = (
+        await call("POST", `${O}/reviews/${a!.props.review_key}:settle`, {
+          decision: settle(a),
+        })
+      ).body.decision;
+      await call("POST", `${O}/reviews/${b!.props.review_key}:settle`, {
+        decision: settle(b),
+      });
+      const byId = (q: string) => call("GET", `${O}/review-decisions?${q}`);
+      expect(
+        (await byId(`ids=${da.id}&ids=decision_gone`)).body.decisions.map(
+          (d: { id: string }) => d.id,
+        ),
+      ).toEqual([da.id]);
+      expect(
+        refusal(
+          await byId(
+            Array.from({ length: 101 }, (_, i) => `ids=d${i}`).join("&"),
+          ),
+        ),
+      ).toEqual([400, "ids names at most 100 decisions"]);
+      expect(refusal(await byId(`ids=${da.id}&pageToken=x`))).toEqual([
+        400,
+        "ids and page_token can't be used together",
+      ]);
+    });
+  });
 });
 
 describe("a mock decision's value, as the backend keeps it", () => {
-  it("is the engine's: UTC datetimes, partial dates, no coercion", () => {
+  it("is the engine's: UTC datetimes to the millisecond, partial dates, no coercion", () => {
     for (const [type, value, kept] of [
       ["datetime", "2026-10-19T20:00:00Z", "2026-10-19T20:00:00Z"],
+      ["datetime", "2026-10-19T20:00:00.000Z", "2026-10-19T20:00:00Z"],
       ["datetime", "2026-03-14T09:30:00.25+01:00", "2026-03-14T08:30:00.250Z"],
-      ["datetime", "2026-03-14T08:30:00.0001Z", "2026-03-14T08:30:00.000100Z"],
-      [
-        "datetime",
-        "2026-03-14T08:30:00.000000001Z",
-        "2026-03-14T08:30:00.000000001Z",
-      ],
+      ["datetime", "2026-03-14T08:30:00.0001Z", "2026-03-14T08:30:00Z"],
+      ["datetime", "2026-03-14T08:30:00.123999Z", "2026-03-14T08:30:00.123Z"],
+      ["datetime", "2026-03-14T08:30:00.000000001Z", "2026-03-14T08:30:00Z"],
+      ["datetime", "9999-12-31T23:59:59.999999Z", "9999-12-31T23:59:59.999Z"],
       ["datetime", "0000-01-01T00:30:00+01:00", undefined],
       ["datetime", "9999-12-31T23:30:00-01:00", undefined],
       ["datetime", "2026-10-19", undefined],

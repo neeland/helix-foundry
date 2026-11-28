@@ -58,7 +58,7 @@ var (
 // token is the i-th well-formed send token.
 func token(i int) string { return fmt.Sprintf("hx_ev_%064x", i) }
 
-// fakeBackend serves the two RPCs the door calls. It is reached over gRPC behind Foundry's actor
+// fakeBackend serves the RPCs the door calls. It is reached over gRPC behind Foundry's actor
 // interceptor, so each request arrives as the backend would see it, with its Actor. live are the
 // tokens it finds by hash, and answer answers each send (a stored batch when nil).
 type fakeBackend struct {
@@ -73,6 +73,24 @@ type fakeBackend struct {
 	// actors are the Actors of received, and lookupActor the last lookup's.
 	actors      []ports.Actor
 	lookupActor ports.Actor
+	// reminderCalls are the reminder requests received, with their Actors;
+	// reminderErr answers each of them, and reminderAgain says a schedule ran.
+	reminderCalls  []proto.Message
+	reminderActors []ports.Actor
+	reminderErr    error
+	reminderAgain  bool
+	// sharedHashes and sharedActors are the shared dashboards asked for;
+	// sharedErr answers each of them.
+	sharedHashes []string
+	sharedActors []ports.Actor
+	sharedErr    error
+	// slackCalls and slackActors are Slack's requests forwarded; slackAnswer answers each of
+	// them (a 200 with no body when nil).
+	slackCalls  []*foundryv1.ReceiveSlackRequestRequest
+	slackActors []ports.Actor
+	slackAnswer func(context.Context, *foundryv1.ReceiveSlackRequestRequest) (*foundryv1.ReceiveSlackRequestResponse, error)
+	// slackGaps are the gaps of Slack's events sent (gaps_test.go).
+	slackGaps gapCalls
 }
 
 func (b *fakeBackend) ValidateFoundryEventSourceToken(ctx context.Context, req *foundryv1.ValidateFoundryEventSourceTokenRequest) (
@@ -196,11 +214,13 @@ type door struct {
 	h       *handler
 	backend *fakeBackend
 	clock   *clock
+	// cfg is the door's foundry.events.
+	cfg config.EventsConfig
 }
 
 func discard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-// newDoor is a door of the default foundry.events, after change.
+// newDoor is a door of the default foundry.events, after change, with foundry.slack on.
 func newDoor(t *testing.T, change func(*config.EventsConfig)) *door {
 	t.Helper()
 	cfg := config.Defaults().Foundry.Events
@@ -209,8 +229,8 @@ func newDoor(t *testing.T, change func(*config.EventsConfig)) *door {
 	}
 	backend := &fakeBackend{live: map[string]sendtoken.Sender{sendtoken.Hash(liveToken): sender1}}
 	clock := &clock{at: t0}
-	h := newHandler(dial(t, backend), cfg, discard(), clock.now)
-	return &door{Handler: h.routes(), h: h, backend: backend, clock: clock}
+	h := newHandler(dial(t, backend), cfg, config.SlackConfig{Enabled: true}, discard(), clock.now)
+	return &door{Handler: h.routes(), h: h, backend: backend, clock: clock, cfg: cfg}
 }
 
 // post is a send of body to source-1 from address, bearing liveToken.

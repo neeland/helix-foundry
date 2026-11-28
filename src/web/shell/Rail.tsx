@@ -5,8 +5,16 @@ import { useWorkspace, type ShellUser, type ShellWorkspace } from "../ui";
 import { AccountMenu } from "../areas/workspace/account-menu";
 import { WorkspaceSwitcher } from "../areas/workspace/switcher";
 import { useShell } from "./context";
-import { activeSection, onboardingNav, primaryNav } from "./nav";
+import {
+  activeSection,
+  footNav,
+  granteeNav,
+  navSection,
+  onboardingNav,
+  primaryNav,
+} from "./nav";
 import { ariaShortcut, shortcut } from "./shortcut";
+import { FeedbackButton } from "./feedback";
 import { SettingsLink } from "./Sidebar";
 
 /** Helix's mark (helix-website's favicon), in the text's color. */
@@ -26,9 +34,12 @@ function HelixMark() {
  * The sidebar as a column of icons, in a phone's drawer beside the open
  * section's panel (beside the page, the sidebar has the sections' names:
  * Sidebar.tsx). The mark, search and the drawer's close button, which every
- * link presses too, a link per section, then the workspace, the account and
- * settings. While the workspace is onboarding it holds only the mark, the
- * way back to the onboarding, the workspace and the account.
+ * link presses too, a link per section, then the workspace, the foot's
+ * sections (Connectors), Feedback, the account and settings. While the
+ * workspace is onboarding it holds only the mark, the way back to the
+ * onboarding, the workspace and the account; for a grantee, no search,
+ * Connectors or settings, and only Analyst, Dashboards, Ontologies and the
+ * Explorer.
  */
 export function Rail({
   workspaces,
@@ -44,8 +55,8 @@ export function Rail({
   onClose: () => void;
 }) {
   const shell = useShell(),
-    { onboarding } = useWorkspace(),
-    section = activeSection(useLocation().pathname);
+    { onboarding, grantee } = useWorkspace(),
+    section = navSection(activeSection(useLocation().pathname));
   return (
     <div className="hf-rail">
       <Link
@@ -67,7 +78,7 @@ export function Rail({
       >
         <X size={18} aria-hidden />
       </button>
-      {!onboarding && (
+      {!onboarding && !grantee && (
         <button
           type="button"
           className="hf-btn hf-btn--ghost hf-btn--md hf-btn--icon hf-search-button"
@@ -81,23 +92,25 @@ export function Rail({
       )}
       <nav aria-label="Main navigation" className="hf-rail-nav">
         <ul className="hf-rail-list" aria-label="Workspace">
-          {(onboarding ? onboardingNav : primaryNav).map((n) => {
-            const active = section === n.id;
-            return (
-              <li key={n.id}>
-                <Link
-                  to={n.to}
-                  onClick={onClose}
-                  className={cx("hf-rail-link", active && "is-active")}
-                  aria-label={n.label}
-                  title={n.label}
-                  aria-current={active ? "page" : undefined}
-                >
-                  <n.icon size={18} aria-hidden />
-                </Link>
-              </li>
-            );
-          })}
+          {(onboarding ? onboardingNav : grantee ? granteeNav : primaryNav).map(
+            (n) => {
+              const active = section === n.id;
+              return (
+                <li key={n.id}>
+                  <Link
+                    to={n.to}
+                    onClick={onClose}
+                    className={cx("hf-rail-link", active && "is-active")}
+                    aria-label={n.label}
+                    title={n.label}
+                    aria-current={active ? "page" : undefined}
+                  >
+                    <n.icon size={18} aria-hidden />
+                  </Link>
+                </li>
+              );
+            },
+          )}
         </ul>
       </nav>
       <div className="hf-rail-foot">
@@ -106,8 +119,29 @@ export function Rail({
           current={current}
           onSwitch={onSwitch}
         />
+        {!onboarding && !grantee && (
+          <nav aria-label="Data" className="hf-rail-foot-nav">
+            {footNav.map((n) => {
+              const active = section === n.id;
+              return (
+                <Link
+                  key={n.id}
+                  to={n.to}
+                  onClick={onClose}
+                  className={cx("hf-rail-link", active && "is-active")}
+                  aria-label={n.label}
+                  title={n.label}
+                  aria-current={active ? "page" : undefined}
+                >
+                  <n.icon size={17} aria-hidden />
+                </Link>
+              );
+            })}
+          </nav>
+        )}
+        <FeedbackButton compact />
         <AccountMenu user={user} current={current} collapsed />
-        {!onboarding && <SettingsLink />}
+        {!onboarding && !grantee && <SettingsLink />}
       </div>
     </div>
   );

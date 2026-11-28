@@ -1,8 +1,11 @@
 import type {
+  AnswerOntologyGenerationRequest,
   AskQuestionRequest,
   ReviseOntologyVersionRequest,
   CreateLoadRequest,
   CreateOntologyRequest,
+  DraftGoalRequest,
+  DraftGoalResponse,
   FoundryLoad,
   GenerateOntologyRequest,
   GraphJob,
@@ -18,11 +21,18 @@ import type {
   OntologyResponse,
   OntologyVersionResponse,
   QuestionResponse,
+  ResearchCompanyResponse,
   SetCurrentOntologyVersionRequest,
   StopLoadEnrichmentResponse,
 } from "../../../shared/wfe";
-import { jobSeen, jobStarted } from "../../analytics";
-import { api } from "../../api";
+import {
+  jobSeen,
+  jobStarted,
+  trackEvent,
+  type SampleJob,
+} from "../../analytics";
+import { api, ApiError, refusalOf } from "../../api";
+import { watchJob } from "./watched-jobs";
 
 // The Ontology area's WFE calls, as TanStack Query options keyed by
 // workspace, then ontology: [ws, "ontology", ontologyId, ...]. Every route
@@ -34,10 +44,28 @@ const base = (ws: string) => `/v1/workspaces/${enc(ws)}/foundry/ontologies`;
 const at = (ws: string, o: string) => `${base(ws)}/${enc(o)}`;
 // A generation or a load is polled this often while it is live.
 export const POLL_MS = 1500;
+/** How often a generation waiting for answers is read again. */
+export const WAITING_POLL_MS = 30_000;
 
 export const isLive = (g?: OntologyGeneration | null) =>
   g?.status === "ONTOLOGY_GENERATION_STATUS_QUEUED" ||
   g?.status === "ONTOLOGY_GENERATION_STATUS_RUNNING";
+
+/**
+ * Waiting for answers to the agent's questions: nothing runs, so it is
+ * polled slowly (WAITING_POLL_MS), for answers given in another tab or the
+ * defaults Helix takes once they are due; it is still the ontology's one
+ * live generation.
+ */
+export const isWaiting = (g?: OntologyGeneration | null) =>
+  g?.status === "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT";
+
+/**
+ * The ontology's one live generation, in the WFE's sense: queued, running
+ * or waiting for answers. Another is refused (409) until it ends.
+ */
+export const isUnderWay = (g?: OntologyGeneration | null) =>
+  isLive(g) || isWaiting(g);
 
 /** A queued generation that has run before: an attempt failed and Helix retries it. */
 export const isRetrying = (g?: OntologyGeneration | null) =>
@@ -134,11 +162,17 @@ export const ontologyQueries = {
         `${at(ws, o)}/generations?limit=100`,
       );
       jobSeen("generation", r.generations || []);
+      jobSeen("revision", r.generations || []);
       return r;
     },
     refetchInterval: (q: {
       state: { data?: ListOntologyGenerationsResponse };
-    }) => (q.state.data?.generations?.some(isLive) ? POLL_MS : false),
+    }) =>
+      q.state.data?.generations?.some(isLive)
+        ? POLL_MS
+        : q.state.data?.generations?.some(isWaiting)
+          ? WAITING_POLL_MS
+          : false,
   }),
   generation: (ws: string, o: string, id: string) => ({
     queryKey: [ws, "ontology", o, "generation", id],
@@ -147,11 +181,17 @@ export const ontologyQueries = {
         `${at(ws, o)}/generations/${enc(id)}`,
       );
       jobSeen("generation", [r.generation]);
+      jobSeen("revision", [r.generation]);
       return r;
     },
-    // Only while it is live: a refused read (gone, or no access) stops.
+    // Only while it is live, slowly while it waits for answers: a refused
+    // read (gone, or no access) stops.
     refetchInterval: (q: { state: { data?: OntologyGenerationResponse } }) =>
-      isLive(q.state.data?.generation) ? POLL_MS : false,
+      isLive(q.state.data?.generation)
+        ? POLL_MS
+        : isWaiting(q.state.data?.generation)
+          ? WAITING_POLL_MS
+          : false,
   }),
   // Every load not deleted yet, newest first, with its jobs: retention keeps
   // a handful, so there is one page. Polled while one is written or deleted.
@@ -184,6 +224,47 @@ export const createOntology = (ws: string, body: CreateOntologyRequest) =>
   api<OntologyResponse>(base(ws), body);
 
 /**
+ * The new-ontology wizard's company step: the WFE reads `domain`'s site and
+ * sums the company up with questions to ask (synchronous: up to about 45
+ * s). Reports its start and how it ended, never the domain.
+ */
+export const researchCompany = async (ws: string, domain: string) => {
+  trackEvent("company_research_started");
+  const r = await api<ResearchCompanyResponse>(
+    `/v1/workspaces/${enc(ws)}/foundry/company-research`,
+    { domain },
+  ).catch((e: unknown) => {
+    trackEvent("company_research_failed", { reason: refusalOf(e) });
+    throw e;
+  });
+  trackEvent("company_research_done", {
+    fetched: !!r.research?.fetched,
+    questions: r.research?.questions?.length || 0,
+  });
+  return r;
+};
+
+/**
+ * A goal and a name drafted from research `researchId`, its answers and the
+ * chosen data in plain text. Reports how it ended, never the goal.
+ */
+export const draftGoal = async (
+  ws: string,
+  researchId: string,
+  body: DraftGoalRequest,
+) => {
+  const r = await api<DraftGoalResponse>(
+    `/v1/workspaces/${enc(ws)}/foundry/company-research/${enc(researchId)}:draft-goal`,
+    body,
+  ).catch((e: unknown) => {
+    trackEvent("goal_draft_failed", { reason: refusalOf(e) });
+    throw e;
+  });
+  trackEvent("goal_drafted");
+  return r;
+};
+
+/**
  * Deletes Foundry's rows for an ontology and, in the background, its loads
  * from its database; the database's other data stays.
  */
@@ -198,25 +279,91 @@ export const generateOntology = async (
   const r = await api<OntologyGenerationResponse>(
     `${at(ws, o)}:generate`,
     body,
+  ).catch((e: unknown) => {
+    // A 409 is an earlier attempt's live generation, which callers follow.
+    if (!(e instanceof ApiError && e.status === 409))
+      trackEvent("generation_refused", { reason: refusalOf(e) });
+    throw e;
+  });
+  jobStarted(
+    { job: "generation", source: body.sample ? "sample" : "ai" },
+    r.generation?.id,
   );
-  jobStarted("generation", r.generation?.id, body.sample ? "sample" : "ai");
+  if (r.generation?.id)
+    watchJob(ws, { kind: "generation", ontologyId: o, id: r.generation.id });
   return r;
 };
 
-export const setCurrentVersion = (
+/**
+ * Answers the questions a generation waits on and queues it to carry on;
+ * `useDefaults` takes the agent's default for every question left out.
+ */
+export const answerGeneration = async (
+  ws: string,
+  o: string,
+  g: string,
+  body: AnswerOntologyGenerationRequest,
+) => {
+  const r = await api<OntologyGenerationResponse>(
+    `${at(ws, o)}/generations/${enc(g)}:answer`,
+    body,
+  ).catch((e: unknown) => {
+    trackEvent("generation_answer_refused", { reason: refusalOf(e) });
+    throw e;
+  });
+  trackEvent("generation_answered", {
+    with: !body.useDefaults
+      ? "answers"
+      : body.answers.length
+        ? "some_defaults"
+        : "defaults",
+  });
+  // Its end is this browser's to report from now on.
+  jobStarted({ job: "generation", source: "ai" }, r.generation?.id, false);
+  return r;
+};
+
+/** Ends a queued, running or waiting generation without a draft. */
+export const cancelGeneration = async (ws: string, o: string, g: string) => {
+  const r = await api<OntologyGenerationResponse>(
+    `${at(ws, o)}/generations/${enc(g)}:cancel`,
+    {},
+  );
+  trackEvent("generation_cancelled");
+  return r;
+};
+
+export const setCurrentVersion = async (
   ws: string,
   o: string,
   body: SetCurrentOntologyVersionRequest,
-) => api<OntologyVersionResponse>(`${at(ws, o)}:set-current`, body);
+) => {
+  const r = await api<OntologyVersionResponse>(
+    `${at(ws, o)}:set-current`,
+    body,
+  );
+  trackEvent("version_made_current");
+  return r;
+};
 
-/** Starts a load of `versionId`; the same client token is the same load. */
+/**
+ * Starts a load of `versionId`; the same client token is the same load. The
+ * sample's tour passes `sample`, so its end is also reported as the sample's.
+ */
 export const createLoad = async (
   ws: string,
   o: string,
   body: CreateLoadRequest,
+  sample?: SampleJob,
 ) => {
-  const r = await api<LoadResponse>(`${at(ws, o)}/loads`, body);
-  jobStarted("load", r.load.id);
+  const r = await api<LoadResponse>(`${at(ws, o)}/loads`, body).catch(
+    (e: unknown) => {
+      trackEvent("load_refused", { reason: refusalOf(e) });
+      throw e;
+    },
+  );
+  jobStarted({ job: "load", sample }, r.load.id);
+  watchJob(ws, { kind: "load", ontologyId: o, id: r.load.id });
   return r;
 };
 
@@ -224,8 +371,14 @@ export const createLoad = async (
  * Makes a ready or partial load the one reads go to; the documents it hasn't
  * read are read into it.
  */
-export const setCurrentLoad = (ws: string, o: string, id: string) =>
-  api<LoadResponse>(`${at(ws, o)}/loads/${enc(id)}:set-current`, {});
+export const setCurrentLoad = async (ws: string, o: string, id: string) => {
+  const r = await api<LoadResponse>(
+    `${at(ws, o)}/loads/${enc(id)}:set-current`,
+    {},
+  );
+  trackEvent("load_made_current");
+  return r;
+};
 
 /**
  * Stops a load's People enrichment lookups (owners and admins): a queued
@@ -246,16 +399,28 @@ export const deleteLoad = (ws: string, o: string, id: string) =>
   api<LoadResponse>(`${at(ws, o)}/loads/${enc(id)}`, undefined, "DELETE");
 
 /** Poll the response with ontologyQueries.generation, as for agent drafts. */
-export const reviseOntologyVersion = (
+export const reviseOntologyVersion = async (
   ws: string,
   o: string,
   versionId: string,
   body: ReviseOntologyVersionRequest,
-) =>
-  api<OntologyGenerationResponse>(
+) => {
+  const r = await api<OntologyGenerationResponse>(
     `${at(ws, o)}/versions/${enc(versionId)}:revise`,
     body,
+  ).catch((e: unknown) => {
+    trackEvent("revision_refused", { reason: refusalOf(e) });
+    throw e;
+  });
+  jobStarted(
+    { job: "revision", mode: body.dryRun ? "preview" : "save" },
+    r.generation?.id,
   );
+  // A preview is waited for where it was asked; a save may be left.
+  if (!body.dryRun && r.generation?.id)
+    watchJob(ws, { kind: "generation", ontologyId: o, id: r.generation.id });
+  return r;
+};
 
 // ---------------------------------------------------------------- questions
 
@@ -314,17 +479,33 @@ export const questionEvents = (
     `${questions(ws, o)}/${enc(id)}/events?afterSeq=${afterSeq}`,
   );
 
-/** Asks about a load; the same client token is the same question. */
+/**
+ * Asks about a load; the same client token is the same question. The sample's
+ * tour passes `sample` for its first question, whose end is also reported as
+ * the sample's.
+ */
 export const askQuestion = async (
   ws: string,
   o: string,
   body: AskQuestionRequest,
+  sample?: SampleJob,
 ) => {
-  const r = await api<QuestionResponse>(questions(ws, o), body);
-  jobStarted("question", r.question.id);
+  const r = await api<QuestionResponse>(questions(ws, o), body).catch(
+    (e: unknown) => {
+      trackEvent("question_refused", { reason: refusalOf(e) });
+      throw e;
+    },
+  );
+  jobStarted({ job: "question", sample }, r.question.id);
   return r;
 };
 
 /** Stops a queued or running question; a running one is charged what it reserved. */
-export const cancelQuestion = (ws: string, o: string, id: string) =>
-  api<QuestionResponse>(`${questions(ws, o)}/${enc(id)}:cancel`, {});
+export const cancelQuestion = async (ws: string, o: string, id: string) => {
+  const r = await api<QuestionResponse>(
+    `${questions(ws, o)}/${enc(id)}:cancel`,
+    {},
+  );
+  trackEvent("question_cancelled");
+  return r;
+};

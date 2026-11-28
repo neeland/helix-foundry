@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 // next.config.ts reads the environment once, when it loads: each case stubs
 // it, then loads a fresh copy.
-const load = async (env: Record<string, string | undefined>) => {
+const config = async (env: Record<string, string | undefined>) => {
   for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
   vi.resetModules();
-  return (await import("../../next.config")).default.env ?? {};
+  return (await import("../../next.config")).default;
 };
+const load = async (env: Record<string, string | undefined>) =>
+  (await config(env)).env ?? {};
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -39,10 +41,51 @@ describe("next.config.ts", () => {
     },
   );
 
+  it.each([
+    { name: "dev", appEnv: "dev", mode: undefined, on: "1" },
+    { name: "prod", appEnv: " Prod ", mode: undefined, on: "1" },
+    { name: "the mock", appEnv: "mock", mode: undefined, on: "1" },
+    {
+      name: "an unset app env (e2e)",
+      appEnv: undefined,
+      mode: undefined,
+      on: "1",
+    },
+    { name: "local mode", appEnv: undefined, mode: "local", on: "1" },
+    { name: "local mode on prod", appEnv: "prod", mode: "local", on: "1" },
+  ])("offers Founder in $name: $on", async ({ appEnv, mode, on }) => {
+    const env = await load({
+      NEXT_PUBLIC_APP_ENV: appEnv,
+      NEXT_PUBLIC_FOUNDRY_MODE: mode,
+    });
+    expect(env.NEXT_PUBLIC_FOUNDRY_ASSISTANT).toBe(on);
+  });
+
+  it.each([
+    { name: "dev", appEnv: "dev", mode: undefined, on: "1" },
+    { name: "the mock", appEnv: "mock", mode: undefined, on: "1" },
+    {
+      name: "an unset app env (e2e)",
+      appEnv: undefined,
+      mode: undefined,
+      on: "1",
+    },
+    { name: "prod", appEnv: " Prod ", mode: undefined, on: "" },
+    { name: "local mode", appEnv: undefined, mode: "local", on: "" },
+    { name: "local mode on dev", appEnv: "dev", mode: "local", on: "" },
+  ])("offers connected apps in $name: '$on'", async ({ appEnv, mode, on }) => {
+    const env = await load({
+      NEXT_PUBLIC_APP_ENV: appEnv,
+      NEXT_PUBLIC_FOUNDRY_MODE: mode,
+    });
+    expect(env.NEXT_PUBLIC_FOUNDRY_APPS).toBe(on);
+  });
+
   // Databuddy's client id: each stamp's, only in a build for its own origin.
   // The "Foundry Dev" and "Foundry" sites in Databuddy.
   const DEV_ID = "a4288db1-0535-4fdd-8cae-bc525f19a172",
-    PROD_ID = "81ea8e9c-0f0f-4696-885f-2fb34405e69b";
+    PROD_ID = "81ea8e9c-0f0f-4696-885f-2fb34405e69b",
+    LOCAL_ID = "a9289a6a-fb83-4fbb-80e3-41e080f65e13";
   const DEV_ORIGIN = "https://dev.foundry.helix-db.com",
     PROD_ORIGIN = "https://foundry.helix-db.com";
   it.each([
@@ -110,10 +153,26 @@ describe("next.config.ts", () => {
       id: "",
     },
     {
+      // The Dockerfile's build: Foundry Local, whose site forwards the
+      // events (src/server/telemetry.ts).
+      name: "a local install's image",
+      appEnv: undefined,
+      mode: "local",
+      origin: undefined,
+      id: LOCAL_ID,
+    },
+    {
       name: "local mode on prod",
       appEnv: "prod",
       mode: "local",
       origin: PROD_ORIGIN,
+      id: LOCAL_ID,
+    },
+    {
+      name: "local mode against the mock",
+      appEnv: "mock",
+      mode: "local",
+      origin: undefined,
       id: "",
     },
   ])(
@@ -128,9 +187,69 @@ describe("next.config.ts", () => {
     },
   );
 
+  it.each([
+    { name: "dev", appEnv: "dev", mode: undefined, url: "" },
+    { name: "prod", appEnv: "prod", mode: undefined, url: "" },
+    { name: "an unset app env", appEnv: undefined, mode: undefined, url: "" },
+    {
+      name: "the mock",
+      appEnv: "mock",
+      mode: undefined,
+      url: "https://demo.foundry.invalid/",
+    },
+    {
+      name: "local mode against the mock",
+      appEnv: "mock",
+      mode: "local",
+      url: "",
+    },
+    { name: "local mode", appEnv: undefined, mode: "local", url: "" },
+  ])(
+    "sets NEXT_PUBLIC_FOUNDRY_DEMO_URL for $name",
+    async ({ appEnv, mode, url }) => {
+      const env = await load({
+        NEXT_PUBLIC_APP_ENV: appEnv,
+        NEXT_PUBLIC_FOUNDRY_MODE: mode,
+      });
+      expect(env.NEXT_PUBLIC_FOUNDRY_DEMO_URL).toBe(url);
+    },
+  );
+
+  it("sends no referrer from a published dashboard's page, and keeps it from search and caches", async () => {
+    const built = await config({ NEXT_PUBLIC_APP_ENV: "prod" });
+    const share = ((await built.headers?.()) ?? []).find(
+      (h) => h.source === "/share/:path*",
+    );
+    expect(share?.headers).toEqual([
+      { key: "Referrer-Policy", value: "no-referrer" },
+      { key: "X-Robots-Tag", value: "noindex, nofollow" },
+      { key: "Cache-Control", value: "no-store" },
+    ]);
+  });
+
   it("names an origin the prompt can append a path to", async () => {
     const url = (await load({ NEXT_PUBLIC_APP_ENV: "dev" }))
       .NEXT_PUBLIC_HELIX_EVENTS_URL!;
     expect(new URL(url).origin).toBe(url);
+  });
+
+  // foundry.new (src/shared/setup-host.ts): `/` is the setup prompt, the
+  // rest is the product's site; no other host is touched.
+  it("serves the setup prompt on foundry.new, and sends the rest to the site", async () => {
+    const next = await config({});
+    const host = [{ type: "host", value: "foundry.new" }];
+    expect(await next.redirects?.()).toEqual([
+      {
+        source: "/:path+",
+        has: host,
+        destination: "https://foundry.helix-db.com/:path+",
+        permanent: false,
+      },
+    ]);
+    expect(await next.rewrites?.()).toEqual({
+      beforeFiles: [{ source: "/", has: host, destination: "/setup.md" }],
+      afterFiles: [],
+      fallback: [],
+    });
   });
 });

@@ -2,6 +2,7 @@ import type { Page } from "@playwright/test";
 import {
   APP_ORIGIN,
   choose,
+  createWorkspace,
   csrfToken,
   expect,
   mock,
@@ -12,7 +13,7 @@ import {
 
 // The workspace area: settings (general, members and invitations, plan and
 // billing) and the account menu. Ada owns Acme, which is on Foundry
-// Pro; Alan is a member of it. Upgrades start from a new, Free workspace;
+// Pro; Alan and Eve are members of it. Upgrades start from a new, Free workspace;
 // switches between Pro and Max start from Acme.
 
 // The shell's toast with this text (other status regions may be on screen).
@@ -28,6 +29,49 @@ function checkoutTiers(page: Page) {
   });
   return tiers;
 }
+
+test("the account menu's usage fits once its numbers replace the dashes", async ({
+  page,
+}) => {
+  // WebKit kept a grid track at the dash's width when only the text changed;
+  // Chromium, which CI runs this in, never did.
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  await page.route("**/papi/v1/workspaces/*/foundry/usage", async (route) => {
+    await answered;
+    await route.fulfill({
+      json: {
+        usage: {
+          totalUsdMicros: "170000",
+          tasks: [
+            {
+              task: "FOUNDRY_USAGE_TASK_LOADS",
+              spentUsdMicros: "130000",
+              capUsdMicros: "100000000",
+            },
+            // No cap: its amount is one text node, as the total's is.
+            {
+              task: "FOUNDRY_USAGE_TASK_QUESTIONS",
+              spentUsdMicros: "40000",
+            },
+          ],
+        },
+      },
+    });
+  });
+  await signIn(page);
+  await page.getByRole("button", { name: "Account" }).click();
+  const menu = page.getByRole("menu"),
+    usage = menu.locator(".wk-usage");
+  await expect(usage.locator(".wk-usage-total")).toContainText("—");
+  answer();
+  await expect(usage.locator(".wk-usage-total")).toContainText("$0.17");
+  await expect(usage.locator(".wk-usage-row")).toHaveText([
+    "Loads$0.13 of $100.00",
+    "Questions$0.04",
+  ]);
+  expect(await menu.evaluate((m) => m.scrollWidth - m.clientWidth)).toBe(0);
+});
 
 test("shows the workspace and opens settings from the account menu", async ({
   page,
@@ -45,6 +89,8 @@ test("shows the workspace and opens settings from the account menu", async ({
     /^Loads<?\$[\d.]+ of \$100\.00$/,
     /^API sources<?\$[\d.]+ of \$20\.00$/,
     /^Questions<?\$[\d.]+ of \$30\.00$/,
+    /^Run assessments<?\$[\d.]+ of \$20\.00$/,
+    /^Review suggestions<?\$[\d.]+ of \$10\.00$/,
   ]);
   await page.getByRole("menuitem", { name: "Settings" }).click();
   await expect(page).toHaveURL(/\/settings$/);
@@ -81,7 +127,7 @@ test("lists members and invites people by email", async ({ page }) => {
   await page.getByRole("menuitem", { name: "Members" }).click();
   await expect(page).toHaveURL(/\/settings\/members$/);
   const members = page.getByRole("list", { name: "Members" });
-  await expect(members.getByRole("listitem")).toHaveCount(2);
+  await expect(members.getByRole("listitem")).toHaveCount(3);
   // Owners first; the signed-in user is marked.
   await expect(members.getByRole("listitem").first()).toContainText(
     "Ada LovelaceYou",
@@ -94,6 +140,7 @@ test("lists members and invites people by email", async ({ page }) => {
     "alan@example.com",
   );
   await expect(members.getByRole("listitem").nth(1)).toContainText("Member");
+  await expect(members.getByRole("listitem").nth(2)).toContainText("Eve Adler");
 
   await page.getByRole("button", { name: "Invite people" }).click();
   let dialog = page.getByRole("dialog", { name: "Invite to Acme" });
@@ -198,6 +245,9 @@ test("upgrades to Pro through checkout, cancels and resumes", async ({
   const dialog = page.getByRole("dialog", { name: "Upgrade Foundry" });
   // Pro is picked first; Max is a click away.
   await expect(dialog.getByRole("radio", { name: "Pro" })).toBeChecked();
+  await expect(dialog).toContainText(
+    "A saved payment method may be charged immediately. Otherwise, you’ll complete payment on Stripe.",
+  );
   await expect(
     dialog.getByRole("radio", { name: "Pro" }),
   ).toHaveAccessibleDescription("$100 a month");
@@ -205,12 +255,12 @@ test("upgrades to Pro through checkout, cancels and resumes", async ({
     dialog.getByRole("radio", { name: "Max" }),
   ).toHaveAccessibleDescription("$500 a month");
   await dialog.getByLabel("Promotion code").fill("NOPE");
-  await dialog.getByRole("button", { name: "Continue to payment" }).click();
+  await dialog.getByRole("button", { name: "Upgrade to Pro" }).click();
   await expect(dialog.getByRole("alert")).toContainText(
     "promotion code is invalid",
   );
   await dialog.getByLabel("Promotion code").fill("FOUNDRYTEST50");
-  await dialog.getByRole("button", { name: "Continue to payment" }).click();
+  await dialog.getByRole("button", { name: "Upgrade to Pro" }).click();
 
   // Stripe Checkout (the mock's), then back to /settings/billing.
   await expect(
@@ -269,7 +319,7 @@ test("buys Max through checkout and shows it wherever the plan shows", async ({
   await expect(dialog).toContainText("Max adds more soon.");
   await expect(dialog).toContainText("Syncs every 15 minutes");
   await dialog.getByLabel("Promotion code").fill("FOUNDRYTEST50");
-  await dialog.getByRole("button", { name: "Continue to payment" }).click();
+  await dialog.getByRole("button", { name: "Upgrade to Max" }).click();
 
   await expect(
     page.getByRole("heading", { name: "Foundry Max" }),
@@ -378,7 +428,7 @@ test("waits for Pro when a card on file is charged", async ({ page }) => {
   await page.getByRole("button", { name: "Upgrade", exact: true }).click();
   await page
     .getByRole("dialog", { name: "Upgrade Foundry" })
-    .getByRole("button", { name: "Continue to payment" })
+    .getByRole("button", { name: "Upgrade to Pro" })
     .click();
   // The charge answers Free for a moment; the page keeps reading the plan.
   await expect(page).toHaveURL(/\/settings\/billing$/);
@@ -452,11 +502,7 @@ test("creates workspaces only in a region the WFE accepts", async ({
 }) => {
   await mock.configure({ allowedRegions: ["us-east-1"] });
   await signIn(page);
-  await page.getByRole("button", { name: "Workspace: Acme" }).click();
-  await page.getByRole("menuitem", { name: "Create workspace" }).click();
-  const dialog = page.getByRole("dialog", { name: "Create a workspace" });
-  await dialog.getByLabel("Workspace name").fill("Initech");
-  await dialog.getByRole("button", { name: "Create workspace" }).click();
+  const dialog = await createWorkspace(page, "Initech");
   await expect(dialog.getByRole("alert")).toContainText(
     'region "us-east-2" is not enabled',
   );

@@ -13,14 +13,14 @@ import {
   formatDate,
 } from "../../kit";
 import { trackBeforeLeaving } from "../../analytics";
-import { useWorkspace } from "../../ui";
+import { canManage, useWorkspace } from "../../ui";
 import { connectorKindsQuery } from "../data/data-api";
 import {
   PAID_TIERS,
+  PLAN_FEATURES,
   PLAN_PRICE,
   TIER_NAME,
   billingPortalUrl,
-  canManage,
   cancelPlan,
   checkoutFailure,
   forgetCheckout,
@@ -37,7 +37,7 @@ import {
 } from "./plan";
 
 // Settings → Plan & billing: the workspace's Foundry plan (Free, Pro or Max)
-// as Autumn reports it, buying Pro or Max through Stripe Checkout, switching
+// as Autumn reports it, buying Pro or Max (on Stripe Checkout, or at once with a card on file), switching
 // between them, cancelling and resuming at the period end, and the hosted
 // billing portal. Checkout returns here (the WFE's return URL is
 // /settings/billing), and the page keeps reading the plan until the plan it
@@ -46,18 +46,6 @@ import {
 // How long the page keeps reading the plan after a checkout.
 const CONFIRM_MS = 60_000;
 
-// Every plan has every connector; paid plans sync more often (the WFE's
-// plan rules: Free daily, Pro hourly reading only what changed, Max every 15
-// minutes).
-const features: Record<Tier, string[]> = {
-  free: [
-    "Every connector, PostgreSQL, MySQL, S3 and API sources included",
-    "Daily syncs and synced tables",
-    "Ontology generation and versions",
-  ],
-  pro: ["Everything in Free", "Hourly syncs that read only what changed"],
-  max: ["Everything in Free", "Syncs every 15 minutes"],
-};
 const MAX_NOTE = "Max adds more soon.";
 const tierIcon = { pro: Sparkles, max: Gem };
 
@@ -135,7 +123,7 @@ function PlanTag({ s }: { s: PlanSummary }) {
 }
 
 // From Free: pick Pro or Max (helix-foundry's ChoiceCard radios), add a
-// promotion code, and pay on Stripe Checkout.
+// promotion code, and pay on Stripe Checkout, or at once with a card on file.
 function UpgradeDialog({
   initial,
   onClose,
@@ -154,16 +142,17 @@ function UpgradeDialog({
   return (
     <Dialog
       title="Upgrade Foundry"
-      description={`Pick a plan for ${name}. You’ll pay on a secure Stripe page.`}
+      description={`Choose a plan for ${name}. A saved payment method may be charged immediately. Otherwise, you’ll complete payment on Stripe.`}
       onClose={onClose}
     >
       <form
+        data-replay-block
         onSubmit={async (e) => {
           e.preventDefault();
           setPending(true);
           setError("");
           try {
-            void trackBeforeLeaving("upgrade_clicked", { tier, from: "free" });
+            await trackBeforeLeaving("upgrade_clicked", { tier, from: "free" });
             const outcome = await purchase(id, tier, promo);
             // Stays pending while the browser leaves for Stripe.
             if (outcome) onDone(outcome);
@@ -208,7 +197,7 @@ function UpgradeDialog({
           </div>
         </fieldset>
         <ul className="wk-plan-features">
-          {features[tier].slice(1).map((f) => (
+          {PLAN_FEATURES[tier].slice(1).map((f) => (
             <li key={f}>
               <Check size={14} aria-hidden />
               {f}
@@ -233,7 +222,7 @@ function UpgradeDialog({
         <div className="hf-form-actions">
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" pending={pending}>
-            Continue to payment
+            Upgrade to {TIER_NAME[tier]}
           </Button>
         </div>
       </form>
@@ -268,7 +257,7 @@ function SwitchDialog({
         setPending(true);
         setError("");
         try {
-          void trackBeforeLeaving("upgrade_clicked", { tier: to, from });
+          await trackBeforeLeaving("upgrade_clicked", { tier: to, from });
           const outcome = await purchase(id, to);
           if (outcome) onDone(outcome);
         } catch (err) {
@@ -310,7 +299,7 @@ function PlanCard({
         <span>per month</span>
       </p>
       <ul className="wk-plan-features">
-        {features[tier].map((f) => (
+        {PLAN_FEATURES[tier].map((f) => (
           <li key={f}>
             <Check size={14} aria-hidden />
             {f}
@@ -404,7 +393,9 @@ export function BillingTab() {
   const openPortal = async () => {
     setBusy("portal");
     try {
-      window.location.assign(await billingPortalUrl(id));
+      const url = await billingPortalUrl(id);
+      await trackBeforeLeaving("billing_portal_opened");
+      window.location.assign(url);
     } catch (e) {
       notify((e as Error).message, true);
       setBusy(null);

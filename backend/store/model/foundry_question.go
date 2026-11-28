@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/helixdb/helix-foundry/backend/access"
 	"time"
 )
 
@@ -45,8 +46,11 @@ type FoundryQuestion struct {
 	Question string
 	// Focus is what the user asked about, passed to the agent as it came;
 	// nil when the question has none.
-	Focus  json.RawMessage
-	Status FoundryQuestionStatus
+	Focus json.RawMessage
+	// ValidAt is the day it is answered as of (midnight UTC; the as_of
+	// column), nil for when it was asked.
+	ValidAt *time.Time
+	Status  FoundryQuestionStatus
 	// Result is the agent's AskResult, set once the question is answered or
 	// cannot be, and kept for a failed one whose agent sent one.
 	Result        json.RawMessage
@@ -65,9 +69,18 @@ type FoundryQuestion struct {
 	// LastSeq is the seq of its newest event; 0 before any.
 	LastSeq       int
 	AskedByUserID *string
-	CreatedAt     time.Time
-	StartedAt     *time.Time
-	FinishedAt    *time.Time
+	// Grantee is who asked through source grants, set only for such a
+	// question: the question is that principal's own, and runs as its.
+	Grantee *access.Principal
+	// Seen is what that grantee held of the load when it ran, if not all of it.
+	Seen *access.Inputs
+	// SeenItems are the items of audienced sources (Slack channels) the
+	// documents it held of the load then were of, sorted: its answer reads
+	// only while each is still shared with the grantee (access.Grants.Keeps).
+	SeenItems  []access.ItemRef
+	CreatedAt  time.Time
+	StartedAt  *time.Time
+	FinishedAt *time.Time
 }
 
 // FoundryQuestionEvent is one event of a question's run, in its order.
@@ -88,6 +101,11 @@ type FoundryQuestionLimits struct {
 	PerHour int
 	// Running is how many of its questions may run at once.
 	Running int
+	// GranteePerHour and GranteeCapMicros are the same limits for one grantee
+	// of the workspace's source grants, on top of the workspace's, so no one
+	// of them can spend it all: they bound a question with a Grantee.
+	GranteePerHour   int
+	GranteeCapMicros int64
 }
 
 // FoundryQuestionSpend is what a workspace's questions charged to one month spent,

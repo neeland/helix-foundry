@@ -20,7 +20,6 @@ import {
 import {
   ChevronRight,
   FileText,
-  Folder,
   FolderInput,
   RefreshCw,
   Table2,
@@ -33,7 +32,7 @@ import type {
 } from "../../../shared/wfe";
 import { number, relative } from "../../api";
 import { paths } from "../../paths";
-import { useAction, useWorkspace } from "../../ui";
+import { canManage, useAction, useWorkspace } from "../../ui";
 import {
   Button,
   ConfirmDialog,
@@ -81,14 +80,16 @@ import {
   type TreeNode,
 } from "./layout";
 import {
-  canManage,
+  connectorBadge,
+  readsThroughApp,
+  slackStatusLine,
   isEventSource,
   isLiveSync,
   lastSyncedAt,
   rowTotal,
-  syncBadge,
   type TreeItem,
 } from "./model";
+import { needsSignIn } from "./sign-ins";
 
 // The Data explorer's tree as the layout arranges it: folders at the root
 // (a kind's, the workspace's own, and documents/), connections in the
@@ -285,12 +286,11 @@ export function DataTree({
         <DragOverlay dropAnimation={null} modifiers={[upAndDown]}>
           {dragged && (
             <div className="dt-drag">
-              {dragged.type === "connector" ? (
-                <SourceLogo source={dragged.kind} size={16} />
-              ) : dragged.type === "document" ? (
+              {dragged.type === "connector" && (
+                <SourceLogo source={dragged.kind} size={20} />
+              )}
+              {dragged.type === "document" && (
                 <FileText size={15} className="dt-icon" aria-hidden />
-              ) : (
-                <Folder size={15} className="dt-icon" aria-hidden />
               )}
               <span className="dt-name">{dragged.name}</span>
             </div>
@@ -337,7 +337,6 @@ function ConnectorFolder({
     >
       <FolderRow
         level={1}
-        open={open}
         toggle={() => toggle(node.key)}
         count={node.items.length}
         name={
@@ -432,7 +431,8 @@ function ConnectorFolder({
 // One connection: its grip, its chevron while it lists something, its
 // kind's logo, its name (renamed in place, as helix-foundry's suggested
 // ontology renames a type; what it holds in the name's tooltip), its
-// sync's status as a dot (said in the row's name), Sync while hovered or
+// sync's status as a dot (said in the row's name; "Needs signing in again"
+// while its account does, when Sync is off), Sync while hovered or
 // focused, and, open, its tables and its own sets (those a search found it
 // by, while one is on). The name opens its page; the chevron (or the arrow
 // keys) opens it here. An API source has no Sync: its pieces sync as they
@@ -467,9 +467,11 @@ function ConnectorItem({
   });
   const treeItem = useTreeItem(`c:${c.id}`, 2, lists ? open : undefined);
   const [moving, setMoving] = useState(false);
-  const badge = syncBadge(c.lastSync),
+  const badge = connectorBadge(c),
     live = isLiveSync(c.lastSync),
-    pushed = isEventSource(c.kind),
+    // An API source's pieces, and Slack's messages through Helix's Slack
+    // app, sync as they arrive: neither has Sync.
+    pushed = isEventSource(c.kind) || readsThroughApp(c),
     all = c.tables || [],
     refreshed = lastSyncedAt(c),
     error =
@@ -517,22 +519,26 @@ function ConnectorItem({
         ) : (
           <span className="dt-twist" aria-hidden />
         )}
-        <SourceLogo source={c.kind} size={16} />
+        <SourceLogo source={c.kind} size={20} />
         <InlineName
           name={name}
           to={paths.connection(c.id)}
           hint={
-            error
-              ? `Last sync failed: ${error}`
-              : pushed
-                ? all.length
-                  ? `${plural(rowTotal(c), "piece")}${refreshed ? ` · synced ${relative(refreshed)}` : ""}`
-                  : "Pieces appear after their first sync"
-                : all.length
-                  ? `${plural(all.length, "table")} · ${number(rowTotal(c))} records${refreshed ? ` · synced ${relative(refreshed)}` : ""}`
-                  : live
-                    ? "Copying tables…"
-                    : "Tables appear after the first sync"
+            needsSignIn(c)
+              ? `Needs signing in again: its data is frozen as of its last sync${refreshed ? `, ${relative(refreshed)}` : ""}`
+              : error
+                ? `Last sync failed: ${error}`
+                : readsThroughApp(c)
+                  ? `${slackStatusLine(c.slackStatus!)}${all.length ? ` · ${plural(all.length, "table")}` : ""}`
+                  : pushed
+                    ? all.length
+                      ? `${plural(rowTotal(c), "piece")}${refreshed ? ` · synced ${relative(refreshed)}` : ""}`
+                      : "Pieces appear after their first sync"
+                    : all.length
+                      ? `${plural(all.length, "table")} · ${number(rowTotal(c))} records${refreshed ? ` · synced ${relative(refreshed)}` : ""}`
+                      : live
+                        ? "Copying tables…"
+                        : "Tables appear after the first sync"
           }
           manage={manage}
           maxLength={120}
@@ -551,9 +557,12 @@ function ConnectorItem({
               label={`Sync ${name}`}
               size="sm"
               variant="ghost"
-              disabled={action.pending || live}
+              disabled={action.pending || live || needsSignIn(c)}
               onClick={() =>
-                void action.run(() => syncConnector(id, c.id), "Sync queued")
+                void action.run(
+                  () => syncConnector(id, c.id, "tree"),
+                  "Sync queued",
+                )
               }
             />
           </span>
@@ -647,7 +656,6 @@ function ConnectorSetItem({
     <li className="dt-node" aria-label={label} {...item}>
       <FolderRow
         level={3}
-        open={open}
         toggle={toggle}
         count={held}
         name={
@@ -804,7 +812,7 @@ export function NewFolderDialog({
   return (
     <Dialog
       title="New folder"
-      description="A folder of connections, shared with the workspace. Drag connections into it, or move them from their menus."
+      description="Organise connections in a folder shared with your workspace."
       size="sm"
       onClose={onClose}
     >

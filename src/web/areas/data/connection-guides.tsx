@@ -4,6 +4,7 @@ import { LOCAL } from "../../../shared/deployment";
 import { Button } from "../../kit";
 import { useWorkspace } from "../../ui";
 import type { ConnectionForm, CredentialKind } from "./model";
+import type { SignInKind } from "./sign-ins";
 
 // How to make a read-only credential for each kind, shown above its form
 // (S3's policies to paste sit with its role and key fields).
@@ -76,6 +77,37 @@ function DatabaseReach() {
     </p>
   );
 }
+
+// The Slack token's steps: the customer's own app, made in Slack.
+const SlackTokenGuide = () => (
+  <ol>
+    <li>
+      Open{" "}
+      <External href="https://api.slack.com/apps">your apps in Slack</External>,
+      click <strong>Create New App</strong> and choose{" "}
+      <strong>From scratch</strong>. Name it “Helix Foundry” and pick your
+      workspace.
+    </li>
+    <li>
+      Under <strong>OAuth &amp; Permissions</strong>, add the Bot Token Scopes{" "}
+      <code>channels:read</code> and <code>channels:history</code> for public
+      channels, <code>groups:read</code> and <code>groups:history</code> for
+      private ones, and <code>users:read</code> and{" "}
+      <code>users:read.email</code> to name people.
+    </li>
+    <li>
+      Click <strong>Install to Workspace</strong>, copy the{" "}
+      <strong>Bot User OAuth Token</strong> (<code>xoxb-…</code>) and paste it
+      below.
+    </li>
+    <li>
+      Invite the app to each channel to sync, public or private, with{" "}
+      <code>/invite @Helix Foundry</code>. The messages of a kind of channel
+      whose history scope the app lacks are not read. Direct messages are never
+      read, nor are the answers of Helix’s own Slack app.
+    </li>
+  </ol>
+);
 
 const guides: Record<CredentialKind, (form: ConnectionForm) => ReactNode> = {
   stripe: () => (
@@ -222,6 +254,55 @@ const guides: Record<CredentialKind, (form: ConnectionForm) => ReactNode> = {
       </li>
     </ol>
   ),
+  databuddy: () => (
+    <ol>
+      <li>
+        In{" "}
+        <External href="https://app.databuddy.cc">
+          your Databuddy dashboard
+        </External>
+        , open <strong>Organization settings → API keys</strong> and create a
+        key named “Helix Foundry” with the <strong>read:data</strong> scope, for
+        every website or only the ones to sync.
+      </li>
+      <li>
+        Copy the <code>dbdy_…</code> key and paste it below. Databuddy shows it
+        only once.
+      </li>
+      <li>
+        Foundry only reads: each website’s daily metrics, pages, referrers,
+        custom events, sessions and visitors over the days of history you
+        choose. Name website ids to sync only those; blank syncs every website
+        the key reads.
+      </li>
+    </ol>
+  ),
+  attio: () => (
+    <ol>
+      <li>
+        In Attio, open <strong>Workspace settings → Developers</strong> and
+        click <strong>New access token</strong>. Only a workspace admin can (
+        <External href="https://attio.com/help/apps/other-apps/generating-an-api-key">
+          Attio’s guide
+        </External>
+        ).
+      </li>
+      <li>
+        Name it “Helix Foundry” and give it <strong>Read</strong> access to{" "}
+        <strong>Records</strong>, <strong>Object configuration</strong>,{" "}
+        <strong>List entries</strong>, <strong>List configuration</strong>,{" "}
+        <strong>Notes</strong>, <strong>Tasks</strong> and{" "}
+        <strong>User management</strong>. Tables whose scope the token lacks
+        aren’t read.
+      </li>
+      <li>
+        Copy the token (64 characters) and paste it below. Foundry only reads:
+        every object’s records, your lists and their entries, notes, tasks and
+        workspace members, and keeps each note as a document in Notes. Attio
+        tokens don’t expire; delete it in Attio to revoke Foundry’s access.
+      </li>
+    </ol>
+  ),
   granola: () => (
     <ol>
       <li>
@@ -246,37 +327,22 @@ const guides: Record<CredentialKind, (form: ConnectionForm) => ReactNode> = {
       </li>
     </ol>
   ),
-  slack: () => (
-    <ol>
-      <li>
-        Open{" "}
-        <External href="https://api.slack.com/apps">
-          your apps in Slack
-        </External>
-        , click <strong>Create New App</strong> and choose{" "}
-        <strong>From scratch</strong>. Name it “Helix Foundry” and pick your
-        workspace.
-      </li>
-      <li>
-        Under <strong>OAuth &amp; Permissions</strong>, add the Bot Token Scopes{" "}
-        <code>channels:read</code> and <code>channels:history</code> for public
-        channels, <code>groups:read</code> and <code>groups:history</code> for
-        private ones, and <code>users:read</code> and{" "}
-        <code>users:read.email</code> to name people.
-      </li>
-      <li>
-        Click <strong>Install to Workspace</strong>, copy the{" "}
-        <strong>Bot User OAuth Token</strong> (<code>xoxb-…</code>) and paste it
-        below.
-      </li>
-      <li>
-        Invite the app to each channel to sync, public or private, with{" "}
-        <code>/invite @Helix Foundry</code>. The messages of a kind of channel
-        whose history scope the app lacks are not read. Direct messages are
-        never read.
-      </li>
-    </ol>
-  ),
+  slack: (form) =>
+    form.kind === "slack" && form.credential === "app" ? (
+      // Helix's own Slack app, added in Settings › Slack.
+      <p>
+        Helix Foundry reads the channels you invite it to (
+        <code>/invite @Helix Foundry</code>), public or private, never direct
+        messages or channels shared with other organisations. New messages
+        arrive as they’re posted. Older history fills in at the pace Slack
+        allows apps outside the Slack Marketplace, which can take days. Slack
+        delivers at most 30,000 messages an hour per workspace to an app, so in
+        very busy workspaces some may be missed; to read everything now, use
+        your own app’s token.
+      </p>
+    ) : (
+      <SlackTokenGuide />
+    ),
   notion: () => (
     <ol>
       <li>
@@ -330,8 +396,9 @@ const guides: Record<CredentialKind, (form: ConnectionForm) => ReactNode> = {
       </li>
       <li>
         Paste the JSON key below, and an admin’s email as Acts as. Foundry reads
-        Drive and Calendar as that user, and each Google Doc they can open and
-        download becomes a document.
+        Drive and Calendar as that user, and each Google Doc, meeting transcript
+        (.vtt file) and PDF (up to 3 MiB) they can open and download becomes a
+        document.
       </li>
     </ol>
   ),
@@ -350,6 +417,10 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO foundry_readonly;`}</pre>
       <p>Run this as an administrator, replacing the database and password:</p>
       <pre>{`CREATE USER 'foundry'@'%' IDENTIFIED BY 'choose-a-password';
 GRANT SELECT ON app.* TO 'foundry'@'%';`}</pre>
+      <p>
+        A sync reads each table in its own transaction, so tables can reflect
+        slightly different moments.
+      </p>
       <DatabaseReach />
     </>
   ),
@@ -379,6 +450,170 @@ GRANT SELECT ON app.* TO 'foundry'@'%';`}</pre>
     </>
   ),
 };
+
+// What every sign-in guide ends with: who keeps the sign-in, what stops it,
+// and the credential as the alternative, below the button.
+function KeptBy({ provider, instead }: { provider: string; instead: string }) {
+  return (
+    <li>
+      {provider} keeps the sign-in, not Foundry: it reads as you, and stops if
+      you leave this workspace, until an owner or admin signs it in again.{" "}
+      {instead} works instead.
+    </li>
+  );
+}
+
+// Each kind's sign-in: what Helix Foundry asks to read at the provider, and
+// what it then reads.
+const signInGuides: Record<SignInKind, (installUrl?: string) => ReactNode> = {
+  github: (installUrl) => (
+    <ol>
+      <li>
+        Click <strong>Connect with GitHub</strong> and authorize Helix Foundry.
+        It reads metadata, issues and pull requests, never code, and can change
+        nothing.
+      </li>
+      <li>
+        It reads only where Helix Foundry is installed, and only the
+        repositories chosen there. If it isn’t installed on your account or
+        organization yet, Foundry asks you to install it next{" "}
+        {installUrl ? (
+          <External href={installUrl}>on GitHub</External>
+        ) : (
+          "on GitHub"
+        )}
+        , where you choose the repositories, and GitHub brings you back to sync
+        them. On an organization, an owner installs it; anyone else asks them
+        to.
+      </li>
+      <li>
+        Leave <strong>Repositories</strong> blank to read every one chosen
+        there, or name some of them to read only those.
+      </li>
+      <KeptBy provider="GitHub" instead="A personal access token" />
+    </ol>
+  ),
+  linear: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Linear</strong> and authorize Helix Foundry
+        to read your Linear workspace. It reads every team you can see, and can
+        change nothing.
+      </li>
+      <KeptBy provider="Linear" instead="A personal API key" />
+    </ol>
+  ),
+  slack: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Slack</strong> and allow Helix Foundry in
+        your Slack workspace. It reads the channels it is in, their messages and
+        people, never direct messages, and posts nothing.
+      </li>
+      <li>
+        Then invite it to each channel to sync, public or private, with{" "}
+        <code>/invite @Helix Foundry</code>.
+      </li>
+      <KeptBy provider="Slack" instead="An app’s bot token" />
+    </ol>
+  ),
+  notion: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Notion</strong>. At Notion’s screen, choose
+        the pages and databases Helix Foundry may read: it reads those and the
+        pages under them, and the workspace’s people, and can change nothing.
+      </li>
+      <li>
+        To read other pages later, sign it in again from its page and choose
+        them there.
+      </li>
+      <KeptBy provider="Notion" instead="An internal integration’s secret" />
+    </ol>
+  ),
+  posthog: () => (
+    <ol>
+      <li>
+        For PostHog US Cloud: choose a project when you have several, then click{" "}
+        <strong>Connect with PostHog</strong> and authorize Helix Foundry to
+        read it. It reads events and persons, and changes nothing.
+      </li>
+      <li>
+        EU Cloud and self-hosted PostHog connect with a personal API key
+        instead: choose its region.
+      </li>
+      <KeptBy provider="PostHog" instead="A personal API key" />
+    </ol>
+  ),
+  calcom: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Cal.com</strong> and authorize Helix Foundry
+        to read your Cal.com account: bookings and their attendees, event types,
+        schedules, and teams on a Teams plan. It changes nothing.
+      </li>
+      <KeptBy provider="Cal.com" instead="An API key" />
+    </ol>
+  ),
+  stripe: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Stripe</strong> and choose the account to
+        connect. Helix Foundry asks for read-only access: customers,
+        subscriptions, invoices and payments, never changes.
+      </li>
+      <KeptBy provider="Stripe" instead="A restricted key" />
+    </ol>
+  ),
+  google: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Google</strong> and allow Helix Foundry to
+        read your Drive and Calendar. Signed in, it reads as you: the files and
+        calendars you can see, and each Google Doc, meeting transcript (.vtt
+        file) and PDF (up to 3 MiB) you can open becomes a document.
+      </li>
+      <li>
+        The directory of your organization’s people needs an admin to sign in;
+        for anyone else, that table is left out.
+      </li>
+      <KeptBy provider="Google" instead="A service account key" />
+    </ol>
+  ),
+  attio: () => (
+    <ol>
+      <li>
+        Click <strong>Connect with Attio</strong>, choose your Attio workspace
+        and authorize Helix Foundry to read it: records of every object, lists
+        and their entries, notes, tasks and workspace members. It changes
+        nothing.
+      </li>
+      <li>Only an admin of the Attio workspace can authorize it.</li>
+      <KeptBy provider="Attio" instead="An access token" />
+    </ol>
+  ),
+};
+
+/**
+ * How connecting by signing in goes, for a kind that offers it, above its
+ * Connect button: what Helix Foundry asks to read at the provider, and what
+ * it then reads (for GitHub, where it reads and the install a private
+ * repository needs; for Google, as the person who signs in). Its credential
+ * stays the alternative, below the button.
+ */
+export function SignInGuide({
+  kind,
+  installUrl,
+}: {
+  kind: SignInKind;
+  installUrl?: string;
+}) {
+  return (
+    <div className="span2 muted small connection-guide">
+      {signInGuides[kind](installUrl)}
+    </div>
+  );
+}
 
 export function ConnectionGuide({ form }: { form: ConnectionForm }) {
   return (

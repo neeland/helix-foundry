@@ -7,13 +7,13 @@
    first paint by the root layout: src/shared/theme.ts). Other CSS files use
    only these tokens, never a color of their own (tests/unit/theme-css.test.ts). */
 :root {
-  --hf-font-sans:
-    var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Segoe UI",
-    Roboto, sans-serif;
-  --hf-font-display: var(--hf-font-sans);
+  /* Helix Mono sets all of the app's text (src/web/fonts.ts): the three
+     roles share it. */
   --hf-font-mono:
-    var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, Consolas,
+    var(--font-helix-mono), ui-monospace, "SFMono-Regular", Menlo, Consolas,
     monospace;
+  --hf-font-sans: var(--hf-font-mono);
+  --hf-font-display: var(--hf-font-mono);
 
   --hf-text-xs: 11px;
   --hf-text-sm: 12px;
@@ -46,6 +46,8 @@
   --hf-duration: 160ms;
   --hf-sidebar-width: 236px;
   --hf-sidebar-collapsed: 60px;
+  /* The height of what sits above the shell: shell.css's .hf-banner sets it. */
+  --hf-shell-top: 0px;
 
   /* Neutral surfaces, black ink and the landing page's mint (#85ed75 in
      dark; a deeper green here, for contrast on white). */
@@ -100,6 +102,15 @@
   --hf-chart-4: #8a6fb0;
   --hf-chart-5: #c85a43;
   --hf-chart-6: #6f7a4f;
+  /* A workflow run's verdict: how much the ontology helped, from helped
+     (two clearly different greens) through marginal (grey) and unused
+     (amber: the agent never read it) to misleading (the strongest red: it
+     hurt). */
+  --hf-verdict-essential: #2e8a36;
+  --hf-verdict-helpful: #8dcc80;
+  --hf-verdict-marginal: #b3b3b3;
+  --hf-verdict-unused: #d9a63c;
+  --hf-verdict-misleading: #c0392b;
   /* Entity types, in order (Records, a document's marks); the explorer's
      canvas draws the same hues (explore/explorer/lib/theme.ts). */
   --hf-type-1: #2a78d6;
@@ -176,6 +187,11 @@
     --hf-chart-4: #a98fd0;
     --hf-chart-5: #e47a62;
     --hf-chart-6: #a3ad7e;
+    --hf-verdict-essential: #85ed75;
+    --hf-verdict-helpful: #3e8a50;
+    --hf-verdict-marginal: #8a8a8a;
+    --hf-verdict-unused: #c9962f;
+    --hf-verdict-misleading: #ff5e4a;
     --hf-type-1: #3987e5;
     --hf-type-2: #d95926;
     --hf-type-3: #199e70;
@@ -245,6 +261,11 @@
   --hf-chart-4: #a98fd0;
   --hf-chart-5: #e47a62;
   --hf-chart-6: #a3ad7e;
+  --hf-verdict-essential: #85ed75;
+  --hf-verdict-helpful: #3e8a50;
+  --hf-verdict-marginal: #8a8a8a;
+  --hf-verdict-unused: #c9962f;
+  --hf-verdict-misleading: #ff5e4a;
   --hf-type-1: #3987e5;
   --hf-type-2: #d95926;
   --hf-type-3: #199e70;

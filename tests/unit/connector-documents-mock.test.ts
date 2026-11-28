@@ -8,10 +8,11 @@ import { routes } from "../../mock/routes";
 import type { MockStream } from "../../mock/routes/data-sources";
 import { writeConnectorDocuments } from "../../mock/routes/documents";
 import { config, db, resetState } from "../../mock/state";
+import { transcriptText } from "../../src/shared/transcript";
 
 // A connector's documents in the mock WFE, as the reader release serves
-// them and the writer release writes them: a Granola, Slack, Notion or
-// Google Workspace sync fills a set per stream, newest first and capped; those sets and documents are the
+// them and the writer release writes them: a Granola, Slack, Notion, Attio
+// or Google Workspace sync fills a set per stream, newest first and capped; those sets and documents are the
 // connector's alone; the upload rules, the workspace's list and the set cap
 // leave them out; `ids` reads them by id; and deleting the connection
 // deletes them.
@@ -284,17 +285,17 @@ const googleKey = JSON.stringify({
   client_email: "foundry@acme-data.iam.gserviceaccount.com",
 });
 
-describe("Slack's, Notion's and Google Workspace's documents", () => {
+describe("Slack's, Notion's, Attio's and Google Workspace's documents", () => {
   it("fills Slack's Conversations with a document per channel and day, newest first", async () => {
     const connectorId = await connect("Acme Slack", {
       slack: { botToken: "xoxb-1-team1234" },
     });
     const conversations = await setOf("conversations");
-    // The 90 days before the sync's, two of every three in each of four
-    // channels: the app isn't in #random.
+    // The 90 days before the sync's, two of every three in each of five
+    // channels, private #leadership among them: the app isn't in #random.
     expect(conversations).toMatchObject({
       name: "Conversations",
-      documents: 240,
+      documents: 300,
       connector: {
         connectorId,
         stream: "conversations",
@@ -320,10 +321,14 @@ describe("Slack's, Notion's and Google Workspace's documents", () => {
         at: "2026-10-22T16:24:00.000Z",
       },
     });
-    // And its last message where no reply is later.
+    // And its last message where no reply is later: here private
+    // #leadership's, whose days are documents as the others' are.
     expect(next).toMatchObject({
-      name: "#support, 2026-10-22",
-      source: { at: "2026-10-22T14:21:00.000Z" },
+      name: "#leadership, 2026-10-22",
+      source: {
+        externalId: "C0MOCKLDR:2026-10-22",
+        at: "2026-10-22T14:47:00.000Z",
+      },
     });
     // The version is "2|", 40 hex digits of a hash of its messages and 16
     // of the names they show.
@@ -361,7 +366,7 @@ describe("Slack's, Notion's and Google Workspace's documents", () => {
     });
     // The 7 days before the sync's.
     const week = (await setOf("conversations"))!;
-    expect(week.documents).toBe(18);
+    expect(week.documents).toBe(23);
     const days = (await page(`setId=${week.id}`)).documents.map((d) =>
       d.name!.slice(-10),
     );
@@ -441,6 +446,62 @@ describe("Slack's, Notion's and Google Workspace's documents", () => {
     expect(again!.source!.version).not.toBe(newest!.source!.version);
   });
 
+  it("fills Attio's Notes with each note that has a body, and none without note:read", async () => {
+    const token = (word = "") => word + "n".repeat(60 - word.length) + "4f2a";
+    const connectorId = await connect("Acme CRM", {
+      attio: { apiKey: token() },
+    });
+    const notes = await setOf("notes");
+    // 24 notes, the oldest with no body.
+    expect(notes).toMatchObject({
+      name: "Notes",
+      documents: 23,
+      connector: { connectorId, stream: "notes", connectorName: "Acme CRM" },
+    });
+    expect(notes!.description).toMatch(
+      /^Notes written in Attio on its records/,
+    );
+    const docs = (await page(`setId=${notes!.id}`)).documents;
+    const [newest] = docs;
+    const id = "a0be0001-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+    expect(newest).toMatchObject({
+      name: "Discovery call",
+      mediaType: "text/markdown",
+      source: {
+        externalId: id,
+        url: "https://app.attio.com/acme/person/a7710001-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        at: "2026-10-21T09:30:00.000Z",
+      },
+    });
+    // Its title, then its body as Attio writes it.
+    const text: string = (await call("GET", `${DOCS}/${newest!.id}:content`))
+      .body.text;
+    const heading = "# Discovery call\n\n";
+    expect(text.startsWith(heading + "## Context\n\n- Grace Hopper")).toBe(
+      true,
+    );
+    // "1|" and 32 hex digits of a hash of the title and the body: Attio
+    // dates no edit of a note.
+    expect(newest!.source!.version).toBe(
+      `1|${sha(`Discovery call\0${text.slice(heading.length)}`).slice(0, 32)}`,
+    );
+    // A note without a title is an untitled one.
+    expect(docs[4]).toMatchObject({
+      name: "Untitled note",
+      source: {
+        url: "https://app.attio.com/acme/company/c0a10005-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+      },
+    });
+    // Unchanged at the source, a note keeps its document at the next sync.
+    await sync(connectorId);
+    expect((await page(`setId=${notes!.id}`)).documents).toEqual(docs);
+
+    await connect("No notes", { attio: { apiKey: token("noscope") } });
+    expect(
+      (await sets()).filter((s) => s.connector?.connectorName === "No notes"),
+    ).toEqual([]);
+  });
+
   it("fills Google Workspace's Docs with each Google Doc the user can open", async () => {
     const connectorId = await connect("Acme Drive", {
       google: {
@@ -478,6 +539,153 @@ describe("Slack's, Notion's and Google Workspace's documents", () => {
         `^# Q4 planning\\n\\nOwner: ada@example\\.com\\nLast modified: 2026-10-27 16:20 UTC\\nFile id: ${id}\\n\\n## Summary\\n`,
       ),
     );
+  });
+
+  it("fills Google Workspace's Transcripts with each .vtt file in Drive, read as its turns", async () => {
+    const connectorId = await connect("Acme Drive", {
+      google: { serviceAccountKey: googleKey, subject: "ada@example.com" },
+    });
+    const transcripts = await setOf("transcripts");
+    expect(transcripts).toMatchObject({
+      name: "Transcripts",
+      documents: 4,
+      connector: { connectorId, stream: "transcripts" },
+    });
+    expect(transcripts!.description).toContain("WebVTT transcript (.vtt file)");
+    const [newest] = (await page(`setId=${transcripts!.id}`)).documents;
+    expect(newest).toMatchObject({
+      name: "Globex renewal call.vtt",
+      mediaType: "text/vtt",
+    });
+    // :content is the file as stored, a WebVTT file with google.go's note;
+    // ontologies read it as its turns.
+    const { text } = (await call("GET", `${DOCS}/${newest!.id}:content`)).body;
+    expect(text).toMatch(
+      /^WEBVTT\n\nNOTE\nGlobex renewal call\.vtt\nOwner: ada@example\.com\nLast modified: 2026-11-06 15:00 UTC\nFile id: 1mockVtt0001\w+\n\n1\n/,
+    );
+    expect(transcriptText(text)).toBe(
+      [
+        "Globex renewal call.vtt",
+        "Owner: ada@example.com",
+        "Last modified: 2026-11-06 15:00 UTC",
+        "File id: 1mockVtt0001aBcDeFgHiJkLmNoPq",
+        "",
+        "[00:00:02] Ada Lovelace: Globex wants a three year renewal starting in January.",
+        "[00:00:09] Grace Hopper: They asked for the same discount Initech has.",
+        "[00:00:16] Ada Lovelace: I'll send Globex the order form today.",
+        "",
+      ].join("\n"),
+    );
+  });
+});
+
+describe("Google Workspace's PDFs", () => {
+  // The files themselves, read as an uploaded PDF is once the sync writes
+  // them: its text a page at a time, or why it can't be read.
+  it("keeps each PDF the user may download, read by the document worker", async () => {
+    const connectorId = await connect("Acme Drive", {
+      google: { serviceAccountKey: googleKey, subject: "ada@example.com" },
+    });
+    const pdfs = await setOf("pdfs");
+    // The board pack, which its owner keeps viewers from downloading, is left out.
+    expect(pdfs).toMatchObject({
+      name: "PDFs",
+      documents: 3,
+      connector: { connectorId, stream: "pdfs" },
+    });
+    expect(pdfs!.description).toContain("as the file itself");
+    const first = (await page(`setId=${pdfs!.id}`)).documents;
+    const named = (docs: FoundryDocument[], name: string) =>
+      docs.find((d) => d.name === name)!;
+    expect(first.map((d) => d.name).sort()).toEqual([
+      "Globex order form.pdf",
+      "Pricing terms (edited).pdf",
+      "Signed MSA (scan).pdf",
+    ]);
+    const form = named(first, "Globex order form.pdf"),
+      scan = named(first, "Signed MSA (scan).pdf"),
+      edited = named(first, "Pricing terms (edited).pdf");
+    expect(form).toMatchObject({
+      mediaType: "application/pdf",
+      read: {
+        kind: "FOUNDRY_READ_KIND_PDF",
+        state: "FOUNDRY_FILE_READ_STATE_READING",
+      },
+    });
+    // Its bytes are the file; it has no text until it is read.
+    const bytes = await call("GET", `${DOCS}/${form.id}:bytes`);
+    expect(
+      Buffer.from(bytes.body.data, "base64").subarray(0, 5).toString(),
+    ).toBe("%PDF-");
+    expect((await call("GET", `${DOCS}/${form.id}:content`)).status).not.toBe(
+      200,
+    );
+
+    vi.setSystemTime(Date.now() + 2000);
+    await vi.waitFor(async () => {
+      const [f, s] = await byIds([form.id, scan.id]);
+      expect(f!.read?.state).toBe("FOUNDRY_FILE_READ_STATE_READY");
+      expect(s!.read?.state).toBe("FOUNDRY_FILE_READ_STATE_FAILED");
+    });
+    const [read, failed] = await byIds([form.id, scan.id]);
+    expect(read!.read).toMatchObject({ pages: 2 });
+    expect(failed!.read).toMatchObject({
+      error: { code: "unsupported", message: "Scanned PDF: no text to read" },
+    });
+    expect(
+      (await call("GET", `${DOCS}/${form.id}:content`)).body.text,
+    ).toContain("Customer: Globex");
+
+    // Edited at the source: a new document, read again; the rest stay as read.
+    await sync(connectorId);
+    const second = (await page(`setId=${pdfs!.id}`)).documents;
+    const again = named(second, "Pricing terms (edited).pdf");
+    expect(again.id).not.toBe(edited.id);
+    expect(again.read?.state).toBe("FOUNDRY_FILE_READ_STATE_READING");
+    expect(named(second, "Globex order form.pdf")).toMatchObject({
+      id: form.id,
+      read: { state: "FOUNDRY_FILE_READ_STATE_READY" },
+    });
+    const [old] = await byIds([edited.id]);
+    expect(old).toMatchObject({ status: "deleted", read: null });
+  });
+
+  it("forgets a PDF's read when its connection is deleted mid-read", async () => {
+    const connectorId = await connect("Acme Drive", {
+      google: { serviceAccountKey: googleKey, subject: "ada@example.com" },
+    });
+    const pdfs = await setOf("pdfs");
+    const ids = (await page(`setId=${pdfs!.id}`)).documents.map((d) => d.id);
+    expect(
+      (await call("DELETE", `${WS}/connectors/${connectorId}`)).status,
+    ).toBe(200);
+    // The reads started by the sync end after the delete, and the read time
+    // passes: none comes back.
+    await new Promise((r) => setTimeout(r, 200));
+    vi.setSystemTime(Date.now() + 5000);
+    expect(await setOf("pdfs")).toBeUndefined();
+    for (const d of await byIds(ids))
+      expect(d).toMatchObject({ status: "deleted", read: null });
+  });
+
+  it("drafts from a PDFs set only once one of its PDFs has text", async () => {
+    await connect("Acme Drive", {
+      google: { serviceAccountKey: googleKey, subject: "ada@example.com" },
+    });
+    const pdfs = await setOf("pdfs");
+    const generate = () =>
+      call("POST", `${WS}/ontologies/ont_acme_contracts:generate`, {
+        noConnectors: true,
+        documentSetIds: [pdfs!.id],
+      });
+    // Its PDFs are still being read: the WFE refuses, saying what it needs.
+    const early = await generate();
+    expect(refusal(early)).toEqual([
+      FAILED_PRECONDITION,
+      expect.stringContaining("a PDF whose text has been read"),
+    ]);
+    vi.setSystemTime(Date.now() + 2000);
+    await vi.waitFor(async () => expect((await generate()).status).toBe(200));
   });
 });
 

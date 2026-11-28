@@ -2,13 +2,18 @@ package foundrygraphworker
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -37,8 +42,10 @@ import (
 	agentv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/ontology_agent/v1"
 	"github.com/helixdb/helix-foundry/backend/pkg/helixgateway"
 	"github.com/helixdb/helix-foundry/backend/pkg/log"
+	"github.com/helixdb/helix-foundry/backend/pkg/namewords"
 	"github.com/helixdb/helix-foundry/backend/pkg/secretbox"
 	"github.com/helixdb/helix-foundry/backend/ports"
+	"github.com/helixdb/helix-foundry/backend/sample"
 	"github.com/helixdb/helix-foundry/backend/snapshot"
 	foundrystore "github.com/helixdb/helix-foundry/backend/store"
 	"github.com/helixdb/helix-foundry/backend/store/model"
@@ -174,7 +181,7 @@ func deleteDone(req string, stream agentv1.Agent_DeleteLoadServer) error {
 		return status.Error(codes.Internal, err.Error())
 	}
 	return deleteEvents(stream, []string{
-		`{"event":"delete_started","contract_version":"3.8.0"}`, `{"event":"deleted","label":"OWNS","element":"edge","count":2}`,
+		`{"event":"delete_started","contract_version":"4.27.0"}`, `{"event":"deleted","label":"OWNS","element":"edge","count":2}`,
 		`{"event":"deleted","label":"Customer","element":"node","count":1}`, `{"event":"delete_finished"}`,
 	}, `{"status":"done","nodes":1,"edges":2}`)
 }
@@ -220,7 +227,7 @@ func writeThroughProxy(request string) error {
 const (
 	// documentCounts are what each document of the fixtures put in the graph.
 	documentCounts = `{"entities":2,"mentions":3,"facts":1,"reviews":1,"unresolved":1,"rejected":0,"attributes":4,"attribute_reviews":3,` +
-		`"prop_conflicts":2,"created":1,"identifiers_unverified":5,"attributes_over_entries":6,"resolved":{"user":7,"adjudicated":8,"identifier":9,"name":2,"alias":10,"created":1}}`
+		`"prop_conflicts":2,"created":1,"identifiers_unverified":5,"attributes_over_entries":6,"released":0,"release_refused":0,"release_missed":0,"resolved":{"user":7,"adjudicated":8,"identifier":9,"name":2,"alias":10,"legal_form":3,"part_name":0,"own_name":0,"created":1,"carried":4}}`
 	totals   = `{"ingested":1,"out_of_scope":0,"already_ingested":1,"duplicate":1,"failed":1,"counts":` + documentCounts + `,"swept":0,"unchecked":0,"stale_decisions":0,"usd_micros":1500,"input_tokens":900,"output_tokens":80}`
 	counts   = `"counts":` + documentCounts
 	usage    = `"usage":{"usd_micros":1500,"input_tokens":900,"output_tokens":80,"replayed":false,"phases":{"entity":{"calls":1,"replayed":0,"usd_micros":1500,"input_tokens":900,"output_tokens":80},"link":{"calls":0,"replayed":0,"usd_micros":0,"input_tokens":0,"output_tokens":0},"verify":{"calls":0,"replayed":0,"usd_micros":0,"input_tokens":0,"output_tokens":0},"adjudicate":{"calls":0,"replayed":0,"usd_micros":0,"input_tokens":0,"output_tokens":0}}}`
@@ -229,7 +236,7 @@ const (
 )
 
 func documentEvent(doc, outcome, use string) string {
-	return `{"event":"document","doc_id":"` + doc + `","outcome":` + outcome + `,"text_bytes":120,"sections":2,` + counts + `,` + use + `}`
+	return `{"event":"document","doc_id":"` + doc + `","outcome":` + outcome + `,"text_bytes":120,"sections":2,` + counts + `,` + use + `,"names":[],"releases":[]}`
 }
 
 // ingestReport is the ingest crate's report of the customers mapping: its
@@ -254,7 +261,7 @@ func ingestReporting(report string) func(string, agentv1.Agent_IngestServer) err
 			return status.Error(codes.Internal, err.Error())
 		}
 		return ingestEvents(stream, []string{
-			`{"event":"ingest_started","contract_version":"3.8.0"}`, `{"event":"indexes_ready"}`,
+			`{"event":"ingest_started","contract_version":"4.27.0"}`, `{"event":"indexes_ready"}`,
 			`{"event":"chunk","report":{"mapping":"customers","pass":"create","rows":2}}`,
 			`{"event":"chunk","report":{"mapping":"customers","pass":"resolve","rows":2}}`,
 			`{"event":"sweep_page","entities":2}`, `{"event":"ingest_finished"}`,
@@ -263,13 +270,14 @@ func ingestReporting(report string) func(string, agentv1.Agent_IngestServer) err
 }
 
 // extracted ends doc-a ingested with an artifact, doc-b a duplicate of it,
-// doc-c failed retryably and doc-d already held.
+// doc-c failed retryably (a store write; the model failing one makes a load
+// partial, which unread_test.go covers) and doc-d already held.
 var extracted = []string{
-	`{"event":"extract_started","contract_version":"3.8.0","extractor":"haiku","verifier":"sol","prompt_version":"7"}`,
+	`{"event":"extract_started","contract_version":"4.27.0","extractor":"haiku","verifier":"sol","prompt_version":"7"}`,
 	`{"event":"artifact","doc_id":"doc-a","key":"key_a","json":"{\"sections\":[1]}"}`,
 	documentEvent("doc-a", `{"kind":"ingested"}`, usage),
 	documentEvent("doc-b", `{"kind":"duplicate","of":"doc-a"}`, noUsage),
-	documentEvent("doc-c", `{"kind":"failed","code":"model","model_failure":"unavailable","retryable":true}`, noUsage),
+	documentEvent("doc-c", `{"kind":"failed","code":"store","retryable":true}`, noUsage),
 	documentEvent("doc-d", `{"kind":"already_ingested"}`, noUsage),
 	`{"event":"extract_finished"}`,
 }
@@ -301,6 +309,35 @@ func startAgent(t *testing.T, agent *fakeAgent) *ontologyagent.Client {
 // its tenant on a shared cluster, the synced customers table and the
 // ontology's documents; it records the job's progress and extractions.
 type memStore struct {
+	// reconciles are the versions a move of the load in place records, which
+	// ReconcileFoundryLoadMarker puts the load at.
+	reconciles map[string]bool
+	// versions are versions beside version, by id.
+	versions map[string]*model.OntologyVersion
+	// moveOwed is the move in place the load owes, and moves what the jobs
+	// recorded of moves.
+	moveOwed *model.FoundryHealFill
+	moves    []model.FoundryFoldOutcome
+	// moveErr is what recording a move returns: a lost lease, say.
+	moveErr error
+	// fill is the load's applying fill, links the documents it owes, and
+	// fillEnded what jobs recorded of each document they sent it; fillStop
+	// and fillPause what they stopped or paused it for, fillSpend the
+	// ontology's fills' spend today.
+	fill *model.FoundryHealFill
+	// fillNext, when set, replaces fill from its second read on: another
+	// fill of the load applying while a job runs. fillReads counts them.
+	fillNext  *model.FoundryHealFill
+	fillReads int
+	links     []*model.FoundryLoadResend
+	fillEnded []model.FoundryFillDocument
+	// fillSpent is what documents whose fill ended in no word spent.
+	fillSpent []model.FoundryFillDocument
+	fillStop  string
+	fillPause *time.Time
+	fillSpend int64
+	// askedApart are the links each version asks apart, by its id.
+	askedApart map[string][]string
 	// aiConfig is the workspace's AI setting; nil is Helix's Claude.
 	aiConfig *model.FoundryAIConfig
 	mu       sync.Mutex
@@ -312,10 +349,13 @@ type memStore struct {
 	decisions     []*model.FoundryReviewDecision
 	decisionErr   error
 	decisionLoads []string
-	version       *model.OntologyVersion
-	generation    *model.OntologyGeneration
-	tables        []*model.ConnectorTable
-	pending       []*model.FoundryDocument
+	// aliasReads counts the alias reads by name key, aliasKeysMax is the
+	// most keys one took, and keysFilled counts the fills of name keys.
+	aliasReads, aliasKeysMax, keysFilled int
+	version                              *model.OntologyVersion
+	generation                           *model.OntologyGeneration
+	tables                               []*model.ConnectorTable
+	pending                              []*model.FoundryDocument
 	// pendingFor are the loads the attempt asked for the documents of.
 	pendingFor  []string
 	spent       int64
@@ -378,6 +418,106 @@ type memStore struct {
 	// those RecordFoundryDocumentRemoval forgot, in order.
 	removed   []string
 	forgotten []string
+	// resends are the documents the job's load owes a resend
+	// (ListFoundryLoadResends), owedDecisions the request it owes its own
+	// decisions for (FoundryLoadDecisionsOwed), and ended the requests
+	// EndFoundryLoadResend ended, in order; endErr fails every end.
+	resends       []*model.FoundryLoadResend
+	owedDecisions *model.FoundryLoadResend
+	ended         []model.FoundryResendEnd
+	// outcomes are the engine's words a job recorded apart from a document's
+	// row (RecordFoundryReleaseOutcomes), by document.
+	outcomes map[string][]model.FoundryReleaseOutcome
+	// namesSaid are the names a failed resend's event said, by document.
+	namesSaid map[string][]model.FoundryDocumentName
+	endErr    error
+	// carried are the aliases carried to the job's load whose asking
+	// documents are yet to be owed (ListFoundryCarriedAliases), each holding
+	// back its document's name; asked the documents OweFoundryAskingResends
+	// owed, each joining resends as owed for a name, as the load holds it
+	// (held); notCurrent is that the job's load is no longer current, so it
+	// owes none and the aliases stay carried.
+	carried    []*model.FoundryReviewDecision
+	asked      []string
+	held       map[string]*model.FoundryDocument
+	notCurrent bool
+}
+
+func (s *memStore) FoundryLoadDecisionsOwed(context.Context, string) (*model.FoundryLoadResend, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.owedDecisions, nil
+}
+
+// ListFoundryLoadResends is the store's: a document's name waits while it
+// holds an alias carried whose asking documents are yet to be owed.
+func (s *memStore) ListFoundryLoadResends(context.Context, string) ([]*model.FoundryLoadResend, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(s.resends), func(r *model.FoundryLoadResend) bool {
+		return r.Reason == model.FoundryResendName && slices.ContainsFunc(s.carried, func(d *model.FoundryReviewDecision) bool {
+			return *d.DocID == r.DocumentID
+		})
+	}), nil
+}
+
+func (s *memStore) ListFoundryCarriedAliases(_ context.Context, _ string, limit int) ([]*model.FoundryReviewDecision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.carried[:min(len(s.carried), limit)]), nil
+}
+
+// OweFoundryAskingResends is the store's: with the job's load current, each
+// document is owed for a name, once more where it already is, and the
+// aliases are carried no more.
+func (s *memStore) OweFoundryAskingResends(_ context.Context, job *model.FoundryGraphJob, _ string, aliases, docs []string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notCurrent {
+		return false, nil
+	}
+	s.carried = slices.DeleteFunc(s.carried, func(d *model.FoundryReviewDecision) bool { return slices.Contains(aliases, d.ID) })
+	for _, doc := range docs {
+		s.asked = append(s.asked, doc)
+		i := slices.IndexFunc(s.resends, func(r *model.FoundryLoadResend) bool {
+			return r.DocumentID == doc && r.Reason == model.FoundryResendName
+		})
+		if i >= 0 {
+			s.resends[i].Requests++
+			continue
+		}
+		s.resends = append(s.resends, &model.FoundryLoadResend{LoadID: job.LoadID, DocumentID: doc, Reason: model.FoundryResendName, Requests: 1,
+			Document: s.held[doc]})
+	}
+	return true, nil
+}
+
+func (s *memStore) ReconcileFoundryLoadMarker(_ context.Context, _, storedVersion string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reconciles[storedVersion], nil
+}
+
+func (s *memStore) EndFoundryLoadResend(_ context.Context, _, _ string, end model.FoundryResendEnd) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.endErr != nil {
+		return s.endErr
+	}
+	s.ended = append(s.ended, end)
+	return nil
+}
+
+func (s *memStore) RecordFoundryReleaseOutcomes(_ context.Context, _, _, docID string, outcomes []model.FoundryReleaseOutcome,
+	names []model.FoundryDocumentName) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outcomes == nil {
+		s.outcomes, s.namesSaid = map[string][]model.FoundryReleaseOutcome{}, map[string][]model.FoundryDocumentName{}
+	}
+	s.outcomes[docID] = append(s.outcomes[docID], outcomes...)
+	s.namesSaid[docID] = append(s.namesSaid[docID], names...)
+	return nil
 }
 
 // spendRead is one FoundryDocumentSetSpend read.
@@ -515,7 +655,110 @@ func (s *memStore) Endpoint(_ context.Context, id, path string) (string, error) 
 	return "https://abc.cluster.example.com" + path, nil
 }
 
+func (s *memStore) FoundryLoadMoveOwed(context.Context, string) (*model.FoundryHealFill, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.moveOwed, nil
+}
+
+func (s *memStore) RecordFoundryLoadMove(_ context.Context, _, _ string, _ *model.FoundryHealFill, outcome model.FoundryFoldOutcome) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.moveErr != nil {
+		return s.moveErr
+	}
+	s.moves, s.moveOwed = append(s.moves, outcome), nil
+	return nil
+}
+
+func (s *memStore) FoundryAskedApart(_ context.Context, loadID string) ([]string, error) {
+	return s.askedApart[loadID], nil
+}
+
+func (s *memStore) FoundryFillApplying(context.Context, string) (*model.FoundryHealFill, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fillReads++
+	if s.fillReads > 1 && s.fillNext != nil {
+		s.fill, s.fillNext = s.fillNext, nil
+	}
+	if s.fill == nil || s.fill.State != model.FoundryFillApplying {
+		return nil, nil
+	}
+	fill := *s.fill
+	return &fill, nil
+}
+
+func (s *memStore) ListFoundryLinkResends(_ context.Context, _ string, limit int) ([]*model.FoundryLoadResend, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fill == nil || s.fill.State != model.FoundryFillApplying || s.fill.PausedUntil != nil {
+		return nil, nil
+	}
+	return s.links[:min(limit, len(s.links))], nil
+}
+
+func (s *memStore) RecordFoundryFillDocument(_ context.Context, _, _ string, d model.FoundryFillDocument) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, o := range s.links {
+		if o.DocumentID != d.DocumentID || o.Requests != d.Requests {
+			continue
+		}
+		s.links = append(s.links[:i:i], s.links[i+1:]...)
+		s.fillEnded = append(s.fillEnded, d)
+		s.fill.SpentUSD += float64(d.USDMicros) / 1e6
+		if len(s.links) == 0 {
+			s.fill.State = model.FoundryFillFilled
+		}
+		return nil
+	}
+	return nil
+}
+
+func (s *memStore) SpendFoundryFillDocument(_ context.Context, _, _ string, d model.FoundryFillDocument) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fillSpent = append(s.fillSpent, d)
+	s.fill.SpentUSD += float64(d.USDMicros) / 1e6
+	return nil
+}
+
+func (s *memStore) EndFoundryFillDocument(ctx context.Context, jobID, workerID, fillID, docID string, requests int, reason string) error {
+	return s.RecordFoundryFillDocument(ctx, jobID, workerID, model.FoundryFillDocument{FillID: fillID, DocumentID: docID, Requests: requests,
+		Outcome: "refused", Reason: reason})
+}
+
+func (s *memStore) StopFoundryFill(_ context.Context, _, _, _, fillID, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fill.ID != fillID {
+		return nil
+	}
+	s.fillStop, s.fill.State, s.links = reason, model.FoundryFillStopped, nil
+	return nil
+}
+
+func (s *memStore) PauseFoundryFill(_ context.Context, _, _, _, fillID string, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fill.ID != fillID {
+		return nil
+	}
+	s.fillPause, s.fill.PausedUntil = &until, &until
+	return nil
+}
+
+func (s *memStore) SumFoundryFillSpend(context.Context, string, time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fillSpend, nil
+}
+
 func (s *memStore) GetOntologyVersion(_ context.Context, ontologyID, id string) (*model.OntologyVersion, error) {
+	if v, ok := s.versions[id]; ok && v.OntologyID == ontologyID {
+		return v, nil
+	}
 	if s.version == nil || s.version.ID != id || s.version.OntologyID != ontologyID {
 		return nil, foundrystore.ErrNotFound
 	}
@@ -544,6 +787,53 @@ func (s *memStore) ListFoundryLoadDecisions(_ context.Context, loadID, after str
 		}
 	}
 	return out, nil
+}
+
+// ListFoundryLoadAliasesNamed is the store's: the resolves that chose an
+// entity whose name's key is one of keys, the earliest decided of each type,
+// name and entity. aliasReads counts the reads, and aliasKeysMax is the most
+// keys one took.
+func (s *memStore) ListFoundryLoadAliasesNamed(_ context.Context, _ string, keys []int64) ([]*model.FoundryReviewDecision, error) {
+	if s.decisionErr != nil {
+		return nil, s.decisionErr
+	}
+	if len(keys) > foundrystore.FoundryAliasKeysPerRead {
+		return nil, fmt.Errorf("at most %d name keys a read", foundrystore.FoundryAliasKeysPerRead)
+	}
+	s.aliasReads++
+	s.aliasKeysMax = max(s.aliasKeysMax, len(keys))
+	wanted := map[int64]bool{}
+	for _, k := range keys {
+		wanted[k] = true
+	}
+	earliest := map[[3]string]*model.FoundryReviewDecision{}
+	for _, d := range s.decisions {
+		if d.OntologyID != "ont-1" || d.Kind != model.FoundryReviewResolve || d.EntityKey == nil {
+			continue
+		}
+		if k, ok := namewords.Key(*d.NormName); !ok || !wanted[k] {
+			continue
+		}
+		k := [3]string{d.Type, *d.NormName, *d.EntityKey}
+		if e := earliest[k]; e == nil || d.DecidedAt.Before(e.DecidedAt) || d.DecidedAt.Equal(e.DecidedAt) && d.ID < e.ID {
+			earliest[k] = d
+		}
+	}
+	return slices.Collect(maps.Values(earliest)), nil
+}
+
+func (s *memStore) FillFoundryLoadNameKeys(context.Context, string) (int, error) {
+	s.keysFilled++
+	return 0, nil
+}
+
+func (s *memStore) FoundryLoadHasAliases(context.Context, string) (bool, error) {
+	if s.decisionErr != nil {
+		return false, s.decisionErr
+	}
+	return slices.ContainsFunc(s.decisions, func(d *model.FoundryReviewDecision) bool {
+		return d.OntologyID == "ont-1" && d.Kind == model.FoundryReviewResolve && d.EntityKey != nil
+	}), nil
 }
 
 func (s *memStore) ListPendingFoundryDocuments(_ context.Context, loadID string) ([]*model.FoundryDocument, error) {
@@ -745,9 +1035,23 @@ type gateway struct {
 	writer  []string
 	answers []helixgateway.Response
 	store   *memStore
+	// reviews answers a read of a load's reviews of a type and name
+	// (ontologyagent.AskingQuery), keyed "load/type/name", with its items;
+	// one it has no answer for has none. asks are the keys read, in order.
+	reviews map[string]string
+	asks    []string
+	// askStatus, when set, is the status every such read answers.
+	askStatus int
 }
 
-func (g *gateway) Query(_ context.Context, _, tenantID string, _ []byte, extra http.Header) (helixgateway.Response, error) {
+func (g *gateway) Query(_ context.Context, _, tenantID string, body []byte, extra http.Header) (helixgateway.Response, error) {
+	if key, ok := askingKey(body); ok {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.asks = append(g.asks, key)
+		return helixgateway.Response{StatusCode: cmp.Or(g.askStatus, 200), ContentType: "application/json",
+			Body: []byte(`{"items":[` + g.reviews[key] + `]}`)}, nil
+	}
 	g.store.record("write")
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -759,6 +1063,30 @@ func (g *gateway) Query(_ context.Context, _, tenantID string, _ []byte, extra h
 		return answer, nil
 	}
 	return helixgateway.Response{StatusCode: 200, ContentType: "application/json", Body: []byte(`{}`)}, nil
+}
+
+// askingKey is "load/type/name" of a read of a load's reviews of a name, as
+// ontologyagent.AskingQuery writes one.
+func askingKey(body []byte) (string, bool) {
+	var q struct {
+		RequestType string `json:"request_type"`
+	}
+	if json.Unmarshal(body, &q) != nil || q.RequestType != "read" {
+		return "", false
+	}
+	var where []string
+	for _, p := range []string{"foundry_load", "type", "norm_name"} {
+		_, rest, ok := strings.Cut(string(body), `{"property":"`+p+`"},"right":{"constant":{"string":`)
+		if !ok {
+			return "", false
+		}
+		var value string
+		if err := json.NewDecoder(strings.NewReader(rest)).Decode(&value); err != nil {
+			return "", false
+		}
+		where = append(where, value)
+	}
+	return strings.Join(where, "/"), true
 }
 
 type harness struct {
@@ -813,6 +1141,7 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Foundry.Sync.DataBucket = "foundry-data"
+	cfg.Foundry.Heal.Enabled, cfg.Foundry.Heal.AddInPlace = true, true
 	cfg.Foundry.Graph.Agent.WorkDir = t.TempDir()
 	cfg.Foundry.AI.Default = config.AIDefault{Provider: "anthropic", APIKey: houseKey, Models: config.AIModels{
 		Draft: "claude-opus-5-5", Ask: "claude-sonnet-5-5", Extract: "claude-haiku-5-5", Verify: "claude-sonnet-5-5",
@@ -991,7 +1320,7 @@ func TestLoad(t *testing.T) {
 		if b := h.store.extractions["doc-b"]; b.Status != model.FoundryExtractionDuplicate || *b.DuplicateOf != "doc-a" {
 			t.Fatalf("doc-b = %+v", b)
 		}
-		if c := h.store.extractions["doc-c"]; c.Status != model.FoundryExtractionFailed || c.Error.Code != model.FoundryExtractionModel || !c.Error.Retryable {
+		if c := h.store.extractions["doc-c"]; c.Status != model.FoundryExtractionFailed || c.Error.Code != model.FoundryExtractionStore || !c.Error.Retryable {
 			t.Fatalf("doc-c = %+v", c)
 		}
 		if !h.store.kept["doc-d"] || h.store.kept["doc-a"] {
@@ -1049,6 +1378,44 @@ func TestLoad(t *testing.T) {
 		}
 		if got := extract.Documents[1].Artifacts; got == nil || len(got) != 0 {
 			t.Fatalf("a document without artifacts sends [] = %v", got)
+		}
+	})
+
+	// A sample document, known by its bytes' SHA-256, also goes with the
+	// extraction shipped with the sample, after its own saved work; any other
+	// document goes with its own alone.
+	t.Run("replays a sample document's shipped extraction", func(t *testing.T) {
+		h := newHarness(t)
+		sum, shipped := sampleDocument(t)
+		h.store.pending[0].SHA256, h.store.pending[1].SHA256 = sum, strings.Repeat("0", 64)
+		h.bucket.put("ws/ws-1/documents/doc-a/extractions/key_a.json.gz", []byte(`{"saved":true}`))
+		var staged []byte
+		h.agent.extract = func(req string, stream agentv1.Agent_ExtractServer) error {
+			staged, _ = os.ReadFile(filepath.Join(h.workDir, "jobs/job-2/artifacts/doc-a/sample.shipped.json"))
+			return extractAll(req, stream)
+		}
+		counted := func() float64 {
+			return testutil.ToFloat64(sampleDocuments.WithLabelValues("true")) + testutil.ToFloat64(sampleDocuments.WithLabelValues("false"))
+		}
+		before := counted()
+		outcome := h.run(t, extractJob())
+		if got := counted() - before; got != 1 {
+			t.Fatalf("%v sample documents counted, want doc-a alone", got)
+		}
+		_, extracts := h.agent.calls()
+		if outcome.Status != model.FoundryGraphJobSucceeded || len(extracts) != 1 {
+			t.Fatalf("outcome = %+v after %d extracts", outcome, len(extracts))
+		}
+		extract := decodeExtract(t, extracts[0])
+		want := []string{"jobs/job-2/artifacts/doc-a/key_a.json", "jobs/job-2/artifacts/doc-a/sample.shipped.json"}
+		if !slices.Equal(extract.Documents[0].Artifacts, want) {
+			t.Fatalf("artifacts = %v, want %v", extract.Documents[0].Artifacts, want)
+		}
+		if !bytes.Equal(staged, shipped) {
+			t.Fatalf("the agent found %d bytes, not the %d shipped", len(staged), len(shipped))
+		}
+		if got := extract.Documents[1].Artifacts; len(got) != 0 {
+			t.Fatalf("a document that isn't the sample's sends %v", got)
 		}
 	})
 
@@ -1265,13 +1632,33 @@ func TestLoad(t *testing.T) {
 
 	// gRPC would refuse a request past the agent's message limit as it
 	// refuses a full agent, which is retried; no retry sends less.
+	// Past it even with no document (what every Extract carries: the
+	// version, its value decisions), as no smaller Extract sends less.
 	t.Run("fails for good a request past the agent's message limit", func(t *testing.T) {
 		h := newHarness(t)
-		h.task.runner.maxRequestBytes = 1000
+		h.task.runner.maxRequestBytes = 10
 		outcome := h.run(t, loadJob())
 		if _, extracts := h.agent.calls(); outcome.Status != model.FoundryGraphJobFailed || outcome.RetryAt != nil ||
 			outcome.Error != "this version reads more documents than one load can send" || len(extracts) != 0 || !outcome.IngestDone {
 			t.Fatalf("outcome = %+v after %d extracts", outcome, len(extracts))
+		}
+	})
+
+	// Past it with all the documents, within it with fewer: they go in halves.
+	t.Run("splits a request past the agent's message limit", func(t *testing.T) {
+		h := newHarness(t)
+		h.task.runner.maxRequestBytes = 1000
+		outcome := h.run(t, loadJob())
+		_, extracts := h.agent.calls()
+		sent := 0
+		for _, c := range extracts {
+			if len(c) > 1000 {
+				t.Fatalf("a request of %d bytes", len(c))
+			}
+			sent += len(decodeExtract(t, c).Documents)
+		}
+		if outcome.Status != model.FoundryGraphJobSucceeded || len(extracts) < 2 || sent != 4 {
+			t.Fatalf("outcome = %+v after %d extracts of %d documents", outcome, len(extracts), sent)
 		}
 	})
 
@@ -1327,6 +1714,30 @@ func TestLoad(t *testing.T) {
 		}
 	})
 
+	// A WebVTT transcript goes to the agent as plain text, its turns a line
+	// each (transcript.Text), never its cues: the sections and marks it
+	// returns fall on that text, which the load stores.
+	t.Run("sends a WebVTT transcript as plain text, a line per turn", func(t *testing.T) {
+		h := newHarness(t)
+		h.store.pending[1].MediaType = model.FoundryMediaVTT
+		h.bucket.objects[document.Key("ws-1", "doc-b")] = []byte("WEBVTT\n\n1\n00:00:03.120 --> 00:00:05.200\n<v Ada Lovelace>Acme renews.</v>\n\n" +
+			"2\n00:00:05.200 --> 00:00:07.000\n<v Ada Lovelace>For three years.</v>\n")
+		var staged []byte
+		h.agent.extract = func(req string, stream agentv1.Agent_ExtractServer) error {
+			staged, _ = os.ReadFile(filepath.Join(h.workDir, "jobs/job-1/docs/doc-b.txt"))
+			return extractAll(req, stream)
+		}
+		h.run(t, loadJob())
+		_, extracts := h.agent.calls()
+		extract := decodeExtract(t, extracts[0])
+		if b := extract.Documents[1]; b.DocID != "doc-b" || b.MediaType != ontologyagent.MediaPlainText || b.Path != "jobs/job-1/docs/doc-b.txt" {
+			t.Fatalf("document = %+v", b)
+		}
+		if want := "[00:00:03] Ada Lovelace: Acme renews. For three years.\n"; string(staged) != want {
+			t.Fatalf("staged %q, want %q", staged, want)
+		}
+	})
+
 	// A PDF goes to the agent as the text its read stored, as plain text:
 	// its pages split by form feeds, never its original's bytes. The URI
 	// still names the original.
@@ -1352,6 +1763,44 @@ func TestLoad(t *testing.T) {
 		if b.DocID != "doc-b" || b.MediaType != ontologyagent.MediaPlainText || b.Path != "jobs/job-1/docs/doc-b.txt" ||
 			b.URI != "s3://foundry-data/ws/ws-1/documents/doc-b/original" || string(staged) != text {
 			t.Fatalf("document = %+v, staged %q", b, staged)
+		}
+	})
+
+	// A connector's PDF (Google Drive's) is staged as an upload's is: from
+	// the text its read stored (TextKey), not its original; one whose read
+	// failed is recorded with the read's code.
+	t.Run("stages a connector's read PDF from its text, and records a failed one", func(t *testing.T) {
+		h := newHarness(t)
+		at := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+		key := document.TextKey("ws-1", "doc-b", model.FoundryFileReadStandard, strings.Repeat("b", 64))
+		for i, read := range []*model.FoundryFileRead{
+			{Status: model.FoundryFileReadSucceeded, ArtifactKey: &key},
+			{Status: model.FoundryFileReadFailed, Error: &model.FoundryFileReadError{Code: model.FoundryFileReadUnsupported, Message: "Scanned PDF: no text to read"}},
+		} {
+			d := h.store.pending[i+1]
+			d.MediaType, d.Read = model.FoundryMediaPDF, read
+			d.Source = &model.FoundryDocumentSource{ExternalID: "drive-" + d.ID, Version: "1|v", At: at}
+		}
+		h.bucket.objects[document.Key("ws-1", "doc-b")] = []byte("%PDF-1.7 \xff the original")
+		h.bucket.objects[key] = []byte("Globex renews in March\n")
+		var staged []byte
+		h.agent.extract = func(req string, stream agentv1.Agent_ExtractServer) error {
+			staged, _ = os.ReadFile(filepath.Join(h.workDir, "jobs/job-1/docs/doc-b.txt"))
+			return extractAll(req, stream)
+		}
+		if outcome := h.run(t, loadJob()); outcome.Status != model.FoundryGraphJobSucceeded {
+			t.Fatalf("outcome = %+v", outcome)
+		}
+		_, extracts := h.agent.calls()
+		extract := decodeExtract(t, extracts[0])
+		sent := slices.IndexFunc(extract.Documents, func(d ontologyagent.ExtractDocument) bool { return d.DocID == "doc-b" })
+		if sent < 0 || extract.Documents[sent].MediaType != ontologyagent.MediaPlainText || string(staged) != "Globex renews in March\n" {
+			t.Fatalf("documents = %+v, staged %q", extract.Documents, staged)
+		}
+		scanned := h.store.pending[2].ID
+		if got := h.store.extractions[scanned]; got == nil || got.Status != model.FoundryExtractionFailed ||
+			*got.Error != (model.FoundryExtractionError{Code: model.FoundryExtractionErrorCode(model.FoundryFileReadUnsupported), Retryable: false}) {
+			t.Fatalf("%s recorded %+v", scanned, got)
 		}
 	})
 
@@ -1494,6 +1943,15 @@ func TestLoadOutcomes(t *testing.T) {
 		"an extract into a load of another version": {func(h *harness) {
 			h.agent.extract = extractResult(`{"status":"load_mismatch","stored_version":"foundry-v2"}`)
 		}, failed, "foundry-v2"},
+		// A move in place whose marker went first: put right, and retried there.
+		"a load moved in place": {func(h *harness) {
+			h.store.reconciles = map[string]bool{"foundry-v2": true}
+			h.agent.ingest = ingestResult(`{"status":"load_mismatch","stored_version":"foundry-v2"}`)
+		}, retried, "moved to foundry-v2 in place"},
+		"an extract into a load moved in place": {func(h *harness) {
+			h.store.reconciles = map[string]bool{"foundry-v2": true}
+			h.agent.extract = extractResult(`{"status":"load_mismatch","stored_version":"foundry-v2"}`)
+		}, retried, "moved to foundry-v2 in place"},
 		"an extract into a load the database lacks": {func(h *harness) {
 			h.agent.extract = extractResult(`{"status":"load_unknown"}`)
 		}, failed, "does not hold this load"},
@@ -1511,6 +1969,8 @@ func TestLoadOutcomes(t *testing.T) {
 		"a refused request":        {func(h *harness) { h.agent.ingest = refuseIngest(codes.InvalidArgument) }, failed, "refused"},
 		"an agent that can't load": {func(h *harness) { h.agent.ingest = refuseIngest(codes.Unimplemented) }, failed, ontologyagent.ContractVersion},
 		"a full agent":             {func(h *harness) { h.agent.ingest = refuseIngest(codes.ResourceExhausted) }, retried, "unavailable"},
+		"an agent's internal error": {func(h *harness) { h.agent.ingest = refuseIngest(codes.Internal) }, retried,
+			"the ontology agent failed to load the tables on this input; Helix will retry once"},
 		"models the agent can't run": {func(h *harness) {
 			h.agent.extract = func(string, agentv1.Agent_ExtractServer) error {
 				return status.Error(codes.FailedPrecondition, "this server extracts no documents")
@@ -1648,6 +2108,82 @@ func TestLoadOutcomes(t *testing.T) {
 		}
 	})
 
+	// The agent's internal error is its bug on this input: whichever call
+	// ends with it, the job is retried once, whatever max_attempts says, and
+	// then fails; the code and description are logged as an error, never
+	// stored for the customer.
+	t.Run("retries the agent's internal error once", func(t *testing.T) {
+		const description = "the call failed: a panic at crates/x.rs:1:2: boom"
+		panicked := status.Error(codes.Internal, description)
+		for name, tc := range map[string]struct {
+			job   func() *model.FoundryGraphJob
+			setup func(*testing.T, *harness)
+			what  string
+		}{
+			"ingest": {loadJob, func(_ *testing.T, h *harness) {
+				h.agent.ingest = func(string, agentv1.Agent_IngestServer) error { return panicked }
+			}, "load the tables"},
+			"extract": {extractJob, func(_ *testing.T, h *harness) {
+				h.agent.extract = func(string, agentv1.Agent_ExtractServer) error { return panicked }
+			}, "extract the documents"},
+			"delete load": {deleteJob, func(_ *testing.T, h *harness) {
+				h.agent.deleteLoad = func(string, agentv1.Agent_DeleteLoadServer) error { return panicked }
+			}, "delete a load"},
+			// People enrichment's Clues fails the load's attempt as Ingest would.
+			"clues": {loadJob, func(t *testing.T, h *harness) {
+				enrichingVersion(t, h)
+				h.agent.clues = func(string, agentv1.Agent_CluesServer) error { return panicked }
+			}, "read the people to look up"},
+		} {
+			says := "the ontology agent failed to " + tc.what + " on this input; Helix will retry once"
+			for _, step := range []struct {
+				attempt, maxAttempts int
+				retried              bool
+				says                 string
+			}{
+				{1, 5, true, says},
+				{2, 5, false, says + " (gave up after 2 attempts)"},
+				{1, 1, false, says + " (gave up after 1 attempts)"},
+				// The cap counts every attempt: an internal error after attempts that failed otherwise fails at once.
+				{3, 5, false, says + " (gave up after 3 attempts)"},
+			} {
+				h := newHarness(t)
+				tc.setup(t, h)
+				h.task.cfg.MaxAttempts = step.maxAttempts
+				job := tc.job()
+				job.Attempts = step.attempt
+				outcome, logged, _ := h.runLogged(t, job)
+				if outcome.Error != step.says || (outcome.RetryAt != nil) != step.retried ||
+					(outcome.Status == model.FoundryGraphJobFailed) == step.retried || outcome.Uncounted ||
+					strings.Contains(outcome.Error, description) || strings.Contains(outcome.Error, "panic") {
+					t.Fatalf("%s, attempt %d of %d: outcome = %+v", name, step.attempt, step.maxAttempts, outcome)
+				}
+				if !strings.Contains(logged, `"level":"ERROR","msg":"graph job attempt failed"`) ||
+					!strings.Contains(logged, `"code":"Internal","description":"`+description+`"`) {
+					t.Fatalf("%s, attempt %d of %d: logged %s", name, step.attempt, step.maxAttempts, logged)
+				}
+			}
+		}
+
+		// An unavailable agent is still retried past the cap, and warned of.
+		h := newHarness(t)
+		h.agent.ingest = refuseIngest(codes.Unavailable)
+		job := loadJob()
+		job.Attempts = 3
+		outcome, logged, _ := h.runLogged(t, job)
+		if outcome.RetryAt == nil || outcome.Error != "the ontology agent is unavailable; Helix will retry" ||
+			!strings.Contains(logged, `"level":"WARN","msg":"graph job attempt failed"`) || strings.Contains(logged, `"level":"ERROR","msg":"graph job attempt failed"`) {
+			t.Fatalf("outcome = %+v, logged %s", outcome, logged)
+		}
+
+		// A stopping worker's attempt is given back, internal error or not.
+		job.Attempts = 2
+		if outcome := h.task.outcome(context.Background(), job, &attempt{}, callFailure("load the tables", panicked), true); outcome.RetryAt == nil ||
+			!outcome.Uncounted || outcome.Error != "the ontology agent failed to load the tables on this input; Helix will retry once" {
+			t.Fatalf("outcome = %+v, want an uncounted retry", outcome)
+		}
+	})
+
 	// An ended job may queue what follows it: the worker names the jobs,
 	// bounds an extract by this month's budget and says how many loads stay.
 	t.Run("hands an ended job's next jobs their ids, the month's budget and the loads kept", func(t *testing.T) {
@@ -1661,20 +2197,139 @@ func TestLoadOutcomes(t *testing.T) {
 	})
 
 	// An index still building over the database's data is no fault of the
-	// job's: it waits the backoff's floor and keeps its attempts, even its last.
-	t.Run("retries an index still building without counting the attempt", func(t *testing.T) {
+	// job's: it waits the backoff's floor and keeps its attempts, even its last,
+	// until indexWait after an attempt first found one, when it fails: a build
+	// that never finishes would retry it forever. How long the job ran before
+	// doesn't count, and a stopping worker's attempt is given back with the
+	// streak kept.
+	t.Run("retries an index still building without counting the attempt, until indexWait after it was first found", func(t *testing.T) {
 		for name, setup := range map[string]func(*harness){
 			"ingest":  func(h *harness) { h.agent.ingest = ingestResult(`{"status":"indexes_pending","label":"Customer"}`) },
 			"extract": func(h *harness) { h.agent.extract = extractResult(`{"status":"indexes_pending","label":"Customer"}`) },
 		} {
+			for _, tc := range []struct {
+				when string
+				// pending is how long before now an attempt first found an
+				// index building; 0 none has.
+				pending  time.Duration
+				stopping bool
+				fails    bool
+			}{
+				{"first found now", 0, false, false},
+				{"found a minute ago", time.Minute, false, false},
+				{"found indexWait ago", indexWait, false, false},
+				{"found past indexWait", indexWait + time.Second, false, true},
+				{"stopping, found past indexWait", indexWait + time.Second, true, false},
+			} {
+				h := newHarness(t)
+				setup(h)
+				job := loadJob()
+				job.Attempts = h.task.cfg.MaxAttempts
+				// The job began long before: only the streak counts.
+				began := h.task.now().Add(-3 * indexWait)
+				job.StartedAt = &began
+				since := h.task.now().Add(-tc.pending)
+				if tc.pending > 0 {
+					job.IndexesPendingSince = &since
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				if tc.stopping {
+					cancel()
+				}
+				h.task.process(ctx, job)
+				cancel()
+				if len(h.store.finished) != 1 {
+					t.Fatalf("%s, %s: finished = %+v, want one outcome", name, tc.when, h.store.finished)
+				}
+				outcome := h.store.finished[0]
+				if tc.fails {
+					if outcome.Status != model.FoundryGraphJobFailed || outcome.RetryAt != nil || outcome.Uncounted ||
+						outcome.IndexesPendingSince != nil ||
+						outcome.Error != "the database's indexes were still building 2 hours after Helix first found them building; start a new load" {
+						t.Fatalf("%s, %s: outcome = %+v, want a failure", name, tc.when, outcome)
+					}
+					continue
+				}
+				if want := h.task.now().Add(h.task.cfg.RetryBackoff); outcome.RetryAt == nil || !outcome.RetryAt.Equal(want) || !outcome.Uncounted ||
+					outcome.Error != "the database is still indexing its data; Helix will retry" {
+					t.Fatalf("%s, %s: outcome = %+v, want an uncounted retry at %v", name, tc.when, outcome, want)
+				}
+				if outcome.IndexesPendingSince == nil || !outcome.IndexesPendingSince.Equal(since) {
+					t.Fatalf("%s, %s: indexes pending since %v, want %v", name, tc.when, outcome.IndexesPendingSince, since)
+				}
+			}
+		}
+	})
+
+	// Any other outcome ends the streak: a later index still building starts
+	// a new one.
+	t.Run("clears the index streak on any other outcome", func(t *testing.T) {
+		for name, setup := range map[string]func(*harness){
+			"a counted retry": func(h *harness) { h.agent.extract = extractResult(`{"status":"store_failed","error":"no"}`) },
+			"a success":       func(*harness) {},
+		} {
 			h := newHarness(t)
 			setup(h)
 			job := loadJob()
-			job.Attempts = h.task.cfg.MaxAttempts
+			since := h.task.now().Add(-time.Hour)
+			job.IndexesPendingSince = &since
 			outcome := h.run(t, job)
-			if want := h.task.now().Add(h.task.cfg.RetryBackoff); outcome.RetryAt == nil || !outcome.RetryAt.Equal(want) || !outcome.Uncounted ||
-				!strings.Contains(outcome.Error, "indexing") {
-				t.Fatalf("%s: outcome = %+v, want an uncounted retry at %v", name, outcome, want)
+			if outcome.IndexesPendingSince != nil {
+				t.Fatalf("%s: indexes pending since %v, want it cleared", name, outcome.IndexesPendingSince)
+			}
+		}
+	})
+
+	// A new database's gateway turns every query away until it takes the
+	// database on. An attempt it turned away before any of its queries reached
+	// the database left no write to settle: within the database's first
+	// minutes it is tried again in seconds, and given back, even its last.
+	// Past them, or once a write may have landed, it backs off as any failure
+	// does.
+	t.Run("retries soon a new database still starting that nothing reached", func(t *testing.T) {
+		// The proxy sends each refused write again for a third of the Helix
+		// timeout (1 s here), then relays the refusal: the gateway refuses
+		// every resend.
+		refusing := slices.Repeat([]helixgateway.Response{{StatusCode: 503, ContentType: "application/json",
+			Body: []byte(`{"error":"rate_limit_unavailable","msg":"tenant rate limit is unavailable"}`)}}, 20)
+		ran := helixgateway.Response{StatusCode: 200, ContentType: "application/json", Body: []byte(`{}`)}
+		// writing sends the agent's writes through the proxy, and ends the
+		// Ingest as the agent does once the database refuses one.
+		writing := func(writes int) func(string, agentv1.Agent_IngestServer) error {
+			return func(req string, stream agentv1.Agent_IngestServer) error {
+				for range writes {
+					if err := writeThroughProxy(req); err != nil {
+						return ingestEvents(stream, nil, `{"status":"store_failed","error":"`+err.Error()+`"}`)
+					}
+				}
+				return ingestDone(req, stream)
+			}
+		}
+		for name, tc := range map[string]struct {
+			age     time.Duration
+			writes  int
+			answers []helixgateway.Response
+			soon    bool
+		}{
+			"a new database that took nothing":  {time.Minute, 1, refusing, true},
+			"a database past its first minutes": {startingWindow, 1, refusing, false},
+			"a new database a write reached":    {time.Minute, 2, append([]helixgateway.Response{ran}, refusing...), false},
+		} {
+			h := newHarness(t)
+			h.store.ontology.CreatedAt = h.task.now().Add(-tc.age)
+			h.task.runner.cfg.Foundry.Graph.HelixTimeoutSecs = 1
+			h.gateway.answers = tc.answers
+			h.agent.ingest = writing(tc.writes)
+			job := loadJob()
+			job.Attempts = h.task.cfg.MaxAttempts - 1
+			outcome := h.run(t, job)
+			want, uncounted := h.task.now().Add(h.task.cfg.RetryBackoff<<(job.Attempts-1)), false
+			if tc.soon {
+				want, uncounted = h.task.now().Add(startingRetry), true
+			}
+			if outcome.RetryAt == nil || !outcome.RetryAt.Equal(want) || outcome.Uncounted != uncounted ||
+				outcome.Error != "the database refused a write; Helix will retry" {
+				t.Fatalf("%s: outcome = %+v, want a retry at %v, uncounted %v", name, outcome, want, uncounted)
 			}
 		}
 	})
@@ -2144,8 +2799,9 @@ func TestSetAllowance(t *testing.T) {
 				job.Spend.USDMicros = tc.jobSpent
 				outcome := h.run(t, job)
 				requests := h.extractRequests(t)
+				// A budget, not the model, stopped it: it waits for a person.
 				if outcome.Status != model.FoundryGraphJobBudgetExhausted || !strings.Contains(outcome.Error, tc.says) || len(requests) != len(tc.maxUSD) ||
-					!slices.Equal(outcome.HeldSets, tc.held) {
+					!slices.Equal(outcome.HeldSets, tc.held) || outcome.ModelUnread {
 					t.Fatalf("outcome = %+v after %d Extracts", outcome, len(requests))
 				}
 				for i, r := range requests {
@@ -3016,12 +3672,19 @@ func TestExtractReviewDecisions(t *testing.T) {
 	stale := resolve("8", "doc-a")
 	stale.NormName, stale.EntityKey = ptr("stale variant"), ptr("s42|i7")
 	h.store.decisions = append(h.store.decisions, stale)
+	// No load's list holds a rejection; one that did, as a load an older
+	// binary made, is never sent: the engine knows no such decision.
+	rejected := approval("9", "doc-a", hashA)
+	rejected.Kind = model.FoundryReviewReject
+	h.store.decisions = append(h.store.decisions, rejected)
+	// doc-a writes the name its alias carries (contract 4.23.0).
+	h.bucket.objects[document.Key("ws-1", "doc-a")] = []byte("# doc-a\nVariant signed.")
 	outcome := h.run(t, extractJob())
 	if outcome.Status != model.FoundryGraphJobSucceeded {
 		t.Fatalf("%+v", outcome)
 	}
 	c := h.store.extractions["doc-a"].Counts
-	if c.ResolvedUser != 7 || c.ResolvedAdjudicated != 8 || c.ResolvedIdentifier != 9 || c.Attributes != 4 || c.AttributeReviews != 3 || c.PropConflicts != 2 || c.IdentifiersUnverified != 5 || c.AttributesOverEntries != 6 {
+	if c.ResolvedUser != 7 || c.ResolvedAdjudicated != 8 || c.ResolvedIdentifier != 9 || c.ResolvedCarried != 4 || c.Attributes != 4 || c.AttributeReviews != 3 || c.PropConflicts != 2 || c.IdentifiersUnverified != 5 || c.AttributesOverEntries != 6 {
 		t.Fatalf("counts lost: %+v", c)
 	}
 
@@ -3033,26 +3696,33 @@ func TestExtractReviewDecisions(t *testing.T) {
 		t.Fatalf("%d calls", len(calls))
 	}
 	req := decodeExtract(t, calls[0])
-	if len(req.Decisions) != 4 {
+	if len(req.Decisions) != 5 {
 		t.Fatalf("%+v", req.Decisions)
 	}
 	if req.Decisions[0].DocID != "doc-a" || req.Decisions[1].Kind != model.FoundryReviewProp || req.Decisions[2].EntityKey != nil || req.Decisions[2].DocID != "doc-b" ||
 		*req.Decisions[3].EntityKey != "s42|i7" {
 		t.Fatalf("%+v", req.Decisions)
 	}
+	// The name doc-a and other-doc linked to customer 1 is one alias, under
+	// the first decided's id (4.22.0); the stale key and the removed type
+	// carry none, and nor does "not in data".
+	if alias := req.Decisions[4]; alias.Kind != ontologyagent.AliasDecision || alias.Type != "Customer" || alias.NormName != "variant" ||
+		*alias.EntityKey != "customer 1" || alias.DecisionID != "1" || alias.DocID != "" {
+		t.Fatalf("alias %+v", alias)
+	}
 	// Each names itself by its id and when it was settled, in UTC, so the
 	// load tells when a value it overwrites was decided.
 	for i, want := range []struct{ id, at string }{
 		{"1", `"2026-10-17T08:02:03.456789Z"`}, {"3", `"2026-10-17T08:03:03.456789Z"`},
-		{"4", `"2026-10-17T08:02:03.456789Z"`}, {"8", `"2026-10-17T08:02:03.456789Z"`},
+		{"4", `"2026-10-17T08:02:03.456789Z"`}, {"8", `"2026-10-17T08:02:03.456789Z"`}, {"1", `"2026-10-17T08:02:03.456789Z"`},
 	} {
 		at, _ := json.Marshal(req.Decisions[i].DecidedAt)
 		if req.Decisions[i].DecisionID != want.id || string(at) != want.at || !strings.Contains(calls[0], `"decided_at":`+want.at) {
 			t.Fatalf("decision %d = %s at %s, want %s at %s", i, req.Decisions[i].DecisionID, at, want.id, want.at)
 		}
 	}
-	if strings.Contains(calls[0], `"decided_by_user_id"`) || strings.Contains(calls[0], "other-doc") {
-		t.Fatal("audit or other-document data sent")
+	if strings.Contains(calls[0], `"decided_by_user_id"`) || strings.Contains(calls[0], "other-doc") || strings.Contains(calls[0], `"reject"`) {
+		t.Fatal("audit, other-document data or a rejection sent")
 	}
 }
 
@@ -3061,6 +3731,65 @@ func TestExtractReviewDecisions(t *testing.T) {
 // left out and the rest go. A resolve whose chosen entity the changed key no
 // longer reads goes too: the engine counts it stale and reviews its name
 // again, where left out the name would be matched another way.
+// A release takes its review out of the graph after the commit counted it, so a
+// document's stored counts are what the load holds: one review fewer, one fact
+// more. An already_ingested document's event has zero counts, however many it
+// released, and its stored row stays.
+func TestExtractRecordsWhatAReleaseMoved(t *testing.T) {
+	// released is doc-a's event: its commit counted reviews and facts, and its
+	// releases moved so many reviews, writing the decisions of written.
+	released := func(reviews, facts, moved int, outcome string, written ...string) string {
+		c := strings.Replace(counts, `"reviews":1`, fmt.Sprintf(`"reviews":%d`, reviews), 1)
+		c = strings.Replace(c, `"facts":1`, fmt.Sprintf(`"facts":%d`, facts), 1)
+		c = strings.Replace(c, `"released":0`, fmt.Sprintf(`"released":%d`, moved), 1)
+		var releases []string
+		for _, id := range written {
+			releases = append(releases, `{"decision_id":"`+id+`","outcome":{"kind":"written"}}`)
+		}
+		return `{"event":"document","doc_id":"doc-a","outcome":` + outcome + `,"text_bytes":120,"sections":2,` + c + `,` + noUsage +
+			`,"releases":[` + strings.Join(releases, ",") + `]}`
+	}
+	for name, tc := range map[string]struct {
+		event          string
+		reviews, facts int
+		moved          int
+		kept           bool
+	}{
+		"a review released": {released(2, 3, 1, `{"kind":"ingested"}`, "1"), 1, 4, 1, false},
+		"all of them":       {released(1, 0, 1, `{"kind":"ingested"}`, "1"), 0, 1, 1, false},
+		"none":              {released(2, 3, 0, `{"kind":"ingested"}`), 2, 3, 0, false},
+		"a held document":   {released(0, 0, 1, `{"kind":"already_ingested"}`, "1"), 0, 1, 1, true},
+		// One claim two reviews held is one fact: the reviews leave, and the
+		// facts gain what the decisions wrote.
+		"two reviews of one claim":          {released(3, 2, 2, `{"kind":"ingested"}`, "1"), 1, 3, 2, false},
+		"two reviews, a held document":      {released(0, 0, 2, `{"kind":"already_ingested"}`, "1"), 0, 1, 2, true},
+		"two decisions, three reviews":      {released(4, 0, 3, `{"kind":"ingested"}`, "1", "2"), 1, 2, 3, false},
+		"more released than it reviews":     {released(1, 0, 3, `{"kind":"ingested"}`, "1", "2"), 0, 2, 3, false},
+		"a decision the worker didn't send": {released(2, 3, 1, `{"kind":"ingested"}`, "9"), 1, 3, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.store.decisions = []*model.FoundryReviewDecision{approval("1", "doc-a", hashA), approval("2", "doc-a", hashB)}
+			h.store.decisions[1].ClaimSpan = &model.FoundryClaimSpan{Section: 1, Start: 0, End: 4}
+			h.agent.extract = func(_ string, stream agentv1.Agent_ExtractServer) error {
+				events := []string{extracted[0], tc.event}
+				for _, doc := range []string{"doc-b", "doc-c", "doc-d"} {
+					events = append(events, documentEvent(doc, `{"kind":"out_of_scope"}`, noUsage))
+				}
+				return extractEvents(stream, append(events, `{"event":"extract_finished"}`), `{"status":"done","totals":`+totals+`}`)
+			}
+			if outcome := h.run(t, extractJob()); outcome.Status != model.FoundryGraphJobSucceeded {
+				t.Fatalf("%+v", outcome)
+			}
+			got := h.store.extractions["doc-a"]
+			if got == nil || got.Counts.Reviews != tc.reviews || got.Counts.Facts != tc.facts || got.Released != tc.moved ||
+				h.store.kept["doc-a"] != tc.kept {
+				t.Fatalf("recorded %+v", got)
+			}
+		})
+	}
+}
+
 func TestExtractReviewDecisionsLeftOutOnceStale(t *testing.T) {
 	h := newHarness(t)
 	ptr := func(s string) *string { return &s }
@@ -3082,7 +3811,7 @@ func TestExtractReviewDecisionsLeftOutOnceStale(t *testing.T) {
 		prop("3", "sacme", "tier", `3`), &notInData,
 	}
 	toml := "[types.Customer]\nprops = { account = \"string\", tier = \"integer\" }\nkey = [\"account\"]"
-	decisions, err := h.task.runner.decisions(context.Background(), extractJob(), toml, []ontologyagent.ExtractDocument{{DocID: "doc-a"}})
+	decisions, err := h.task.runner.decisions(context.Background(), extractJob(), toml, []ontologyagent.ExtractDocument{{DocID: "doc-a"}}, writing("doc-a", h.store.decisions))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3091,6 +3820,33 @@ func TestExtractReviewDecisionsLeftOutOnceStale(t *testing.T) {
 	want := `[{"kind":"resolve","type":"Customer","doc_id":"doc-a","norm_name":"helio inc","entity_key":"helio","decision_id":"4",` + at + `},` +
 		`{"kind":"prop","type":"Customer","entity_key":"sacme","prop":"tier","value":3,"decision_id":"3",` + at + `},` +
 		`{"kind":"resolve","type":"Customer","doc_id":"doc-a","norm_name":"acme corp","entity_key":null,"decision_id":"5",` + at + `}]`
+	if string(got) != want {
+		t.Fatalf("decisions = %s, want %s", got, want)
+	}
+}
+
+// A release goes with its document, as a resolve does, whichever version the
+// load is of, and names nothing the engine refuses. It says when it was
+// approved to the millisecond, in UTC: from contract 4.14.0 that ranks two
+// approvals of a link that holds one value, and the engine keeps a written
+// one's time to the millisecond.
+func TestExtractReleaseDecisionsGoWithTheirDocument(t *testing.T) {
+	h := newHarness(t)
+	ptr := func(s string) *string { return &s }
+	// As MySQL hands it back: the server's zone, to the microsecond.
+	settled := time.Date(2026, 10, 17, 1, 2, 3, 456789000, time.FixedZone("PDT", -7*3600))
+	key, read := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	release := func(id, doc string) *model.FoundryReviewDecision {
+		return &model.FoundryReviewDecision{ID: id, OntologyID: "ont-1", Kind: model.FoundryReviewRelease,
+			DocID: ptr(doc), ClaimKey: &key, ClaimSpan: &model.FoundryClaimSpan{Section: 1, Start: 2, End: 9}, StatementHash: &read, DecidedByUserID: "user", DecidedAt: settled}
+	}
+	h.store.decisions = []*model.FoundryReviewDecision{release("1", "doc-a"), release("2", "doc-b")}
+	decisions, err := h.task.runner.decisions(context.Background(), extractJob(), "", []ontologyagent.ExtractDocument{{DocID: "doc-a"}}, &attempt{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(decisions)
+	want := `[{"kind":"release","doc_id":"doc-a","claim_key":"` + key + `","section":1,"start":2,"end":9,"statement_hash":"` + read + `","decision_id":"1","decided_at":"2026-10-17T08:02:03.456Z"}]`
 	if string(got) != want {
 		t.Fatalf("decisions = %s, want %s", got, want)
 	}
@@ -3120,38 +3876,91 @@ func TestExtractReviewDecisionsSendStaleResolvesOfAChangedKey(t *testing.T) {
 		resolve("3", "Supplier", "helio inc", "i42"), resolve("4", "Customer", "Helio Inc", "i42"), blankDoc,
 	}
 	toml := "[types.Customer]\nprops = { account = \"string\" }\nkey = [\"account\"]"
-	decisions, err := h.task.runner.decisions(context.Background(), extractJob(), toml, []ontologyagent.ExtractDocument{{DocID: "doc-a"}, {DocID: " "}})
+	decisions, err := h.task.runner.decisions(context.Background(), extractJob(), toml, []ontologyagent.ExtractDocument{{DocID: "doc-a"}, {DocID: " "}}, writing("doc-a", h.store.decisions))
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, _ := json.Marshal(decisions)
 	const at = `"decided_at":"2026-10-17T08:02:03Z"`
 	want := `[{"kind":"resolve","type":"Customer","doc_id":"doc-a","norm_name":"helio inc","entity_key":"i42","decision_id":"1",` + at + `},` +
-		`{"kind":"resolve","type":"Customer","doc_id":"doc-a","norm_name":"acme","entity_key":"s42","decision_id":"2",` + at + `}]`
+		`{"kind":"resolve","type":"Customer","doc_id":"doc-a","norm_name":"acme","entity_key":"s42","decision_id":"2",` + at + `},` +
+		// Only the entity the key still reads is carried: the engine would
+		// only count the stale one.
+		`{"kind":"alias","type":"Customer","norm_name":"acme","entity_key":"s42","decision_id":"2",` + at + `}]`
 	if string(got) != want {
 		t.Fatalf("decisions = %s, want %s", got, want)
 	}
 }
 
-func TestExtractReviewDecisionCap(t *testing.T) {
-	for _, n := range []int{10000, 10001} {
-		t.Run(fmt.Sprint(n), func(t *testing.T) {
-			h := newHarness(t)
-			ptr := func(s string) *string { return &s }
-			for i := 0; i < n; i++ {
-				h.store.decisions = append(h.store.decisions, &model.FoundryReviewDecision{ID: fmt.Sprintf("%026d", i+1), OntologyID: "ont-1", Kind: model.FoundryReviewProp, Type: "Customer", EntityKey: ptr(fmt.Sprint(i)), Prop: ptr("name"), Value: json.RawMessage(`null`), DecidedByUserID: "user",
-					DecidedAt: time.Date(2026, 10, 17, 8, 2, 3, 0, time.UTC)})
+// The engine takes at most 10,000 decisions of each kind in one Extract, and
+// 50,000 in all (4.22.0): five kinds at their cap go together, and one more
+// of any kind is past what an Extract takes, too large to send rather than
+// drop a choice (sendSplit then sends fewer documents). The release and
+// withdraw kinds share no cap, nor do a document's resolves and the aliases
+// it writes.
+func TestExtractReviewDecisionCaps(t *testing.T) {
+	const toml = "[types.Customer]\nprops = { name = \"string\" }"
+	settled := time.Date(2026, 10, 17, 8, 2, 3, 0, time.UTC)
+	ptr := func(s string) *string { return &s }
+	key, read := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	// full holds n decisions of each kind: values, doc-a's own names (not in
+	// data, so none carries), names other documents linked to an entity
+	// (aliases), and doc-a's approvals and take-backs.
+	full := func(n map[model.FoundryReviewDecisionKind]int) []*model.FoundryReviewDecision {
+		var out []*model.FoundryReviewDecision
+		id := 0
+		next := func() string { id++; return fmt.Sprintf("%026d", id) }
+		for i := range n[model.FoundryReviewProp] {
+			out = append(out, &model.FoundryReviewDecision{ID: next(), OntologyID: "ont-1", Kind: model.FoundryReviewProp, Type: "Customer",
+				EntityKey: ptr(fmt.Sprint("customer ", i)), Prop: ptr("name"), Value: json.RawMessage(`null`), DecidedByUserID: "user", DecidedAt: settled})
+		}
+		for i := range n[model.FoundryReviewResolve] {
+			out = append(out, &model.FoundryReviewDecision{ID: next(), OntologyID: "ont-1", Kind: model.FoundryReviewResolve, Type: "Customer",
+				DocID: ptr("doc-a"), NormName: ptr(fmt.Sprint("own ", i)), DecidedByUserID: "user", DecidedAt: settled})
+		}
+		for i := range n[ontologyagent.AliasDecision] {
+			out = append(out, &model.FoundryReviewDecision{ID: next(), OntologyID: "ont-1", Kind: model.FoundryReviewResolve, Type: "Customer",
+				DocID: ptr("doc-z"), NormName: ptr(fmt.Sprint("carried ", i)), EntityKey: ptr("acme"), DecidedByUserID: "user", DecidedAt: settled})
+		}
+		for _, kind := range []model.FoundryReviewDecisionKind{model.FoundryReviewRelease, model.FoundryReviewWithdraw} {
+			for i := range n[kind] {
+				out = append(out, &model.FoundryReviewDecision{ID: next(), OntologyID: "ont-1", Kind: kind, DocID: ptr("doc-a"), ClaimKey: &key,
+					ClaimSpan: &model.FoundryClaimSpan{Section: uint32(i), Start: 2, End: 9}, StatementHash: &read, DecidedByUserID: "user", DecidedAt: settled})
 			}
-			decisions, err := h.task.runner.decisions(context.Background(), loadJob(), "[types.Customer]\nprops = { name = \"string\" }", []ontologyagent.ExtractDocument{{DocID: "doc-a"}})
-			if n == 10000 {
-				if err != nil || len(decisions) != n {
-					t.Fatalf("%d %v", len(decisions), err)
-				}
-			} else {
-				var f *failure
-				if !errors.As(err, &f) || !f.Permanent || decisions != nil {
-					t.Fatalf("%v", err)
-				}
+		}
+		return out
+	}
+	kinds := []model.FoundryReviewDecisionKind{model.FoundryReviewProp, model.FoundryReviewResolve, ontologyagent.AliasDecision,
+		model.FoundryReviewRelease, model.FoundryReviewWithdraw}
+	atCap := map[model.FoundryReviewDecisionKind]int{}
+	for _, kind := range kinds {
+		atCap[kind] = maxKindDecisions
+	}
+	h := newHarness(t)
+	h.store.decisions = full(atCap)
+	decisions, err := h.task.runner.decisions(context.Background(), loadJob(), toml, []ontologyagent.ExtractDocument{{DocID: "doc-a"}}, writing("doc-a", h.store.decisions))
+	if err != nil || len(decisions) != maxExtractDecisions {
+		t.Fatalf("%d decisions, %v", len(decisions), err)
+	}
+	sent := map[model.FoundryReviewDecisionKind]int{}
+	for _, d := range decisions {
+		sent[d.Kind]++
+	}
+	if !maps.Equal(sent, atCap) {
+		t.Fatalf("sent %v", sent)
+	}
+	for _, kind := range kinds {
+		t.Run("one "+string(kind)+" too many", func(t *testing.T) {
+			n := map[model.FoundryReviewDecisionKind]int{kind: maxKindDecisions + 1}
+			if kind != model.FoundryReviewProp {
+				n[model.FoundryReviewProp] = 1
+			}
+			h := newHarness(t)
+			h.store.decisions = full(n)
+			decisions, err := h.task.runner.decisions(context.Background(), loadJob(), toml, []ontologyagent.ExtractDocument{{DocID: "doc-a"}}, writing("doc-a", h.store.decisions))
+			var f *failure
+			if !errors.As(err, &f) || !f.Permanent || !f.TooLarge || decisions != nil || !strings.Contains(f.Message, "of one kind") {
+				t.Fatalf("%v", err)
 			}
 		})
 	}
@@ -3160,13 +3969,13 @@ func TestExtractReviewDecisionCap(t *testing.T) {
 func TestExtractReviewDecisionFailures(t *testing.T) {
 	h := newHarness(t)
 	h.store.decisionErr = errors.New("db unavailable")
-	_, err := h.task.runner.decisions(context.Background(), loadJob(), "[types.Customer]", nil)
+	_, err := h.task.runner.decisions(context.Background(), loadJob(), "[types.Customer]", nil, &attempt{})
 	var f *failure
 	if !errors.As(err, &f) || f.Permanent {
 		t.Fatalf("%v", err)
 	}
 	h.store.decisionErr = nil
-	_, err = h.task.runner.decisions(context.Background(), loadJob(), "[invalid", nil)
+	_, err = h.task.runner.decisions(context.Background(), loadJob(), "[invalid", nil, &attempt{})
 	if !errors.As(err, &f) || !f.Permanent {
 		t.Fatalf("%v", err)
 	}
@@ -3175,7 +3984,7 @@ func TestExtractReviewDecisionFailures(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	h.store.decisions = []*model.FoundryReviewDecision{{ID: "1", OntologyID: "ont-1", Kind: model.FoundryReviewProp, Type: "Customer",
 		EntityKey: ptr("c1"), Prop: ptr("name"), Value: json.RawMessage(`"Chosen"`), DecidedByUserID: "user"}}
-	decisions, err := h.task.runner.decisions(context.Background(), loadJob(), "[types.Customer]\nprops = { name = \"string\" }", []ontologyagent.ExtractDocument{{DocID: "doc-a"}})
+	decisions, err := h.task.runner.decisions(context.Background(), loadJob(), "[types.Customer]\nprops = { name = \"string\" }", []ontologyagent.ExtractDocument{{DocID: "doc-a"}}, &attempt{})
 	if !errors.As(err, &f) || !f.Permanent || decisions != nil {
 		t.Fatalf("%+v, %v", decisions, err)
 	}
@@ -3632,4 +4441,50 @@ func TestGraphJobMetrics(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ListFoundryLoadUnread counts the recorded extractions as the store does:
+// read (extracted or duplicate), failed by the model by class, and the
+// pending documents with no extraction as unrecorded.
+func (s *memStore) ListFoundryLoadUnread(_ context.Context, loadIDs []string) (map[string]model.FoundryLoadUnread, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := model.FoundryLoadUnread{}
+	for _, e := range s.extractions {
+		switch {
+		case e.Status == model.FoundryExtractionExtracted || e.Status == model.FoundryExtractionDuplicate:
+			u.Read++
+		case e.Status == model.FoundryExtractionFailed && e.Error.Code == model.FoundryExtractionModel:
+			if u.Failed == nil {
+				u.Failed = map[string]int{}
+			}
+			u.Failed[e.Error.ModelFailure]++
+		}
+	}
+	for _, d := range s.pending {
+		if _, ok := s.extractions[d.ID]; !ok {
+			u.Unrecorded++
+		}
+	}
+	out := map[string]model.FoundryLoadUnread{}
+	for _, id := range loadIDs {
+		out[id] = u
+	}
+	return out, nil
+}
+
+// sampleDocument is the SHA-256 of a document of the sample's, as uploaded,
+// and the extraction shipped for it.
+func sampleDocument(t *testing.T) (string, []byte) {
+	t.Helper()
+	body, err := fs.ReadFile(sample.Documents, "acme/Pinecrest QBR 2026-09-15.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body)
+	shipped, ok := sample.Extraction(hex.EncodeToString(sum[:]))
+	if !ok {
+		t.Fatal("no extraction is shipped for the sample's document")
+	}
+	return hex.EncodeToString(sum[:]), shipped
 }

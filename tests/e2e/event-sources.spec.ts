@@ -3,10 +3,10 @@ import type { FoundryDocumentSet } from "@/shared/wfe";
 import {
   choose,
   createdOntology,
-  csrfToken,
   dataTree as tree,
   expect,
   mock,
+  postToWfe,
   signIn,
   signInToNewWorkspace,
   startFirstOntology,
@@ -70,18 +70,6 @@ const workspaceId = async (page: Page): Promise<string> =>
   (await (await page.request.get("/papi/v1/workspaces")).json()).workspaces[0]
     .id;
 
-/** A POST to the WFE through the BFF, as the app makes it; its JSON. */
-async function post(page: Page, path: string, data: object) {
-  const res = await page.request.post(`/papi${path}`, {
-    data,
-    headers: {
-      origin: new URL(page.url()).origin,
-      "x-helix-csrf": await csrfToken(page),
-    },
-  });
-  expect(res.status(), await res.text()).toBe(200);
-  return res.json();
-}
 const get = async (page: Page, path: string) =>
   (await page.request.get(`/papi${path}`)).json();
 
@@ -98,7 +86,7 @@ async function apiSource(
   textField?: string,
 ): Promise<string> {
   const id: string = (
-    await post(page, `/v1/workspaces/${ws}/foundry/connectors`, {
+    await postToWfe(page, `/v1/workspaces/${ws}/foundry/connectors`, {
       name,
       config: {
         events: { description: "", ...(textField ? { textField } : {}) },
@@ -150,7 +138,7 @@ async function piecesOf(
  * `source` by extraction alone, and makes it current: its id.
  */
 async function currentFrom(page: Page, source: string): Promise<string> {
-  const { generation } = await post(page, `${O}:generate`, {
+  const { generation } = await postToWfe(page, `${O}:generate`, {
     goal: "Support replies",
     noConnectors: true,
     eventSources: [{ connectorId: source, mode: EXTRACTION }],
@@ -168,7 +156,7 @@ async function currentFrom(page: Page, source: string): Promise<string> {
     )
     .toBe("ONTOLOGY_GENERATION_STATUS_SUCCEEDED");
   const { ontology } = await get(page, O);
-  await post(page, `${O}:set-current`, {
+  await postToWfe(page, `${O}:set-current`, {
     versionId,
     expectedCurrentVersionId: ontology.currentVersionId,
   });
@@ -336,7 +324,7 @@ test("opens the MCP's token link on the onboarding wizard's send panel", async (
   ).toHaveValue(/^hx_ev_/);
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect(dialog).toHaveCount(0);
-  // Over the first ontology's sources step, past Get started.
+  // Over the first ontology's wizard, past Get started.
   await expect(
     tab.getByRole("heading", { level: 1, name: "Your first ontology" }),
   ).toBeVisible();
@@ -440,8 +428,13 @@ test("manages an API source in the Data area: fields, refusals, tokens and delet
   await form.getByRole("button", { name: "Create API source" }).click();
   const source: string = (await (await created).json()).connector.id;
   await form.getByRole("button", { name: "Done" }).click();
+  // The picker says it's made and offers another source or its page.
+  const connected = page.getByRole("dialog", { name: "Connected" });
+  await expect(connected.getByRole("status")).toContainText(
+    "API source created.",
+  );
+  await connected.getByRole("button", { name: "Open Order lines" }).click();
   await expect(page).toHaveURL(new RegExp(`/data/connections/${source}$`));
-  await expect(page.getByText("API source created")).toBeVisible();
   await expect(
     page.getByRole("heading", { level: 1, name: "Order lines" }),
   ).toBeVisible();
@@ -606,18 +599,13 @@ test("shows a member an API source and its tokens without changes", async ({
   await signIn(page);
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   const source = await apiSource(page, "ws_acme", "Order lines", PIECES);
-  const token = await page.request.post(
-    `/papi/v1/workspaces/ws_acme/foundry/connectors/${source}/tokens`,
-    {
-      data: {},
-      headers: {
-        origin: new URL(page.url()).origin,
-        "x-helix-csrf": await csrfToken(page),
-      },
-    },
-  );
-  expect(token.status()).toBe(200);
-  const { prefix } = (await token.json()).token;
+  const { prefix } = (
+    await postToWfe(
+      page,
+      `/v1/workspaces/ws_acme/foundry/connectors/${source}/tokens`,
+      {},
+    )
+  ).token;
 
   await context.clearCookies();
   await signIn(page, "alan@example.com");
@@ -865,7 +853,7 @@ test("pauses an API source once its allowance is spent: its spend line says so, 
   await piecesOf(page, "ws_acme", source, 3);
   const versionId = await currentFrom(page, source);
   // A person's load of it reads the pieces, and is current.
-  const { load } = await post(page, `${O}/loads`, {
+  const { load } = await postToWfe(page, `${O}/loads`, {
     versionId,
     clientToken: crypto.randomUUID(),
   });

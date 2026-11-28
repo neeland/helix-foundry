@@ -5,6 +5,7 @@ import type {
   AskFailure,
   AskResult,
   AskVisual,
+  CannotAnswerKind,
   CitationTarget,
   FoundryQuestion,
   ListQuestionEventsResponse,
@@ -12,11 +13,14 @@ import type {
   OntologyVersion,
   QuestionBudget,
   QuestionStatus,
+  QueryExpr,
+  QueryMeasure,
   QueryOutput,
   QueryWhere,
   VersionOf,
   VisualKind,
 } from "../../../shared/wfe";
+import { cannotAnswerKind } from "../../../shared/foundry-ask";
 import { entityRef, type EntityRef } from "../../../shared/foundry-read";
 import { formatDate, plural } from "../../kit/util";
 import { sentence } from "../../api";
@@ -25,8 +29,17 @@ import { normalizeName } from "../explore/naming";
 import { refKey } from "../explore/rule-breaks";
 import { ENRICHMENT_SOURCE } from "./enrichment-fields";
 import { versionFormat } from "./format";
-import { readAgentBundle, withLoad } from "./model";
+import {
+  MAX_GOAL,
+  agentGraph,
+  byDegree,
+  foundryGraph,
+  readAgentBundle,
+  readFoundry,
+  withLoad,
+} from "./model";
 import { ontologyPaths } from "./paths";
+import { isRecord } from "../../../shared/json";
 
 // The Ask panel's logic: a question's events
 // folded into steps, a typed query as a readable path, an answer's blocks as
@@ -35,8 +48,6 @@ import { ontologyPaths } from "./paths";
 // ask_result.json) without trusting it: model and document text is only
 // ever text, never markup, links or images.
 
-const isObj = (x: unknown): x is Record<string, unknown> =>
-  !!x && typeof x === "object" && !Array.isArray(x);
 const str = (x: unknown) => (typeof x === "string" ? x : undefined);
 const num = (x: unknown) =>
   typeof x === "number" && Number.isFinite(x) ? x : undefined;
@@ -57,12 +68,13 @@ const json = (s: string): unknown => {
  * parseTarget({ row: { source: "src_1", mapping: "m", row_key: "cus_1" } }); // the row
  * parseTarget({ row: { source: "foundry_enrichment", mapping: "m", row_key: "" } }); // a profile, by no key
  * parseTarget({ version: { tx: "01J…", at: "2026-10-03T09:14:07Z", of: { entity: { type: "Customer", id: "cus_1" } } } }); // a past state
+ * parseTarget({ version: { tx: "01J…", at: "2026-10-03T09:14:07Z", of: { entity: { type: "Customer", id: "cus_1" } }, valid: { from: "x" } } }); // the past state, without its valid time
  * parseTarget({ link: "https://example.com" }); // undefined
  */
 export function parseTarget(x: unknown): CitationTarget | undefined {
-  if (!isObj(x)) return undefined;
+  if (!isRecord(x)) return undefined;
   const [kind, v] = Object.entries(x)[0] ?? [];
-  if (Object.keys(x).length !== 1 || !isObj(v)) return undefined;
+  if (Object.keys(x).length !== 1 || !isRecord(v)) return undefined;
   switch (kind) {
     case "entity": {
       const e = entityRef(v);
@@ -119,14 +131,11 @@ export function parseTarget(x: unknown): CitationTarget | undefined {
     case "version": {
       // The tx is opaque: only the engine reads it.
       const tx = str(v.tx),
-        at = str(v.at),
-        of = parseVersionOf(v.of);
-      return tx &&
-        at &&
-        RFC_3339.test(at) &&
-        !Number.isNaN(Date.parse(at)) &&
-        of
-        ? { version: { tx, at, of } }
+        at = v.at,
+        of = parseVersionOf(v.of),
+        valid = parseValid(v.valid);
+      return tx && isTime(at) && of
+        ? { version: { tx, at, of, ...(valid ? { valid } : {}) } }
         : undefined;
     }
     default:
@@ -138,6 +147,44 @@ export function parseTarget(x: unknown): CitationTarget | undefined {
 const RFC_3339 =
   /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
 
+/** A real calendar day, as YYYY-MM-DD. */
+const isDay = (x: unknown): x is string =>
+  typeof x === "string" &&
+  /^\d{4}-\d{2}-\d{2}$/.test(x) &&
+  !Number.isNaN(Date.parse(`${x}T00:00:00Z`)) &&
+  new Date(`${x}T00:00:00Z`).toISOString().startsWith(x);
+
+const isTime = (x: unknown): x is string =>
+  typeof x === "string" && RFC_3339.test(x) && !Number.isNaN(Date.parse(x));
+
+/**
+ * When a cited version's state held (contract 4.7.0's ValidRef), or
+ * undefined when absent or malformed: any malformed part drops all of it,
+ * never the citation, since a `from` without its `to` or its `day` would
+ * misstate when it held. `day` is a source's day with no time of day, whose
+ * `from` is the next midnight UTC.
+ *
+ * @example
+ * parseValid({ from: "2026-03-04T00:00:00Z", day: "2026-03-03" }); // { from: "2026-03-04T00:00:00Z", day: "2026-03-03" }
+ * parseValid({ from: "2026-03-04T00:00:00Z", to: null }); // { from: "2026-03-04T00:00:00Z" }
+ * parseValid({ from: "2026-03-04T00:00:00Z", day: "March 3" }); // undefined
+ */
+export function parseValid(
+  x: unknown,
+): { from: string; to?: string; day?: string } | undefined {
+  if (!isRecord(x)) return undefined;
+  const { from, to, day } = x;
+  if (!isTime(from)) return undefined;
+  if (to != null && !(isTime(to) && Date.parse(to) > Date.parse(from)))
+    return undefined;
+  if (day != null && !isDay(day)) return undefined;
+  return {
+    from,
+    ...(to != null ? { to } : {}),
+    ...(day != null ? { day } : {}),
+  };
+}
+
 /**
  * What a version citation is of, or undefined when it isn't one. An entity
  * and a fact read as their own targets do.
@@ -147,9 +194,9 @@ const RFC_3339 =
  * parseVersionOf({ violation: { constraint: "c", key: "k" } }); // undefined: a record is `record`
  */
 function parseVersionOf(x: unknown): VersionOf | undefined {
-  if (!isObj(x)) return undefined;
+  if (!isRecord(x)) return undefined;
   const [kind, v] = Object.entries(x)[0] ?? [];
-  if (Object.keys(x).length !== 1 || !isObj(v)) return undefined;
+  if (Object.keys(x).length !== 1 || !isRecord(v)) return undefined;
   switch (kind) {
     case "entity":
     case "fact": {
@@ -187,7 +234,7 @@ const wheres = (x: unknown): QueryWhere[] | undefined => {
   if (x === undefined || x === null) return [];
   if (!Array.isArray(x)) return undefined;
   const list = x.map((w) =>
-    isObj(w) && str(w.prop) && OPS.has(w.op as QueryWhere["op"])
+    isRecord(w) && str(w.prop) && OPS.has(w.op as QueryWhere["op"])
       ? ({ prop: w.prop, op: w.op, value: w.value } as QueryWhere)
       : undefined,
   );
@@ -199,16 +246,17 @@ const position = (x: unknown) => {
 };
 
 /**
- * A typed ontology query (the `query` tool's input), or undefined when the
+ * A typed ontology query (the `query` tool's `query`), or undefined when the
  * shape isn't one: the page then shows its JSON only.
  */
 export function parseQuery(x: unknown): OntologyQuery | undefined {
-  if (!isObj(x) || !isObj(x.start) || !str(x.start.type)) return undefined;
+  if (!isRecord(x) || !isRecord(x.start) || !str(x.start.type))
+    return undefined;
   const startWhere = wheres(x.start.where);
   const steps = Array.isArray(x.steps ?? [])
     ? ((x.steps ?? []) as unknown[]).map((s) => {
-        const where = isObj(s) ? wheres(s.where) : undefined;
-        return isObj(s) &&
+        const where = isRecord(s) ? wheres(s.where) : undefined;
+        return isRecord(s) &&
           str(s.via) &&
           str(s.to) &&
           (s.dir === "out" || s.dir === "in") &&
@@ -219,8 +267,8 @@ export function parseQuery(x: unknown): OntologyQuery | undefined {
     : [undefined];
   const filters = Array.isArray(x.filters ?? [])
     ? ((x.filters ?? []) as unknown[]).map((f) => {
-        const at = isObj(f) ? position(f.at) : undefined;
-        if (!isObj(f) || at === undefined) return undefined;
+        const at = isRecord(f) ? position(f.at) : undefined;
+        if (!isRecord(f) || at === undefined) return undefined;
         for (const k of ["holds", "not_holds", "violates"] as const) {
           const name = str(f[k]);
           if (name)
@@ -237,11 +285,22 @@ export function parseQuery(x: unknown): OntologyQuery | undefined {
   const ids = Array.isArray(x.start.ids)
     ? x.start.ids.filter((i): i is string => typeof i === "string")
     : null;
+  // Keys' plain values (contract 4.27.0): a value, or an object of each key
+  // property's value.
+  const keyValue = (v: unknown) =>
+    typeof v === "string" || typeof v === "number";
+  const keys = Array.isArray(x.start.keys)
+    ? x.start.keys.filter(
+        (k): k is string | number | Record<string, string | number> =>
+          keyValue(k) || (isRecord(k) && Object.values(k).every(keyValue)),
+      )
+    : null;
   return {
     start: {
       type: x.start.type as string,
       where: startWhere,
       ids,
+      ...(keys ? { keys } : {}),
       text: str(x.start.text) ?? null,
     },
     steps: steps as NonNullable<OntologyQuery["steps"]>,
@@ -250,29 +309,64 @@ export function parseQuery(x: unknown): OntologyQuery | undefined {
   };
 }
 
+/**
+ * A computed measure's expression: one of its three forms, of two prop
+ * names; undefined for anything else.
+ *
+ * @example
+ * parseExpr({ days_between: ["opened_at", "closed_at"] }); // { days_between: ["opened_at", "closed_at"] }
+ * parseExpr({ ratio: ["won"] }); // undefined
+ * parseExpr({ diff: ["a", "b"], ratio: ["a", "b"] }); // undefined
+ */
+export function parseExpr(x: unknown): QueryExpr | undefined {
+  if (!isRecord(x) || Object.keys(x).length !== 1) return undefined;
+  const [op, operands] = Object.entries(x)[0]!;
+  if (
+    !["days_between", "diff", "ratio"].includes(op) ||
+    !Array.isArray(operands) ||
+    operands.length !== 2 ||
+    !operands.every((p) => str(p))
+  )
+    return undefined;
+  return { [op]: [operands[0], operands[1]] } as QueryExpr;
+}
+
+/**
+ * What an order or an aggregate reads: its `prop` or its `expr`, exactly
+ * one of them; undefined for neither, both, or a malformed one.
+ */
+function parseMeasure(x: Record<string, unknown>): QueryMeasure | undefined {
+  if (x.expr !== undefined && x.expr !== null) {
+    const expr = parseExpr(x.expr);
+    return expr && !str(x.prop) ? { expr } : undefined;
+  }
+  return str(x.prop) ? { prop: x.prop as string } : undefined;
+}
+
 function parseReturn(x: unknown): OntologyQuery["return"] | undefined {
-  if (!isObj(x)) return undefined;
-  if (isObj(x.rows) && Array.isArray(x.rows.columns)) {
-    const columns = x.rows.columns.map((c) =>
-      isObj(c) && position(c.at) !== undefined
-        ? {
-            at: c.at as number,
-            ...(str(c.prop) ? { prop: c.prop as string } : {}),
-          }
-        : undefined,
-    );
+  if (!isRecord(x)) return undefined;
+  if (isRecord(x.rows) && Array.isArray(x.rows.columns)) {
+    // A column is its entity, a prop, or a computed number: an `expr` it
+    // can't read, or one beside a prop, is no column.
+    const columns = x.rows.columns.map((c) => {
+      if (!isRecord(c) || position(c.at) === undefined) return undefined;
+      if (c.expr === undefined || c.expr === null)
+        return {
+          at: c.at as number,
+          ...(str(c.prop) ? { prop: c.prop as string } : {}),
+        };
+      const measure = parseMeasure(c);
+      return measure ? { at: c.at as number, ...measure } : undefined;
+    });
     if (!columns.every((c) => c)) return undefined;
     const o = x.rows.order_by;
+    const by = isRecord(o) ? parseMeasure(o) : undefined;
     return {
       rows: {
-        columns: columns as { at: number; prop?: string }[],
+        columns: columns as { at: number; prop?: string; expr?: QueryExpr }[],
         order_by:
-          isObj(o) && position(o.at) !== undefined && str(o.prop)
-            ? {
-                at: o.at as number,
-                prop: o.prop as string,
-                desc: o.desc === true,
-              }
+          isRecord(o) && position(o.at) !== undefined && by
+            ? { at: o.at as number, ...by, desc: o.desc === true }
             : null,
         ...(num(x.rows.limit) !== undefined
           ? { limit: x.rows.limit as number }
@@ -281,14 +375,14 @@ function parseReturn(x: unknown): OntologyQuery["return"] | undefined {
     };
   }
   // A count at the last position leaves `distinct_at` out, or null.
-  if (isObj(x.count))
+  if (isRecord(x.count))
     return x.count.distinct_at === undefined || x.count.distinct_at === null
       ? { count: { distinct_at: null } }
       : position(x.count.distinct_at) !== undefined
         ? { count: { distinct_at: x.count.distinct_at as number } }
         : undefined;
   if (
-    isObj(x.group_count) &&
+    isRecord(x.group_count) &&
     position(x.group_count.at) !== undefined &&
     str(x.group_count.prop)
   )
@@ -302,20 +396,21 @@ function parseReturn(x: unknown): OntologyQuery["return"] | undefined {
       },
     };
   const a = x.aggregate;
+  const measure = isRecord(a) ? parseMeasure(a) : undefined;
   if (
-    isObj(a) &&
+    isRecord(a) &&
     ["sum", "avg", "min", "max"].includes(a.fn as string) &&
     position(a.at) !== undefined &&
-    str(a.prop)
+    measure
   ) {
     const g = a.group_by;
     return {
       aggregate: {
         fn: a.fn as "sum" | "avg" | "min" | "max",
         at: a.at as number,
-        prop: a.prop as string,
+        ...measure,
         group_by:
-          isObj(g) && position(g.at) !== undefined && str(g.prop)
+          isRecord(g) && position(g.at) !== undefined && str(g.prop)
             ? { at: g.at as number, prop: g.prop as string }
             : null,
         ...(num(a.limit) !== undefined ? { limit: a.limit as number } : {}),
@@ -328,7 +423,7 @@ function parseReturn(x: unknown): OntologyQuery["return"] | undefined {
 /** One stored event's JSON as an AskEvent, or undefined when it isn't one. */
 export function parseAskEvent(eventJson: string): AskEvent | undefined {
   const x = json(eventJson);
-  if (!isObj(x)) return undefined;
+  if (!isRecord(x)) return undefined;
   switch (x.event) {
     case "started":
       return { event: "started", model: str(x.model) || "" };
@@ -366,6 +461,16 @@ export function parseAskEvent(eventJson: string): AskEvent | undefined {
 const numberOrNull = (x: unknown) => (x === null ? null : num(x));
 
 /**
+ * An aggregate's `skipped` (contract 4.26.0) as it is kept: left out when
+ * absent or 0, as the engine writes it; undefined when it isn't a count.
+ */
+const skippedOf = (x: Record<string, unknown>) => {
+  if (x.skipped === undefined || x.skipped === null) return { of: {} };
+  const n = position(x.skipped);
+  return n === undefined ? undefined : { of: n > 0 ? { skipped: n } : {} };
+};
+
+/**
  * A query's recorded output (contract 3.11.0), or undefined when it isn't
  * one: the page then has no visual of it. Values stay as they came, since
  * the page shows each only as text; a row lacking its edges has none.
@@ -377,14 +482,14 @@ const numberOrNull = (x: unknown) => (x === null ? null : num(x));
  * parseOutput({ kind: "rows", rows: "<table>" }); // undefined
  */
 export function parseOutput(x: unknown): QueryOutput | undefined {
-  if (!isObj(x)) return undefined;
+  if (!isRecord(x)) return undefined;
   const cut = str(x.cut) ? { cut: x.cut as string } : {};
   const list = <T>(
     items: unknown,
     item: (v: Record<string, unknown>) => T | undefined,
   ): T[] | undefined => {
     const all = Array.isArray(items)
-      ? items.map((v) => (isObj(v) ? item(v) : undefined))
+      ? items.map((v) => (isRecord(v) ? item(v) : undefined))
       : [undefined];
     return all.every((v) => v !== undefined) ? (all as T[]) : undefined;
   };
@@ -406,10 +511,11 @@ export function parseOutput(x: unknown): QueryOutput | undefined {
     }
     case "aggregate": {
       const value = numberOrNull(x.value),
-        values = position(x.values);
-      return value === undefined || values === undefined
+        values = position(x.values),
+        skipped = skippedOf(x);
+      return value === undefined || values === undefined || !skipped
         ? undefined
-        : { kind: "aggregate", value, values, ...cut };
+        : { kind: "aggregate", value, values, ...skipped.of, ...cut };
     }
     case "group_count":
     case "grouped_aggregate": {
@@ -428,9 +534,13 @@ export function parseOutput(x: unknown): QueryOutput | undefined {
       }
       const groups = list(x.groups, (g) => {
         const aggregate = numberOrNull(g.aggregate),
-          values = position(g.values);
-        return "value" in g && aggregate !== undefined && values !== undefined
-          ? { value: g.value, aggregate, values }
+          values = position(g.values),
+          skipped = skippedOf(g);
+        return "value" in g &&
+          aggregate !== undefined &&
+          values !== undefined &&
+          skipped
+          ? { value: g.value, aggregate, values, ...skipped.of }
           : undefined;
       });
       return (
@@ -474,7 +584,7 @@ export function parseVisuals(
   blocks: number,
 ): AskVisual[] {
   const visuals = (Array.isArray(x) ? x : []).flatMap((v): AskVisual[] => {
-    if (!isObj(v) || !queries.has(str(v.evidence_id) ?? "")) return [];
+    if (!isRecord(v) || !queries.has(str(v.evidence_id) ?? "")) return [];
     const placed = v.after !== undefined && v.after !== null;
     const after = position(v.after);
     if (placed && (after === undefined || after >= blocks)) return [];
@@ -545,11 +655,11 @@ const FAILURES = new Set<AskFailure>([
  */
 export function parseAskResult(resultJson: string): AskResult | undefined {
   const x = json(resultJson);
-  if (!isObj(x)) return undefined;
+  if (!isRecord(x)) return undefined;
   const queries = (Array.isArray(x.queries) ? x.queries : []).flatMap((q) => {
-    const query = isObj(q) ? parseQuery(q.query) : undefined;
-    const output = isObj(q) ? parseOutput(q.output) : undefined;
-    return isObj(q) && str(q.evidence_id) && query
+    const query = isRecord(q) ? parseQuery(q.query) : undefined;
+    const output = isRecord(q) ? parseOutput(q.output) : undefined;
+    return isRecord(q) && str(q.evidence_id) && query
       ? [
           {
             evidence_id: q.evidence_id as string,
@@ -559,7 +669,7 @@ export function parseAskResult(resultJson: string): AskResult | undefined {
         ]
       : [];
   });
-  const u = isObj(x.usage) ? x.usage : {};
+  const u = isRecord(x.usage) ? x.usage : {};
   const common = {
     queries,
     usage: {
@@ -572,10 +682,10 @@ export function parseAskResult(resultJson: string): AskResult | undefined {
   };
   switch (x.status) {
     case "answered": {
-      const answer = isObj(x.answer) ? x.answer : {};
+      const answer = isRecord(x.answer) ? x.answer : {};
       const raw = Array.isArray(answer.blocks) ? answer.blocks : [];
       const read = raw.map((b): AskBlock | undefined => {
-        if (!isObj(b)) return undefined;
+        if (!isRecord(b)) return undefined;
         if (typeof b.para === "string") return { para: b.para };
         if (Array.isArray(b.list))
           return {
@@ -596,8 +706,8 @@ export function parseAskResult(resultJson: string): AskResult | undefined {
       );
       const citations = (Array.isArray(x.citations) ? x.citations : []).flatMap(
         (c): AskCitation[] => {
-          const target = isObj(c) ? parseTarget(c.target) : undefined;
-          return isObj(c) && str(c.marker) && str(c.evidence_id) && target
+          const target = isRecord(c) ? parseTarget(c.target) : undefined;
+          return isRecord(c) && str(c.marker) && str(c.evidence_id) && target
             ? [
                 {
                   marker: c.marker as string,
@@ -615,13 +725,16 @@ export function parseAskResult(resultJson: string): AskResult | undefined {
         ...common,
       };
     }
-    case "cannot_answer":
+    case "cannot_answer": {
+      const kind = cannotAnswerKind(x.kind);
       return {
         status: "cannot_answer",
+        ...(kind ? { kind } : {}),
         reason: str(x.reason) || "",
         gap: str(x.gap) || "",
         ...common,
       };
+    }
     case "budget_exhausted":
       return { status: "budget_exhausted", ...common };
     case "failed":
@@ -633,13 +746,33 @@ export function parseAskResult(resultJson: string): AskResult | undefined {
   }
 }
 
+/** Plain labels for the engine's known reasons; reason and gap remain beside them. */
+export const CANNOT_ANSWER_LABELS: Record<CannotAnswerKind, string> = {
+  uncovered: "No recorded state covers that time",
+  after_as_of: "After this question’s time",
+  undeclared_relation: "Relationship not defined",
+  undeclared_property: "Property not defined",
+  absent: "Entity not found in the sources",
+};
+
+/**
+ * `after_as_of` of a question asked as of a date (its `validAt`): the time
+ * asked about is after that date, not after when it was asked.
+ */
+export const AFTER_AS_OF_DATE_LABEL = "After the as-of date";
+
+/**
+ * `uncovered` for someone who reads part of the load: the engine shows them
+ * no past values, so their questions about another time or a change end
+ * uncovered whatever the load records.
+ */
+export const PART_UNCOVERED_LABEL = "Only current values are shared with you";
+
 const UNREACHED = "The model couldn’t be reached, after retries.";
 
 /**
- * Why a question failed, for a person. A model failure past unavailable and
- * refused reads as unavailable, as on Helix's Claude, wherever the WFE has
- * no words of a workspace's own provider for it (questionView prefers
- * those).
+ * Why a question failed, for a person, where the WFE gave no words of its
+ * own for it (questionView prefers those, which say what failed).
  */
 export const FAILURE_TEXT: Record<AskFailure, string> = {
   model_failed: UNREACHED,
@@ -652,7 +785,8 @@ export const FAILURE_TEXT: Record<AskFailure, string> = {
   model_unsupported: UNREACHED,
   model_truncated: UNREACHED,
   model_malformed: UNREACHED,
-  model_timeout: UNREACHED,
+  // The agent tried the call that stopped sending output once more.
+  model_timeout: "The model provider stopped responding; ask again.",
   model_changed: UNREACHED,
   model_private_host: UNREACHED,
   no_answer: "The model stopped without an answer.",
@@ -706,6 +840,35 @@ export const EMPTY_STREAM: AskStream = {
   complete: false,
   unreadable: 0,
 };
+
+/**
+ * The typed query a `query` call ran: its input's `query` (contract 4.31.0),
+ * or the input itself, as events an engine before 4.31.0 wrote hold it. The
+ * engine reads a `query` or its `return` a model wrote as a string of its
+ * JSON, as the event keeps it, so this does too.
+ *
+ * @example
+ * queryInput({ query: { start: { type: "Customer" } } })?.start.type; // "Customer"
+ * queryInput({ start: { type: "Customer" } })?.start.type; // "Customer"
+ * queryInput({ query: '{"start": {"type": "Customer"}}' })?.start.type; // "Customer"
+ * queryInput({ query: {} }); // undefined
+ */
+export function queryInput(x: unknown): OntologyQuery | undefined {
+  const json = (v: unknown): unknown => {
+    if (typeof v !== "string") return v;
+    try {
+      return JSON.parse(v) as unknown;
+    } catch {
+      return undefined;
+    }
+  };
+  const q = isRecord(x) && "query" in x ? json(x.query) : x;
+  return parseQuery(
+    isRecord(q) && typeof q.return === "string"
+      ? { ...q, return: json(q.return) }
+      : q,
+  );
+}
 
 /**
  * Folds a page of polled events into the stream, in seq order. An event at
@@ -769,8 +932,8 @@ export function reduceEvents(
                 callId: ev.call_id,
                 tool: ev.tool,
                 input: ev.input,
-                ...(ev.tool === "query" && parseQuery(ev.input)
-                  ? { query: parseQuery(ev.input) }
+                ...(ev.tool === "query" && queryInput(ev.input)
+                  ? { query: queryInput(ev.input) }
                   : {}),
               },
             ],
@@ -835,6 +998,8 @@ export const TOOL_LABELS: Record<string, string> = {
   violations: "Read rule breaks",
   history_of: "Read the history",
   changes: "Read the changes",
+  search_sections: "Searched documents",
+  read_section: "Read a document section",
   // The call, not its outcome: a refused answer is answered again.
   answer: "Answer",
   cannot_answer: "Can’t answer",
@@ -879,7 +1044,7 @@ export const isEnding = (tool: string) =>
 export function stepHeading(step: AskStep): string {
   if (
     step.tool === "find_entities" &&
-    !str(isObj(step.input) ? step.input.type : undefined)
+    !str(isRecord(step.input) ? step.input.type : undefined)
   )
     return "Searched every type";
   if (step.result?.kind !== "ended") return toolLabel(step.tool);
@@ -1006,23 +1171,27 @@ export function knownOf(
     (s) => s.tool === "answer" && s.result?.kind === "ended",
   );
   const written =
-    isObj(answered?.input) && Array.isArray(answered.input.citations)
+    isRecord(answered?.input) && Array.isArray(answered.input.citations)
       ? answered.input.citations
       : [];
   const byMarker = new Map(citations.map((c) => [c.marker, c.target]));
   const handles = new Map(
     written
       .flatMap((w): [unknown, EntityRef | undefined][] => {
-        const t = isObj(w) ? byMarker.get(str(w.marker) ?? "") : undefined;
-        const x = isObj(w) && isObj(w.target) ? w.target : {};
+        const t = isRecord(w) ? byMarker.get(str(w.marker) ?? "") : undefined;
+        const x = isRecord(w) && isRecord(w.target) ? w.target : {};
         if (!t) return [];
         if ("entity" in t) return [[x.entity, t.entity]];
-        if ("fact" in t && isObj(x.fact))
+        if ("fact" in t && isRecord(x.fact))
           return [
             [x.fact.subject, t.fact.subject],
             [x.fact.object, t.fact.object],
           ];
-        if ("derived" in t && isObj(x.derived) && Array.isArray(x.derived.args))
+        if (
+          "derived" in t &&
+          isRecord(x.derived) &&
+          Array.isArray(x.derived.args)
+        )
           return x.derived.args.map((h, i) => [h, t.derived.args[i]]);
         return [];
       })
@@ -1035,7 +1204,7 @@ export function knownOf(
       const i =
         s.tool === "find_entities" &&
         s.result?.kind === "recorded" &&
-        isObj(s.input)
+        isRecord(s.input)
           ? s.input
           : {};
       // Every type's lookup is keyed by no type, which no type is.
@@ -1074,16 +1243,16 @@ const predName = (pred: string) => pred.slice(pred.indexOf(":") + 1);
  * record, or an entity or, with `prop`, one of its properties.
  */
 const targetText = (i: Record<string, unknown>, known: Known) => {
-  const t = isObj(i.target) ? i.target : {};
+  const t = isRecord(i.target) ? i.target : {};
   const prop = str(i.prop);
-  if (isObj(t.fact) && str(t.fact.link)) {
+  if (isRecord(t.fact) && str(t.fact.link)) {
     const s = known.entity(t.fact.subject),
       o = known.entity(t.fact.object);
     return s && o
       ? `${refText(s, known)} ${t.fact.link} ${refText(o, known)}`
       : `a ${t.fact.link} fact`;
   }
-  const c = isObj(t.record) ? str(t.record.constraint) : undefined;
+  const c = isRecord(t.record) ? str(t.record.constraint) : undefined;
   if (c) return `a break of ${c}`;
   const e = known.entity(t.entity);
   const who = e ? refText(e, known) : "an entity";
@@ -1104,13 +1273,47 @@ const targetText = (i: Record<string, unknown>, known: Known) => {
  * stepInput({ callId: "b", tool: "evidence", input: { target: { fact: { link: "placed_by", subject: "n1", object: "n2" } } } }, NOTHING_KNOWN); // "For a placed_by fact"
  * stepInput({ callId: "d", tool: "history_of", input: { target: { entity: "n1" }, prop: "status", before: "01JB2", limit: 20 } }, NOTHING_KNOWN); // "History of the status of an entity, further back"
  * stepInput({ callId: "e", tool: "changes", input: { since: "2026-10-01T00:00:00Z", limit: 10 } }, NOTHING_KNOWN); // "Changes since “2026-10-01T00:00:00Z”"
+ * stepInput({ callId: "f", tool: "search_sections", input: { text: "Acme", or: ["Globex"], scope: { sets: "all" } } }, NOTHING_KNOWN); // "“Acme” or “Globex”, in every document set"
+ * stepInput({ callId: "g", tool: "read_section", input: { doc_id: "doc_1", section: 2 } }, NOTHING_KNOWN); // "Section 3 of a document"
  */
 export function stepInput(step: AskStep, known: Known): string | undefined {
-  const i = isObj(step.input) ? step.input : {};
+  const i = isRecord(step.input) ? step.input : {};
   const type = str(i.type);
   switch (step.tool) {
     case "describe_type":
       return type && `The ${type} type`;
+    case "search_sections": {
+      // Its texts, then where it looked: a scope this site doesn't know
+      // says nothing of where.
+      const texts = [i.text, ...(Array.isArray(i.or) ? i.or : [])].flatMap(
+        (t) => (str(t)?.trim() ? [quoted(str(t)!)] : []),
+      );
+      const scope = isRecord(i.scope) ? i.scope : {};
+      const handles = Array.isArray(scope.entities) ? scope.entities : [];
+      const where =
+        scope.sets === "all"
+          ? "in every document set"
+          : str(scope.set)
+            ? `in the ${str(scope.set)} documents`
+            : handles.length
+              ? `in documents naming ${handles
+                  .map((h) => {
+                    const e = known.entity(h);
+                    return e ? refText(e, known) : "an entity";
+                  })
+                  .join(", ")}`
+              : Array.isArray(scope.documents)
+                ? `in ${plural(scope.documents.length, "document")}`
+                : undefined;
+      const said = [texts.join(" or "), where].filter(Boolean).join(", ");
+      return said ? said.charAt(0).toUpperCase() + said.slice(1) : undefined;
+    }
+    case "read_section": {
+      const section = position(i.section);
+      return section === undefined
+        ? undefined
+        : `Section ${section + 1} of a document`;
+    }
     case "find_entities": {
       // Without a type it searched every type, as its heading says.
       const value = str(i.value);
@@ -1194,7 +1397,7 @@ export function stepInput(step: AskStep, known: Known): string | undefined {
  * graphQuery({ callId: "b", tool: "query", input: { query: {} } }); // undefined
  */
 export function graphQuery(step: AskStep): string | undefined {
-  const i = isObj(step.input) ? step.input : {};
+  const i = isRecord(step.input) ? step.input : {};
   return step.tool === "helix_query" && i.query !== undefined
     ? JSON.stringify(i.query, null, 2)
     : undefined;
@@ -1300,9 +1503,32 @@ export function queryNames(q: OntologyQuery) {
     if (t === undefined) return `position ${i}`;
     return types.filter((x) => x === t).length > 1 ? `${t}@${i}` : t;
   };
-  const col = (c: { at: number; prop?: string | null }) =>
-    c.prop ? `${at(c.at)}.${c.prop}` : at(c.at);
+  const col = (c: {
+    at: number;
+    prop?: string | null;
+    expr?: QueryExpr | null;
+  }) =>
+    c.expr
+      ? `${at(c.at)}: ${exprText(c.expr)}`
+      : c.prop
+        ? `${at(c.at)}.${c.prop}`
+        : at(c.at);
   return { at, col, last: types.length - 1 };
+}
+
+/**
+ * A computed measure in words.
+ *
+ * @example
+ * exprText({ days_between: ["opened_at", "closed_at"] }); // "days from opened_at to closed_at"
+ * exprText({ diff: ["revenue", "cost"] }); // "revenue − cost"
+ * exprText({ ratio: ["won", "quoted"] }); // "won ÷ quoted"
+ */
+export function exprText(e: QueryExpr): string {
+  if ("days_between" in e)
+    return `days from ${e.days_between[0]} to ${e.days_between[1]}`;
+  if ("diff" in e) return `${e.diff[0]} − ${e.diff[1]}`;
+  return `${e.ratio[0]} ÷ ${e.ratio[1]}`;
 }
 
 /** What an aggregate's function computes, at the start of a phrase. */
@@ -1329,6 +1555,9 @@ export function queryText(q: OntologyQuery): QueryText {
   const start =
     at(0) +
     (q.start.ids?.length ? ` (${q.start.ids.join(", ")})` : "") +
+    (q.start.keys?.length
+      ? ` (${q.start.keys.map((k) => (typeof k === "object" ? Object.values(k).join("/") : String(k))).join(", ")})`
+      : "") +
     (q.start.text ? ` matching ${JSON.stringify(q.start.text)}` : "") +
     whereClause(q.start.where);
   const path = (q.steps || []).reduce(
@@ -1365,7 +1594,7 @@ export function queryText(q: OntologyQuery): QueryText {
             (r.group_count.limit !== undefined
               ? ` · top ${r.group_count.limit}`
               : "")
-          : `${AGGREGATE_FN[r.aggregate.fn]} of ${at(r.aggregate.at)}.${r.aggregate.prop}` +
+          : `${AGGREGATE_FN[r.aggregate.fn]} of ${col(r.aggregate)}` +
             (r.aggregate.group_by ? ` by ${col(r.aggregate.group_by)}` : "");
   return { path, filters, returns };
 }
@@ -1473,6 +1702,10 @@ export type CitationContext = {
   name: (r: EntityRef) => string;
   // A result citation's words: the step that recorded it (resultLabel).
   result: (evidenceId: string) => string;
+  // The question's load is read through source grants: a rule break and a
+  // People enrichment profile have no page there (theirs read the database
+  // and the load's jobs), so each opens the step it came from.
+  shared?: true;
 };
 
 /** `relation:co_signed` as "co signed". */
@@ -1486,7 +1719,8 @@ const predText = (pred: string) =>
  * citationText({ quote: { doc_id: "d1", section: 0, start: 4, end: 9 } }, { docName: () => "contract.md" } as never); // "Quote in contract.md"
  * citationText({ entity: { type: "Order", id: "ord 2" } }, { name: () => "ORD-2" } as never); // "Order ORD-2"
  * citationText({ row: { source: "foundry_enrichment", mapping: "enrichment_people", row_key: "" } }, {} as never); // "A People enrichment profile"
- * citationText({ version: { tx: "01J…", at: "2026-10-03T09:14:07Z", of: { record: { constraint: "must_sign", key: "9f2c" } } } }, {} as never); // "As recorded Oct 3, 2026, 09:14 AM: a break of must_sign" (en-US, UTC)
+ * citationText({ version: { tx: "01J…", at: "2026-10-03T09:14:07Z", of: { record: { constraint: "must_sign", key: "9f2c" } } } }, {} as never); // "As recorded Oct 3, 2026, 09:14 AM UTC: a break of must_sign" (en-US)
+ * citationText({ version: { tx: "01J…", at: "2026-10-03T09:14:07Z", of: { record: { constraint: "must_sign", key: "9f2c" } }, valid: { from: "2026-03-04T00:00:00Z", day: "2026-03-03" } } }, {} as never); // "As recorded Oct 3, 2026, 09:14 AM UTC · Valid from Mar 3, 2026: a break of must_sign" (en-US)
  */
 export function citationText(t: CitationTarget, ctx: CitationContext): string {
   const ref = (r: EntityRef) => refText(r, ctx);
@@ -1515,7 +1749,15 @@ export function citationText(t: CitationTarget, ctx: CitationContext): string {
         : "record" in of
           ? `a break of ${of.record.constraint}`
           : citationText(of, ctx);
-    return `As recorded ${formatDate(t.version.at)}: ${subject}`;
+    // The engine's times in UTC, named, so when it was recorded and when it
+    // held read alike; a source's day as that day, not the midnight after it
+    // that `from` is.
+    const utc = (time: string) => formatDate(time, true, "UTC");
+    const valid = t.version.valid;
+    const when = valid
+      ? ` · Valid from ${valid.day ? formatDate(valid.day, false) : utc(valid.from)}${valid.to ? ` until ${utc(valid.to)}` : ""}`
+      : "";
+    return `As recorded ${utc(t.version.at)}${when}: ${subject}`;
   }
   return ctx.result(t.result.evidence_id);
 }
@@ -1531,7 +1773,8 @@ export function citationText(t: CitationTarget, ctx: CitationContext): string {
  * entity, a fact its subject's Facts); a version of a violation record
  * opens nothing, since the load may no longer hold that record. A query's
  * result opens in the page (undefined), as does an entity of a type the
- * version doesn't know.
+ * version doesn't know, and, read through source grants (`shared`), a rule
+ * break or a People enrichment profile.
  */
 export function citationHref(
   t: CitationTarget,
@@ -1557,14 +1800,16 @@ export function citationHref(
       )
     );
   if ("violation" in t)
-    return ontologyPaths.loadRuleBreaks(
-      o,
-      ctx.loadId,
-      t.violation.constraint,
-      t.violation.key,
-    );
+    return ctx.shared
+      ? undefined
+      : ontologyPaths.loadRuleBreaks(
+          o,
+          ctx.loadId,
+          t.violation.constraint,
+          t.violation.key,
+        );
   if ("row" in t && t.row.source === ENRICHMENT_SOURCE)
-    return ontologyPaths.load(o, ctx.loadId);
+    return ctx.shared ? undefined : ontologyPaths.load(o, ctx.loadId);
   if ("row" in t) {
     return ctx.table(t.row.source)?.to;
   }
@@ -1627,9 +1872,10 @@ export function budgetFull(b?: QuestionBudget | null): boolean {
  * for another attempt after one failed), running, or how it ended. The
  * engine's result decides an ended one's kind, so a budget stop the backend
  * records as failed shows as one, and a failure says the engine's reason:
- * a model failure past unavailable and refused in the WFE's words when they
- * are a workspace provider's full sentence, which names it and what an
- * owner can do (Helix's Claude's lowercase words say it is unavailable).
+ * a model failure but a refusal in the WFE's words, which say what failed
+ * (a provider still busy after retries, a request Helix's Claude rejected,
+ * Helix's model account) or, for a workspace's own provider, name it and
+ * what an owner can do.
  */
 export function questionView(
   q: FoundryQuestion,
@@ -1660,8 +1906,10 @@ export function questionView(
     return {
       kind: "failed",
       error:
-        MODEL_FAILURES.has(result.reason) && /[.!?]$/.test(q.error || "")
-          ? q.error!
+        (MODEL_FAILURES.has(result.reason) ||
+          result.reason === "model_failed") &&
+        q.error
+          ? sentence(q.error)
           : FAILURE_TEXT[result.reason],
       result,
     };
@@ -1689,6 +1937,31 @@ export const isLiveQuestion = (q?: { status?: QuestionStatus } | null) =>
  */
 export const questionFocus = (q: FoundryQuestion): EntityRef | undefined =>
   q.focusJson ? entityRef(json(q.focusJson)) : undefined;
+
+/**
+ * The day a question is answered as of (its `validAt`, YYYY-MM-DD), or
+ * undefined for one answered as of when it was asked, or a value that isn't
+ * a day. A thread's follow-ups are asked as of its last question's day.
+ *
+ * @example
+ * questionValidAt({ id: "q1", validAt: "2026-03-01" }); // "2026-03-01"
+ * questionValidAt({ id: "q2" }); // undefined
+ * questionValidAt({ id: "q3", validAt: "March" }); // undefined
+ */
+export const questionValidAt = (
+  q: Pick<FoundryQuestion, "validAt"> | undefined,
+): string | undefined =>
+  q?.validAt && /^\d{4}-\d{2}-\d{2}$/.test(q.validAt) ? q.validAt : undefined;
+
+/**
+ * Today in UTC, YYYY-MM-DD: the latest day a question may be asked as of
+ * (the backend refuses a later one).
+ *
+ * @example
+ * todayUtc(new Date("2026-11-18T23:30:00-05:00")); // "2026-11-19"
+ */
+export const todayUtc = (now = new Date()): string =>
+  now.toISOString().slice(0, 10);
 
 /** Questions of one thread, oldest first. */
 export type Thread = {
@@ -1725,16 +1998,17 @@ export function threadsOf(questions: readonly FoundryQuestion[]): Thread[] {
 }
 
 /** A heading of the thread list: when its threads were last asked in. */
-export type ThreadGroup = {
+export type ThreadGroup<T = Thread> = {
   label: "Today" | "Previous 7 days" | "Older";
-  threads: Thread[];
+  threads: T[];
 };
 
 /**
  * Threads, newest first as threadsOf sorts them, grouped by when their
- * newest question was asked, in local time: today (or later, for a clock
- * behind the server's), the 7 days before today, then older or undated.
- * Each group keeps its threads' order; empty groups are left out.
+ * newest question was asked (`last`; Founder's threads too, founder-model.ts),
+ * in local time: today (or later, for a clock behind the server's), the 7
+ * days before today, then older or undated. Each group keeps its threads'
+ * order; empty groups are left out.
  *
  * @example
  * const at = (id: string, last: Date) => ({ id, questions: [], last: last.toISOString(), live: false });
@@ -1744,16 +2018,16 @@ export type ThreadGroup = {
  * ).map((g) => [g.label, g.threads.map((t) => t.id)]);
  * // [["Today", ["a"]], ["Previous 7 days", ["b"]], ["Older", ["c"]]]
  */
-export function threadGroups(
-  threads: readonly Thread[],
+export function threadGroups<T extends { last: string }>(
+  threads: readonly T[],
   now: Date,
-): ThreadGroup[] {
+): ThreadGroup<T>[] {
   const day = (back: number) =>
     new Date(now.getFullYear(), now.getMonth(), now.getDate() - back).getTime();
   const today = day(0),
     week = day(7);
   // An unreadable date is NaN, which no comparison holds: Older.
-  const labelOf = (t: Thread): ThreadGroup["label"] => {
+  const labelOf = (t: T): ThreadGroup["label"] => {
     const at = Date.parse(t.last);
     return at >= today ? "Today" : at >= week ? "Previous 7 days" : "Older";
   };
@@ -1783,6 +2057,52 @@ export function askSuggestions(v?: OntologyVersion | null): string[] {
         .filter(Boolean),
     ),
   ].slice(0, 4);
+}
+
+/**
+ * The questions a load's first reader may ask with one click, and where they
+ * came from (for analytics): the version's competency questions
+ * (askSuggestions), else a few any load of its schema answers: how many of
+ * each type it holds, then which entities have the most of another type
+ * linked to them, for its most linked types first (at most four in all).
+ * Undefined for a version not read, or one without a type.
+ *
+ * @example
+ * startQuestions({ id: "v", format: "ONTOLOGY_FORMAT_FOUNDRY_V1", definition: { entities: [{ name: "Customer" }, { name: "Invoice" }], relationships: [{ name: "billed_to", from: "Invoice", to: "Customer" }] } });
+ * // { source: "schema", questions: ["How many records of each type does this load hold?", "Which Customer records have the most Invoice records linked to them?"] }
+ * startQuestions(undefined); // undefined
+ */
+export function startQuestions(
+  v?: OntologyVersion | null,
+): { source: "competency" | "schema"; questions: string[] } | undefined {
+  if (!v) return undefined;
+  const competency = askSuggestions(v);
+  if (competency.length) return { source: "competency", questions: competency };
+  const graph =
+      versionFormat(v) === "agent_bundle"
+        ? agentGraph(readAgentBundle(v.definition))
+        : foundryGraph(readFoundry(v.definition)),
+    ranked = byDegree(graph).map((n) => n.name);
+  if (!ranked.length) return undefined;
+  const rank = (type: string) => ranked.indexOf(type);
+  const linked = graph.edges
+    .filter((e) => e.from !== e.to && rank(e.from) >= 0 && rank(e.to) >= 0)
+    .sort((a, b) => rank(a.to) - rank(b.to) || rank(a.from) - rank(b.from))
+    .map(
+      (e) =>
+        `Which ${e.to} records have the most ${e.from} records linked to them?`,
+    );
+  return {
+    source: "schema",
+    questions: [
+      ...new Set([
+        "How many records of each type does this load hold?",
+        ...(linked.length
+          ? linked
+          : [`How many ${ranked[0]} records are there?`]),
+      ]),
+    ].slice(0, 4),
+  };
 }
 
 /**
@@ -1854,4 +2174,52 @@ export function draftGoal(
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+/**
+ * What an owner or admin may draft from a question the ontology can't
+ * answer because it declares no such property or link (`kind`
+ * undeclared_property or undeclared_relation; any other kind is the data's,
+ * not the schema's, so undefined): the button's label, naming the property
+ * or link when the gap writes it as code (in backticks, or a snake_case
+ * name), and Generate's goal, which says what is missing and why, at most
+ * MAX_GOAL characters.
+ *
+ * @example
+ * gapDraft("Who signed it?", { status: "cannot_answer", kind: "undeclared_relation", gap: "A signed_by link from Contract to Person", reason: "No link records it.", queries: [], usage: {} });
+ * // { kind: "undeclared_relation", name: "signed_by", label: "Add signed_by to the ontology",
+ * //   goal: "Add the signed_by link to the ontology, so it can answer: “Who signed it?”\nWhat’s missing: A signed_by link from Contract to Person\nWhy it couldn’t: No link records it." }
+ */
+export function gapDraft(
+  question: string,
+  result: Ended<"cannot_answer">,
+):
+  | {
+      kind: "undeclared_property" | "undeclared_relation";
+      name?: string;
+      label: string;
+      goal: string;
+    }
+  | undefined {
+  const kind = result.kind;
+  if (kind !== "undeclared_property" && kind !== "undeclared_relation")
+    return undefined;
+  const noun = kind === "undeclared_property" ? "property" : "link",
+    gap = plainText(result.gap),
+    name =
+      /`([\w.-]{1,64})`/.exec(result.gap)?.[1] ??
+      /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/.exec(gap)?.[0];
+  const goal = [
+    `Add ${name ? `the ${name} ${noun}` : `the missing ${noun}`} to the ontology, so it can answer: “${question.trim()}”`,
+    gap ? `What’s missing: ${gap}` : "",
+    result.reason ? `Why it couldn’t: ${plainText(result.reason)}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    kind,
+    ...(name ? { name } : {}),
+    label: `Add ${name || `the missing ${noun}`} to the ontology`,
+    goal: [...goal].slice(0, MAX_GOAL).join(""),
+  };
 }

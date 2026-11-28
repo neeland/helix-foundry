@@ -379,7 +379,11 @@ func TestOllamaFailure(t *testing.T) {
 				if got := DraftFailure(r, f); got != (Copy{Message: "Ollama is unavailable; Helix will retry"}) {
 					t.Errorf("%s: DraftFailure(%s) = %+v", name, f, got)
 				}
-				if got := AskFailure(r, f); got != (Copy{Message: "the model could not be reached; ask again"}) {
+				want := "the model could not be reached; ask again"
+				if f == ontologyagent.ModelTimeout {
+					want = "Ollama stopped responding; ask again."
+				}
+				if got := AskFailure(r, f); got != (Copy{Message: want}) {
 					t.Errorf("%s: AskFailure(%s) = %+v", name, f, got)
 				}
 			}
@@ -455,7 +459,7 @@ func TestOllamaLocalDefault(t *testing.T) {
 	}
 	// The request is one the agent takes, as is a pinned one.
 	request := ontologyagent.TurnRequest{SessionID: "s", RequestID: "r", Sources: []ontologyagent.Source{},
-		Input:  ontologyagent.Input{Start: ontologyagent.Start{Workflow: "w", Goals: []string{}}},
+		Input:  ontologyagent.Start{Workflow: "w", Goals: []string{}},
 		Limits: ontologyagent.Limits{MaxUSD: 10, MaxSteps: 200, MaxWallSecs: 2400}, Models: turn}
 	pinned := Resolved{Source: SourceWorkspace, Settings: r.Settings, CallTimeout: r.CallTimeout, Report: ProbeReport{
 		Ollama: &OllamaReport{Digest: digest, ContextLength: 262144},

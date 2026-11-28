@@ -1,66 +1,77 @@
-import { getWorkOS, saveSession } from "@workos-inc/authkit-nextjs";
 import { type NextRequest, NextResponse } from "next/server";
 import { authConfig } from "@/server/config";
-import { expireCookie, loginCookiePrefix } from "@/server/cookies";
 import {
+  cookieOptions,
+  expireCookie,
+  loginCookiePrefix,
+} from "@/server/cookies";
+import {
+  LOGIN_TRANSACTION_TTL_SECONDS,
   loginCookieName,
   loginFlowId,
   openLoginTransaction,
+  sealLoginTransaction,
 } from "@/server/login-transaction";
+import {
+  exchangeFailure,
+  finishSignIn,
+  signInErrorPath,
+  throughSso,
+} from "@/server/sign-in";
 import type {
   ExchangeAuthCodeRequest,
   ExchangeAuthCodeResponse,
 } from "@/shared/wfe";
+import type { SignInError } from "@/web/sign-in";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 // GET /login/callback?code&state from WorkOS. The WFE exchanges the code for
-// the pending login it started; the tokens become the sealed AuthKit session.
-// Every failure lands on the sign-in page with ?error=<reason>.
+// the pending login it started; the tokens become the sealed AuthKit session
+// (finishSignIn). Two answers carry no tokens. WorkOS wants the code it
+// emailed when it hasn't seen the address verified (a GitHub or Microsoft
+// account, often): the pending login is kept for /login/verify, which sends
+// the code to /auth/verify-email. The email's company requires its single
+// sign-on: a new login goes through it, once. Every failure lands on the
+// sign-in page with ?error=<reason>, one reason per cause, so sign_in_failed
+// tells them apart: the provider's own error, a callback without its code or
+// state, a browser that lost the login's cookie (an app's built-in browser,
+// often) or sent one that no longer opens, and each way the exchange fails.
 
-type Failure = "callback" | "denied" | "verify" | "sso";
+const NO_STORE = { "Cache-Control": "no-store" } as const;
 
-function fail(request: NextRequest, reason: Failure, cookie?: string | null) {
+function fail(
+  request: NextRequest,
+  reason: SignInError,
+  cookie?: string | null,
+  returnPath?: string,
+) {
   const response = NextResponse.redirect(
-    new URL(`/login?error=${reason}`, request.url),
-    { status: 303, headers: { "Cache-Control": "no-store" } },
+    new URL(signInErrorPath(reason, returnPath), request.url),
+    { status: 303, headers: NO_STORE },
   );
   const config = authConfig();
   if (cookie && config) expireCookie(response, cookie, config);
   return response;
 }
 
-// The WorkOS user ID: the access token's subject.
-function subject(accessToken: string): string | null {
-  try {
-    const claims = JSON.parse(
-      Buffer.from(accessToken.split(".")[1] || "", "base64url").toString(),
-    ) as { sub?: unknown };
-    return typeof claims.sub === "string" && claims.sub ? claims.sub : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function GET(request: NextRequest) {
   const config = authConfig();
-  const code = request.nextUrl.searchParams.get("code"),
-    state = request.nextUrl.searchParams.get("state");
+  if (!config) return fail(request, "unavailable");
+  const params = request.nextUrl.searchParams,
+    code = params.get("code"),
+    state = params.get("state");
   const flowId = state ? loginFlowId(state) : null,
-    cookie =
-      flowId && config
-        ? loginCookieName(loginCookiePrefix(config), flowId)
-        : null;
-  const transaction =
-    cookie && config
-      ? openLoginTransaction(
-          request.cookies.get(cookie)?.value ?? "",
-          config.cookiePassword,
-        )
-      : null;
-  if (!config || !code || !state || !transaction)
-    return fail(request, "callback", cookie);
+    cookie = flowId ? loginCookieName(loginCookiePrefix(config), flowId) : null;
+  // WorkOS returns with ?error= when the provider or the user declined.
+  if (params.has("error")) return fail(request, "provider_error", cookie);
+  if (!code || !state) return fail(request, "missing_code", cookie);
+  if (!flowId || !cookie) return fail(request, "invalid_state");
+  const sealed = request.cookies.get(cookie)?.value;
+  if (!sealed) return fail(request, "missing_flow_cookie");
+  const transaction = openLoginTransaction(sealed, config.cookiePassword);
+  if (!transaction) return fail(request, "flow_cookie_invalid", cookie);
 
   let tokens: ExchangeAuthCodeResponse;
   try {
@@ -76,33 +87,66 @@ export async function GET(request: NextRequest) {
       cache: "no-store",
       redirect: "manual",
     });
-    // PERMISSION_DENIED: the stamp does not let this email sign in (the
-    // WFE's auth.allowed_emails). Retrying would only refuse it again.
+    // A denied email (the WFE's auth.allowed_emails) would only be refused
+    // again; the others need a new sign-in.
     if (!res.ok)
-      return fail(request, res.status === 403 ? "denied" : "callback", cookie);
+      return fail(
+        request,
+        exchangeFailure(res.status, await res.json().catch(() => null)),
+        cookie,
+      );
     tokens = await res.json();
   } catch {
-    return fail(request, "callback", cookie);
-  }
-  // Password and SSO sign-in are not offered yet; say why instead of looping.
-  if (tokens.ssoRequired === true) return fail(request, "sso", cookie);
-  if (tokens.emailVerificationRequired === true)
-    return fail(request, "verify", cookie);
-  const { accessToken, refreshToken } = tokens;
-  const userId = accessToken ? subject(accessToken) : null;
-  if (!accessToken || !refreshToken || !userId)
-    return fail(request, "callback", cookie);
-  try {
-    const user = await getWorkOS().userManagement.getUser(userId);
-    await saveSession({ accessToken, refreshToken, user }, request);
-  } catch {
-    return fail(request, "callback", cookie);
+    return fail(request, "exchange_unavailable", cookie);
   }
 
+  if (tokens.ssoRequired === true) {
+    const sso = await throughSso(
+      request,
+      config,
+      transaction,
+      tokens.email,
+      cookie,
+    );
+    if (!sso) return fail(request, "sso", cookie, transaction.returnPath);
+    const response = NextResponse.redirect(sso.to, {
+      status: 303,
+      headers: NO_STORE,
+    });
+    sso.set(response);
+    return response;
+  }
+
+  if (tokens.emailVerificationRequired === true) {
+    // The WFE keeps the pending login for its code for as long as a new
+    // one, so the cookie starts again too.
+    const waiting = sealLoginTransaction(
+      { ...transaction, verifyEmail: tokens.email ?? "" },
+      config.cookiePassword,
+    );
+    if (!waiting) return fail(request, "verify_start_failed", cookie);
+    const response = NextResponse.redirect(
+      new URL(
+        `/login/verify?${new URLSearchParams({ flow: flowId })}`,
+        request.url,
+      ),
+      { status: 303, headers: NO_STORE },
+    );
+    response.cookies.set({
+      name: cookie,
+      value: waiting,
+      ...cookieOptions(config),
+      maxAge: LOGIN_TRANSACTION_TTL_SECONDS,
+    });
+    return response;
+  }
+
+  if (!(await finishSignIn(request, tokens)))
+    return fail(request, "session_failed", cookie);
   const response = NextResponse.redirect(
     new URL(transaction.returnPath, request.url),
-    { status: 303, headers: { "Cache-Control": "no-store" } },
+    { status: 303, headers: NO_STORE },
   );
-  expireCookie(response, cookie!, config);
+  expireCookie(response, cookie, config);
   return response;
 }

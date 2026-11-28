@@ -17,14 +17,13 @@ import {
   formatDate,
   formatRelative,
 } from "../../kit";
-import { useWorkspace } from "../../ui";
+import { canManage, useWorkspace } from "../../ui";
 import { membersQuery } from "../workspace/members";
 import {
   createEventToken,
   eventTokensQuery,
   revokeEventToken,
 } from "./data-api";
-import { canManage } from "./model";
 
 // An API source's send tokens, after helix-foundry's Ingestion API token
 // (connection-form.tsx): owners and admins make one, shown once in a
@@ -268,7 +267,7 @@ export function EventSourceTokens({
       {revoking && (
         <ConfirmDialog
           title={`Revoke ${revoking.prefix}…?`}
-          description="Apps and agents sending with it are refused from now on. This can’t be undone: make a new token for them."
+          description="Anything using this token is refused immediately. This can’t be undone."
           confirmLabel="Revoke token"
           tone="danger"
           pending={revokePending}

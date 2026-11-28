@@ -3,6 +3,7 @@ package ontologyagent
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,15 @@ func testExtractRequest() ExtractRequest {
 				DecisionID: "01JDDEC0000000000000000001", DecidedAt: decidedAt},
 			{Kind: model.FoundryReviewProp, Type: "Customer", EntityKey: &testEntityKey, Prop: "tier", Value: json.RawMessage(`"gold"`),
 				DecisionID: "01JDDEC0000000000000000002", DecidedAt: decidedAt.Add(time.Minute)},
+			{Kind: model.FoundryReviewRelease, DocID: "doc-1", ClaimKey: strings.Repeat("ab", 32), Start: 4, End: 20, StatementHash: strings.Repeat("cd", 32),
+				DecisionID: "01JDDEC0000000000000000003", DecidedAt: decidedAt.Add(2 * time.Minute)},
+			// An approval taken back (4.16.0): the release as it was sent.
+			{Kind: model.FoundryReviewWithdraw, DocID: "doc-1", ClaimKey: strings.Repeat("ef", 32), Section: 1, Start: 0, End: 12, StatementHash: strings.Repeat("01", 32),
+				DecisionID: "01JDDEC0000000000000000004", DecidedAt: decidedAt.Add(-time.Hour)},
+			// A name another document linked to an entity, carried to every
+			// document (4.22.0), under its resolve's id.
+			{Kind: AliasDecision, Type: "Customer", NormName: "helio", EntityKey: &testEntityKey,
+				DecisionID: "01JDDEC0000000000000000005", DecidedAt: decidedAt},
 		},
 	}
 }
@@ -71,8 +81,8 @@ var testEntityKey = "scus_1"
 
 // testCounts are a document's counts as the agent sends them.
 const testCounts = `{"entities":2,"mentions":3,"facts":1,"reviews":1,"unresolved":1,"rejected":0,"attributes":4,"attribute_reviews":1,` +
-	`"prop_conflicts":1,"created":1,"identifiers_unverified":2,"attributes_over_entries":3,` +
-	`"resolved":{"user":0,"adjudicated":0,"identifier":1,"name":1,"alias":0,"created":1}}`
+	`"prop_conflicts":1,"created":1,"identifiers_unverified":2,"attributes_over_entries":3,"released":0,"release_refused":0,"release_missed":0,` +
+	`"resolved":{"user":0,"adjudicated":0,"identifier":1,"name":1,"alias":0,"legal_form":0,"part_name":2,"own_name":1,"created":1,"carried":3}}`
 
 func TestGraphContract(t *testing.T) {
 	// The requests the worker builds are ones the agent takes.
@@ -140,14 +150,22 @@ func TestGraphContract(t *testing.T) {
 				}
 			}
 		}
-		// Neither is a decision as earlier contracts sent it, which the agent still takes.
+		// Neither is a decision as earlier contracts sent it, which the agent still takes,
+		// but for a release and an alias, which are always named.
 		var request map[string]any
 		raw, _ := json.Marshal(testExtractRequest())
 		_ = json.Unmarshal(raw, &request)
+		unnamed := []any{}
 		for _, d := range request["decisions"].([]any) {
-			delete(d.(map[string]any), "decision_id")
-			delete(d.(map[string]any), "decided_at")
+			decision := d.(map[string]any)
+			if decision["kind"] == string(model.FoundryReviewRelease) || decision["kind"] == string(model.FoundryReviewWithdraw) || decision["kind"] == string(AliasDecision) {
+				continue
+			}
+			delete(decision, "decision_id")
+			delete(decision, "decided_at")
+			unnamed = append(unnamed, decision)
 		}
+		request["decisions"] = unnamed
 		raw, _ = json.Marshal(request)
 		if err := contracttest.Validate(t, schema, raw); err != nil {
 			t.Fatalf("decisions named by neither: %v", err)
@@ -296,15 +314,25 @@ func TestGraphContract(t *testing.T) {
 		counts := `"counts":` + testCounts
 		usage := `"usage":{"usd_micros":1500,"input_tokens":900,"output_tokens":80,"replayed":false,"phases":{"entity":{"calls":1,"replayed":0,"usd_micros":1500,"input_tokens":900,"output_tokens":80},"link":{"calls":0,"replayed":0,"usd_micros":0,"input_tokens":0,"output_tokens":0},"verify":{"calls":0,"replayed":0,"usd_micros":0,"input_tokens":0,"output_tokens":0},"adjudicate":{"calls":0,"replayed":0,"usd_micros":0,"input_tokens":0,"output_tokens":0}}}`
 		events := []string{
-			`{"event":"extract_started","contract_version":"3.8.0","extractor":"claude-haiku-5-5","verifier":"gpt-6.1-sol","prompt_version":"7"}`,
+			`{"event":"extract_started","contract_version":"4.27.0","extractor":"claude-haiku-5-5","verifier":"gpt-6.1-sol","prompt_version":"7"}`,
 			`{"event":"artifact","doc_id":"doc-1","key":"abc_DEF-1","json":"{\"sections\":[]}"}`,
-			`{"event":"document","doc_id":"doc-1","outcome":{"kind":"ingested"},"text_bytes":120,"sections":2,` + counts + `,` + usage + `}`,
-			`{"event":"document","doc_id":"doc-2","outcome":{"kind":"duplicate","of":"doc-1"},"text_bytes":120,"sections":0,` + counts + `,` + usage + `}`,
-			`{"event":"document","doc_id":"doc-3","outcome":{"kind":"failed","code":"too_large","retryable":false},"text_bytes":0,"sections":0,` + counts + `,` + usage + `}`,
-			`{"event":"document","doc_id":"doc-4","outcome":{"kind":"already_ingested"},"text_bytes":10,"sections":1,` + counts + `,` + usage + `}`,
-			`{"event":"document","doc_id":"doc-5","outcome":{"kind":"out_of_scope"},"text_bytes":10,"sections":1,` + counts + `,` + usage + `}`,
+			`{"event":"document","doc_id":"doc-1","outcome":{"kind":"ingested"},"text_bytes":120,"sections":2,` + counts + `,` + usage + `,"names":[],"releases":[]}`,
+			`{"event":"document","doc_id":"doc-2","outcome":{"kind":"duplicate","of":"doc-1"},"text_bytes":120,"sections":0,` + counts + `,` + usage + `,"names":[],"releases":[]}`,
+			`{"event":"document","doc_id":"doc-3","outcome":{"kind":"failed","code":"too_large","retryable":false},"text_bytes":0,"sections":0,` + counts + `,` + usage + `,"names":[],"releases":[]}`,
+			`{"event":"document","doc_id":"doc-4","outcome":{"kind":"already_ingested"},"text_bytes":10,"sections":1,` + counts + `,` + usage +
+				`,"names":[{"decision":"resolve","type":"Customer","norm_name":"acme corp","decision_id":"dec-9","outcome":{"kind":"written"}},` +
+				`{"decision":"resolve","type":"Customer","norm_name":"acme","decision_id":"dec-10","outcome":{"kind":"not_asked"}},` +
+				`{"decision":"alias","type":"Customer","norm_name":"helio","decision_id":"dec-11","outcome":{"kind":"refused","reason":"not_replayed"}},` +
+				`{"decision":"alias","type":"Customer","norm_name":"initech","decision_id":null,"outcome":{"kind":"not_named"}}]` +
+				`,"releases":[{"decision_id":"dec-1","outcome":{"kind":"written"}},{"decision_id":"dec-2","outcome":{"kind":"refused","reason":"unresolved"}},` +
+				`{"decision_id":"dec-3","outcome":{"kind":"missed"}},{"decision_id":"dec-4","outcome":{"kind":"not_held"}}]}`,
+			// Withdrawals come first (4.16.0).
+			`{"event":"document","doc_id":"doc-7","outcome":{"kind":"already_ingested"},"text_bytes":10,"sections":1,` + counts + `,` + usage +
+				`,"names":[],"releases":[{"decision_id":"dec-5","outcome":{"kind":"withdrawn"}},{"decision_id":"dec-6","outcome":{"kind":"not_written"}},` +
+				`{"decision_id":"dec-7","outcome":{"kind":"refused","reason":"differs"}},{"decision_id":"dec-8","outcome":{"kind":"written"}}]}`,
+			`{"event":"document","doc_id":"doc-5","outcome":{"kind":"out_of_scope"},"text_bytes":10,"sections":1,` + counts + `,` + usage + `,"names":[],"releases":[]}`,
 			`{"event":"document","doc_id":"doc-6","outcome":{"kind":"failed","code":"model","model_failure":"auth","retryable":true},"text_bytes":10,"sections":0,` +
-				counts + `,` + usage + `}`,
+				counts + `,` + usage + `,"names":[],"releases":[]}`,
 			`{"event":"extract_finished"}`,
 		}
 		for _, raw := range events {
@@ -324,14 +352,47 @@ func TestGraphContract(t *testing.T) {
 			ingested.Usage.USDMicros != 1500 || ingested.Usage.InputTokens != 900 {
 			t.Fatalf("ingested = (%+v, %v)", ingested, err)
 		}
+		// Links by part of a row's name and by an own-name identifier are counts of their own (4.13.0).
 		if want := (DocumentCounts{Entities: 2, Mentions: 3, Facts: 1, Reviews: 1, Unresolved: 1, Attributes: 4, AttributeReviews: 1,
 			PropConflicts: 1, Created: 1, IdentifiersUnverified: 2, AttributesOverEntries: 3,
-			Resolved: ResolvedCounts{Identifier: 1, Name: 1, Alias: 0, Created: 1}}); ingested.Counts != want {
+			Resolved: ResolvedCounts{Identifier: 1, Name: 1, Alias: 0, PartName: 2, OwnName: 1, Created: 1, Carried: 3}}); ingested.Counts != want {
 			t.Fatalf("counts = %+v, want %+v", ingested.Counts, want)
 		}
-		outOfScope, err := DecodeDocumentEvent([]byte(events[6]))
+		outOfScope, err := DecodeDocumentEvent([]byte(events[7]))
 		if err != nil || outOfScope.Outcome != (DocumentOutcome{Kind: OutcomeOutOfScope}) || outOfScope.DocID != "doc-5" {
 			t.Fatalf("out_of_scope = (%+v, %v)", outOfScope, err)
+		}
+		// A held document's event says what became of each release sent with it.
+		held, err := DecodeDocumentEvent([]byte(events[5]))
+		if err != nil || len(held.Releases) != 4 || held.Releases[0] != (DocumentRelease{DecisionID: "dec-1", Outcome: ReleaseOutcome{Kind: model.FoundryReleaseOutcomeWritten}}) ||
+			held.Releases[1].Outcome != (ReleaseOutcome{Kind: model.FoundryReleaseOutcomeRefused, Reason: "unresolved"}) ||
+			held.Releases[2].Outcome.Kind != model.FoundryReleaseOutcomeMissed || held.Releases[3].Outcome.Kind != model.FoundryReleaseOutcomeNotHeld {
+			t.Fatalf("held = (%+v, %v)", held, err)
+		}
+		// And of each name decision (4.22.0): the document's own resolves, and
+		// the aliases that met a name the rung asked about.
+		dec9, dec11 := "dec-9", "dec-11"
+		if want := []NamedDecision{
+			{Decision: model.FoundryNameResolve, Type: "Customer", NormName: "acme corp", DecisionID: &dec9, Outcome: NameOutcome{Kind: model.FoundryNameWritten}},
+			{Decision: model.FoundryNameAlias, Type: "Customer", NormName: "helio", DecisionID: &dec11,
+				Outcome: NameOutcome{Kind: model.FoundryNameRefused, Reason: model.FoundryNameNotReplayed}},
+			{Decision: model.FoundryNameAlias, Type: "Customer", NormName: "initech", Outcome: NameOutcome{Kind: model.FoundryNameNotNamed}},
+		}; len(held.Names) != 4 || !reflect.DeepEqual([]NamedDecision{held.Names[0], held.Names[2], held.Names[3]}, want) ||
+			held.Names[1].Outcome.Kind != model.FoundryNameNotAsked {
+			t.Fatalf("names = %+v", held.Names)
+		}
+		if len(ingested.Releases) != 0 || len(ingested.Names) != 0 {
+			t.Fatalf("a document no decision names lists %+v and %+v", ingested.Releases, ingested.Names)
+		}
+		if ingested.Counts.Resolved.Carried != 3 {
+			t.Fatalf("carried = %d", ingested.Counts.Resolved.Carried)
+		}
+		// And of each withdraw, first.
+		withdrawn, err := DecodeDocumentEvent([]byte(events[6]))
+		if err != nil || len(withdrawn.Releases) != 4 || withdrawn.Releases[0].Outcome.Kind != model.FoundryReleaseOutcomeWithdrawn ||
+			withdrawn.Releases[1].Outcome.Kind != model.FoundryReleaseOutcomeNotWritten ||
+			withdrawn.Releases[2].Outcome != (ReleaseOutcome{Kind: model.FoundryReleaseOutcomeRefused, Reason: "differs"}) {
+			t.Fatalf("withdrawn = (%+v, %v)", withdrawn, err)
 		}
 		dup, err := DecodeDocumentEvent([]byte(events[3]))
 		if err != nil || dup.Outcome.Kind != OutcomeDuplicate || dup.Outcome.Of != "doc-1" {
@@ -342,7 +403,7 @@ func TestGraphContract(t *testing.T) {
 			t.Fatalf("failed = (%+v, %v)", failed, err)
 		}
 		// A model's failure says how it failed, which the worker words for the owner.
-		modelFailed, err := DecodeDocumentEvent([]byte(events[7]))
+		modelFailed, err := DecodeDocumentEvent([]byte(events[8]))
 		if err != nil || modelFailed.Outcome != (DocumentOutcome{Kind: OutcomeFailed, Code: "model", ModelFailure: ModelAuth, Retryable: true}) {
 			t.Fatalf("model failed = (%+v, %v)", modelFailed, err)
 		}
@@ -355,10 +416,32 @@ func TestGraphContract(t *testing.T) {
 			`{"event":"document","doc_id":"d","outcome":{"kind":"failed"}}`,
 			`{"event":"document","doc_id":"d","outcome":{"kind":"vanished"}}`,
 			`{"event":"document","outcome":{"kind":"ingested"}}`,
+			`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},"names":[{"decision":"rename","type":"T","norm_name":"a","outcome":{"kind":"written"}}]}`,
+			`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},"names":[{"decision":"alias","type":"T","norm_name":"a","outcome":{"kind":"carried"}}]}`,
+			`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},"names":[{"decision":"alias","type":"T","norm_name":"a","outcome":{"kind":"refused"}}]}`,
+			`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},"names":[{"decision":"alias","type":"T","norm_name":"a","outcome":{"kind":"written","reason":"bound"}}]}`,
+			`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},"names":[{"decision":"resolve","type":"","norm_name":"a","outcome":{"kind":"written"}}]}`,
+			`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},"names":[{"decision":"resolve","type":"T","norm_name":"","outcome":{"kind":"written"}}]}`,
 		} {
 			if _, err := DecodeDocumentEvent([]byte(raw)); err == nil {
 				t.Fatalf("%s decoded", raw)
 			}
+		}
+		// A refusal this backend hasn't seen is kept as it came, as a
+		// release's is; an event without names reads as none, as one
+		// without releases does.
+		later, err := DecodeDocumentEvent([]byte(`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"},` +
+			`"names":[{"decision":"alias","type":"T","norm_name":"a","outcome":{"kind":"refused","reason":"a_later_reason"}}]}`))
+		if err != nil || len(later.Names) != 1 || later.Names[0].Outcome != (NameOutcome{Kind: model.FoundryNameRefused, Reason: "a_later_reason"}) {
+			t.Fatalf("later = (%+v, %v)", later, err)
+		}
+		if none, err := DecodeDocumentEvent([]byte(`{"event":"document","doc_id":"d","outcome":{"kind":"ingested"}}`)); err != nil || none.Names != nil {
+			t.Fatalf("none = (%+v, %v)", none, err)
+		}
+		// The schema says names are always there, as releases are: an event
+		// without them is not one this contract's engine writes.
+		if err := contracttest.Validate(t, schema, []byte(strings.Replace(events[2], `"names":[],`, "", 1))); err == nil {
+			t.Fatal("extract_event.json took a document event without names")
 		}
 		if _, err := DecodeArtifact([]byte(`{"event":"artifact","doc_id":"d"}`)); err == nil {
 			t.Fatal("an artifact without its key decoded")
@@ -372,7 +455,7 @@ func TestGraphContract(t *testing.T) {
 	t.Run("ingest events are what the schema describes", func(t *testing.T) {
 		schema := contracttest.Schema(t, "ingest_event.json")
 		for _, raw := range []string{
-			`{"event":"ingest_started","contract_version":"3.8.0"}`, `{"event":"indexes_ready"}`,
+			`{"event":"ingest_started","contract_version":"4.27.0"}`, `{"event":"indexes_ready"}`,
 			`{"event":"chunk","report":{"mapping":"customers","pass":"create","rows":1000}}`, `{"event":"sweep_page","entities":50}`,
 			`{"event":"ingest_finished"}`,
 		} {
@@ -423,7 +506,7 @@ func TestDeleteLoadContract(t *testing.T) {
 	t.Run("delete load events are what the schema describes", func(t *testing.T) {
 		schema := contracttest.Schema(t, "delete_load_event.json")
 		for _, raw := range []string{
-			`{"event":"delete_started","contract_version":"3.8.0"}`, `{"event":"deleted","label":"OWNS","element":"edge","count":1000}`,
+			`{"event":"delete_started","contract_version":"4.27.0"}`, `{"event":"deleted","label":"OWNS","element":"edge","count":1000}`,
 			`{"event":"deleted","label":"Customer","element":"node","count":3}`, `{"event":"delete_finished"}`,
 		} {
 			if err := contracttest.Validate(t, schema, []byte(raw)); err != nil {
@@ -521,10 +604,32 @@ func TestExtractDecisionWire(t *testing.T) {
 			`{"kind":"resolve","type":"Customer","doc_id":"doc","norm_name":"variant","entity_key":null,` + named + `}`},
 		{ExtractDecision{Kind: model.FoundryReviewProp, Type: "Customer", EntityKey: &key, Prop: "name", Value: json.RawMessage(`null`), DecisionID: "01JDDEC", DecidedAt: decidedAt},
 			`{"kind":"prop","type":"Customer","entity_key":"customer-1","prop":"name","value":null,` + named + `}`},
+		// A release carries nothing else: the engine refuses a field it doesn't name.
+		{ExtractDecision{Kind: model.FoundryReviewRelease, DocID: "doc", ClaimKey: "abc", End: 9, StatementHash: "def", DecisionID: "01JDDEC", DecidedAt: decidedAt},
+			`{"kind":"release","doc_id":"doc","claim_key":"abc","section":0,"start":0,"end":9,"statement_hash":"def",` + named + `}`},
+		// An alias names its type, name and entity, and nothing a resolve
+		// names of its document (4.22.0).
+		{ExtractDecision{Kind: AliasDecision, Type: "Customer", DocID: "ignored", NormName: "helio", EntityKey: &key, Prop: "ignored", DecisionID: "01JDDEC", DecidedAt: decidedAt},
+			`{"kind":"alias","type":"Customer","norm_name":"helio","entity_key":"customer-1",` + named + `}`},
+		// Nor does a withdraw, the release as it was sent (4.16.0).
+		{ExtractDecision{Kind: model.FoundryReviewWithdraw, Type: "ignored", DocID: "doc", ClaimKey: "abc", Section: 2, Start: 1, End: 9, StatementHash: "def",
+			DecisionID: "01JDDEC", DecidedAt: decidedAt},
+			`{"kind":"withdraw","doc_id":"doc","claim_key":"abc","section":2,"start":1,"end":9,"statement_hash":"def",` + named + `}`},
 	} {
 		got, err := json.Marshal(tc.decision)
 		if err != nil || string(got) != tc.want {
 			t.Fatalf("%s %v, want %s", got, err, tc.want)
+		}
+	}
+	// No store keeps an alias: the decision's own check refuses the kind,
+	// whatever it names, so none is ever saved or copied to a load's list.
+	name, doc := "helio", "doc"
+	for _, d := range []model.FoundryReviewDecision{
+		{ID: "1", OntologyID: "o", DecidedByUserID: "u", Kind: AliasDecision, Type: "Customer", NormName: &name, EntityKey: &key},
+		{ID: "1", OntologyID: "o", DecidedByUserID: "u", Kind: AliasDecision, Type: "Customer", DocID: &doc, NormName: &name, EntityKey: &key},
+	} {
+		if err := d.Validate(); err == nil {
+			t.Fatalf("an alias passed as a stored decision: %+v", d)
 		}
 	}
 	body, err := json.Marshal(ExtractRequest{Models: houseExtractModels()})
@@ -552,5 +657,56 @@ func TestEnrichmentApplied(t *testing.T) {
 		if _, _, ok := EnrichmentApplied(json.RawMessage(raw), "staff"); ok {
 			t.Errorf("%s: read", name)
 		}
+	}
+}
+
+// A fill's word on a document (contract 4.33.0), as the schema says it; one
+// with no document, an outcome it doesn't know, a refusal with no reason or
+// a count below nothing is refused.
+func TestDecodeFilledEvent(t *testing.T) {
+	schema := contracttest.Schema(t, "extract_event.json")
+	ok := `{"event":"filled","doc_id":"d1","links":["mentors"],"outcome":{"kind":"written"},"facts":2,"held":1,"reviews_taken":3}`
+	if err := contracttest.Validate(t, schema, []byte(ok)); err != nil {
+		t.Fatal(err)
+	}
+	e, err := DecodeFilledEvent([]byte(ok))
+	if err != nil || e.DocID != "d1" || e.Outcome.Kind != FillWritten || e.Facts != 2 || e.Held != 1 || e.ReviewsTaken != 3 {
+		t.Fatalf("%+v %v", e, err)
+	}
+	// Sent again after its transaction landed (contract 4.35.0): what that
+	// transaction took, and nothing written.
+	landed := `{"event":"filled","doc_id":"d1","links":["mentors"],"outcome":{"kind":"landed"},"facts":2,"held":1,"reviews_taken":3}`
+	if err := contracttest.Validate(t, schema, []byte(landed)); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := DecodeFilledEvent([]byte(landed)); err != nil || e.Outcome.Kind != FillLanded || e.ReviewsTaken != 3 {
+		t.Fatalf("%+v %v", e, err)
+	}
+	refused := `{"event":"filled","doc_id":"d1","links":["mentors"],"outcome":{"kind":"refused","reason":"not_replayed"},"facts":0,"held":0,"reviews_taken":0}`
+	if err := contracttest.Validate(t, schema, []byte(refused)); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := DecodeFilledEvent([]byte(refused)); err != nil || e.Outcome.Reason != FillNotReplayed {
+		t.Fatalf("%+v %v", e, err)
+	}
+	for name, bad := range map[string]string{
+		"no document":       `{"event":"filled","links":["m"],"outcome":{"kind":"written"},"facts":0,"held":0,"reviews_taken":0}`,
+		"an unknown kind":   `{"event":"filled","doc_id":"d1","links":["m"],"outcome":{"kind":"later"},"facts":0,"held":0,"reviews_taken":0}`,
+		"a bare refusal":    `{"event":"filled","doc_id":"d1","links":["m"],"outcome":{"kind":"refused"},"facts":0,"held":0,"reviews_taken":0}`,
+		"less than nothing": `{"event":"filled","doc_id":"d1","links":["m"],"outcome":{"kind":"nothing"},"facts":-1,"held":0,"reviews_taken":0}`,
+		"not json":          `{`,
+	} {
+		if _, err := DecodeFilledEvent([]byte(bad)); err == nil {
+			t.Fatalf("%s: read", name)
+		}
+	}
+	// A document sent to be filled says so on the wire, and only then.
+	body, err := json.Marshal(ExtractDocument{DocID: "d1", Set: "s", URI: "u", Path: "p", MediaType: "markdown", Artifacts: []string{}, Fill: []string{"mentors"}})
+	if err != nil || !strings.Contains(string(body), `"fill":["mentors"]`) {
+		t.Fatalf("%s %v", body, err)
+	}
+	body, _ = json.Marshal(ExtractDocument{DocID: "d1", Artifacts: []string{}})
+	if strings.Contains(string(body), `"fill"`) {
+		t.Fatalf("an unfilled document sends fill: %s", body)
 	}
 }

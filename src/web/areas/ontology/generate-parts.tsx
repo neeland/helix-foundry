@@ -1,6 +1,13 @@
 import "../data/data.css";
 import "../documents/documents.css";
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import {
+  useEffect,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type Ref,
+  type SetStateAction,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Braces,
@@ -35,7 +42,7 @@ import {
   formatRelative,
   plural,
 } from "../../kit";
-import { useWorkspace } from "../../ui";
+import { canManage, useWorkspace } from "../../ui";
 import { ConnectData } from "../data/connect-data";
 import {
   connectorKindsQuery,
@@ -48,7 +55,7 @@ import { EventSourceSend, useEventSends } from "../data/event-source-send";
 import {
   EVENT_SET_DEFAULTS,
   KINDS,
-  canManage,
+  connectorBadge,
   eventSourceLine,
   eventsConfig,
   eventsTable,
@@ -60,25 +67,33 @@ import {
   setFolders,
   setHolding,
   setSpend,
-  syncBadge,
 } from "../data/model";
+import { needsSignIn } from "../data/sign-ins";
 import { useDataUpload } from "../data/upload";
 import {
   documentQueries,
   documentSetQueries,
 } from "../documents/documents-api";
 import { fileReadLabel, formatBytes, setLabel } from "../documents/model";
-import { goalPrompt, promptDocuments, promptEventSource } from "./goal-prompt";
+import {
+  goalPrompt,
+  promptDocuments,
+  promptEventSource,
+  type GoalPromptInput,
+} from "./goal-prompt";
 import {
   DOCUMENTS_PER_SET,
   MAX_GENERATION_SETS,
   MAX_GOAL,
+  MAX_TABLES,
   eventSourceReadiness,
+  generationSources,
   isEventSourceSet,
   pickerSets,
   setRoom,
   setSourcesText,
 } from "./model";
+import { isSampleConnector, isSampleSet } from "./sample";
 
 // What a generation is asked for, shared by Generate (./generate.tsx), the
 // new-ontology wizard (./new-ontology.tsx) and an unfinished ontology's
@@ -94,8 +109,14 @@ import {
 // of pieces (one of the sets, never listed among them); of a set, every
 // table file Foundry has read is a table of its own.
 //
+// The sample company's connector and set are no source of an ontology of the
+// user's own: every part here leaves them out, as the pages' checks do
+// (isSampleConnector, isSampleSet), unless told `keepSample`: the sample's own
+// ontology, which can still be drafted again.
+//
 // Neither page sends the user to Data. Add data opens the Data area's
-// picker over the page; the new connection's first sync shows in its row
+// picker over the page (connecting by signing in comes back to the page's
+// SignInReturn); the new connection's first sync shows in its row
 // (the connectors query polls while a sync is live) and it counts as chosen
 // once synced. New API source makes one over the page, with its send panel;
 // its row moves on as pieces arrive (it polls while it waits for them, as
@@ -122,11 +143,73 @@ const toggle = (set: ReadonlySet<string>, key: string) => {
 };
 
 /**
- * "What should it serve?": the goal, counted in characters as the WFE does,
- * and a prompt to copy for the user's own AI agent (./goal-prompt.ts) that
- * describes the ontology's chosen connectors, API sources and sets
- * (`chosen` as ConnectorPicker's, `chosenEvents` as EventSourcePicker's,
- * `chosenSets` as SetPicker's) and has it write the goal.
+ * What a goal prompt says of the data (./goal-prompt.ts's inventory): the
+ * workspace's connectors, API sources and sets (never an API source's own,
+ * read as its line's extraction), each marked chosen as `chosen`
+ * (ConnectorPicker's), `chosenEvents` (EventSourcePicker's) and
+ * `chosenSets` (SetPicker's) say; the sample's left out unless
+ * `keepSample`. null until the connectors are read.
+ */
+export function useGoalSources({
+  chosen,
+  chosenEvents,
+  chosenSets,
+  keepSample = false,
+}: {
+  chosen: ReadonlySet<string> | null;
+  chosenEvents: ReadonlyMap<string, FoundryEventSourceMode> | null;
+  chosenSets: ReadonlySet<string> | null;
+  keepSample?: boolean;
+}): Pick<GoalPromptInput, "connectors" | "eventSources" | "sets"> | null {
+  const { id } = useWorkspace();
+  const connectors = useQuery(connectorsQuery(id)),
+    sets = useQuery(documentSetQueries.list(id)),
+    documents = useQuery(documentQueries.workspace(id));
+  // Waits for all three, so a draft from it misses nothing; a set or
+  // document read that failed counts as none.
+  if (!connectors.data || sets.isPending || documents.isPending) return null;
+  const list = (connectors.data.connectors || []).filter(
+    (c) => keepSample || !isSampleConnector(c),
+  );
+  return {
+    connectors: list
+      .filter((c) => !isEventSource(c.kind))
+      .map((c) => ({
+        name: c.name || connectorLabel(c.kind || ""),
+        kind: connectorLabel(c.kind || ""),
+        tables: c.tables || [],
+        chosen: !chosen || chosen.has(c.id),
+      })),
+    eventSources: list
+      .filter((c) => isEventSource(c.kind))
+      .map((c) => ({
+        ...promptEventSource(c, chosenEvents?.get(c.id)),
+        chosen: !!chosenEvents?.has(c.id),
+      })),
+    sets: setFolders(
+      (sets.data || []).filter(
+        (s) => !isEventSourceSet(s) && (keepSample || !isSampleSet(s)),
+      ),
+      documents.data || [],
+    ).map((f) => ({
+      name: setLabel(f.set),
+      description: f.set.description,
+      // A connector's set is counted by the set: its documents (text, or a
+      // Drive PDFs set's PDFs, read or not) aren't among the uploads.
+      ...(f.set.connector
+        ? { documents: f.set.documents || 0, names: [], files: [] }
+        : promptDocuments(f.documents)),
+      chosen: !!chosenSets?.has(f.set.id),
+    })),
+  };
+}
+
+/**
+ * "What do you want to understand?": the goal, counted in characters as the
+ * WFE does, and a prompt to copy for the user's own AI agent
+ * (./goal-prompt.ts) that describes the ontology's chosen data
+ * (useGoalSources) and has it write the goal. `children` go under the field
+ * (the wizard's drafting from the company's research).
  */
 export function GoalPanel({
   goal,
@@ -135,74 +218,45 @@ export function GoalPanel({
   chosen,
   chosenEvents,
   chosenSets,
+  keepSample = false,
+  fieldRef,
+  children,
 }: {
-  goal: string;
+  // null while the goal it starts from is read (or written): the field
+  // waits, so what is typed never races it.
+  goal: string | null;
   setGoal: (goal: string) => void;
   // Its name; "" while it has none.
   ontology: string;
   chosen: ReadonlySet<string> | null;
   chosenEvents: ReadonlyMap<string, FoundryEventSourceMode> | null;
   chosenSets: ReadonlySet<string> | null;
+  keepSample?: boolean;
+  // The goal's field, for a caller to focus once the goal is written.
+  fieldRef?: Ref<HTMLTextAreaElement>;
+  children?: ReactNode;
 }) {
-  const { id, name, notify } = useWorkspace();
-  const connectors = useQuery(connectorsQuery(id)),
-    sets = useQuery(documentSetQueries.list(id)),
-    documents = useQuery(documentQueries.workspace(id));
-  const chars = [...goal.trim()].length,
-    list = connectors.data?.connectors || [];
+  const { name, notify } = useWorkspace();
+  const data = useGoalSources({ chosen, chosenEvents, chosenSets, keepSample });
+  const chars = [...(goal ?? "").trim()].length;
   const copyPrompt = () =>
+    data &&
     navigator.clipboard
       .writeText(
-        goalPrompt({
-          workspace: name,
-          ontology,
-          goal,
-          connectors: list
-            .filter((c) => !isEventSource(c.kind))
-            .map((c) => ({
-              name: c.name || connectorLabel(c.kind || ""),
-              kind: connectorLabel(c.kind || ""),
-              tables: c.tables || [],
-              chosen: !chosen || chosen.has(c.id),
-            })),
-          eventSources: list
-            .filter((c) => isEventSource(c.kind))
-            .map((c) => ({
-              ...promptEventSource(c, chosenEvents?.get(c.id)),
-              chosen: !!chosenEvents?.has(c.id),
-            })),
-          // An API source's own set is its line's, read by extraction.
-          sets: setFolders(
-            (sets.data || []).filter((s) => !isEventSourceSet(s)),
-            documents.data || [],
-          ).map((f) => ({
-            name: setLabel(f.set),
-            description: f.set.description,
-            // A connector's set holds text only, none of it in the uploads.
-            ...(f.set.connector
-              ? { documents: f.set.documents || 0, names: [], files: [] }
-              : promptDocuments(f.documents)),
-            chosen: !!chosenSets?.has(f.set.id),
-          })),
-        }),
+        goalPrompt({ workspace: name, ontology, goal: goal ?? "", ...data }),
       )
       .then(() =>
         notify(
-          "Copied the prompt: paste it into your agent, and its goal here.",
+          "Copied the prompt: paste it into your agent, then paste its goal here.",
         ),
       )
       .catch(() => notify("Couldn’t copy the prompt.", true));
   return (
     <Panel
-      title="What should it serve?"
-      subtitle="The questions people will ask of it, in your words. The agent models what they need. Not sure? Copy a prompt for your own AI agent: it describes what you chose and writes this with you."
+      title="What do you want to understand?"
+      subtitle="For help, copy the prompt into your AI agent."
       actions={
-        <Button
-          size="sm"
-          icon={Copy}
-          disabled={!connectors.data}
-          onClick={copyPrompt}
-        >
+        <Button size="sm" icon={Copy} disabled={!data} onClick={copyPrompt}>
           Copy prompt for your agent
         </Button>
       }
@@ -210,9 +264,12 @@ export function GoalPanel({
       <label className="hf-field on-goal">
         <span className="hf-sr-only">Goal</span>
         <textarea
+          ref={fieldRef}
           rows={4}
           placeholder="e.g. Trace each order from the customer through its shipments and returns"
-          value={goal}
+          value={goal ?? ""}
+          disabled={goal === null}
+          aria-busy={goal === null || undefined}
           onChange={(e) => setGoal(e.target.value)}
           aria-describedby="on-goal-hint"
         />
@@ -222,6 +279,7 @@ export function GoalPanel({
             : `Optional. ${formatNumber(MAX_GOAL - chars)} characters left.`}
         </small>
       </label>
+      {children}
     </Panel>
   );
 }
@@ -235,9 +293,14 @@ export function GoalPanel({
 export function ConnectorPicker({
   chosen,
   setChosen,
+  tables,
+  keepSample = false,
 }: {
   chosen: Set<string> | null;
   setChosen: Dispatch<SetStateAction<Set<string> | null>>;
+  // What the chosen sources hold toward MAX_TABLES (generationSources').
+  tables: number;
+  keepSample?: boolean;
 }) {
   const { id, notify } = useWorkspace(),
     qc = useQueryClient();
@@ -249,7 +312,7 @@ export function ConnectorPicker({
   const [connecting, setConnecting] = useState(false),
     [syncing, setSyncing] = useState("");
   const list = (connectors.data?.connectors || []).filter(
-    (c) => !isEventSource(c.kind),
+    (c) => !isEventSource(c.kind) && (keepSample || !isSampleConnector(c)),
   );
   const usable = list.filter(synced);
   const selected = chosen ?? new Set(usable.map((c) => c.id));
@@ -257,7 +320,7 @@ export function ConnectorPicker({
   const sync = async (c: Connector) => {
     setSyncing(c.id);
     try {
-      await syncConnector(id, c.id);
+      await syncConnector(id, c.id, "setup");
       await qc.invalidateQueries({ queryKey: [id, "connectors"] });
     } catch (e) {
       notify((e as Error).message, true);
@@ -281,7 +344,7 @@ export function ConnectorPicker({
     const ok = synced(c),
       live = isLiveSync(c.lastSync),
       rows = Number(c.lastSync?.rowsSynced || 0),
-      badge = syncBadge(c.lastSync),
+      badge = connectorBadge(c),
       isOpen = open.has(c.id),
       at = lastSynced(c),
       label = connectorLabel(c.kind || "");
@@ -310,12 +373,18 @@ export function ConnectorPicker({
                       ? c.lastSync.error || "its sync failed"
                       : "not synced yet"}
               </small>
+              {needsSignIn(c) && (
+                <small className="on-frozen">
+                  Needs signing in again: its data is frozen as of its last sync
+                  {at ? `, ${formatRelative(at)}` : ""}.
+                </small>
+              )}
             </span>
           </label>
           {!ok && (
             <StatusBadge status={badge.status} label={badge.label} size="sm" />
           )}
-          {!ok && !live && (
+          {!ok && !live && !needsSignIn(c) && (
             <Button
               size="sm"
               icon={RotateCcw}
@@ -361,7 +430,24 @@ export function ConnectorPicker({
   return (
     <Panel
       title="Tables"
-      subtitle="Choose connectors: every table they have synced goes in."
+      subtitle={
+        <>
+          Choose connectors: every table they have synced goes in.
+          {tables > 0 && (
+            <>
+              {" "}
+              <span
+                className={cx(
+                  "on-table-count",
+                  tables > MAX_TABLES && "is-over",
+                )}
+              >
+                {formatNumber(tables)} of {MAX_TABLES} tables
+              </span>
+            </>
+          )}
+        </>
+      }
       padded={false}
       actions={
         list.length > 0 && (
@@ -496,7 +582,8 @@ export function ConnectorPicker({
 /**
  * Connect your data or upload documents: the connectors, the API sources
  * and the document sets a generation drafts from, each picked as
- * ConnectorPicker, EventSourcePicker and SetPicker pick them.
+ * ConnectorPicker, EventSourcePicker and SetPicker pick them, with what
+ * they hold toward MAX_TABLES in the connectors' head.
  */
 export function SourcesPicker({
   chosen,
@@ -506,6 +593,7 @@ export function SourcesPicker({
   chosenSets,
   setChosenSets,
   failed,
+  keepSample = false,
 }: {
   chosen: Set<string> | null;
   setChosen: Dispatch<SetStateAction<Set<string> | null>>;
@@ -514,16 +602,41 @@ export function SourcesPicker({
   chosenSets: Set<string> | null;
   setChosenSets: Dispatch<SetStateAction<Set<string> | null>>;
   failed?: { error: Error; retry: () => void } | null;
+  keepSample?: boolean;
 }) {
+  const { id } = useWorkspace();
+  const connectors = useQuery(connectorsQuery(id)),
+    sets = useQuery(documentSetQueries.list(id)),
+    documents = useQuery(documentQueries.workspace(id));
+  const { tables } = generationSources(
+    {
+      connectorIds: chosen,
+      eventSources: chosenEvents || new Map(),
+      setIds: chosenSets || new Set(),
+    },
+    {
+      connectors: connectors.data?.connectors?.filter(
+        (c) => keepSample || !isSampleConnector(c),
+      ),
+      sets: sets.data?.filter((s) => keepSample || !isSampleSet(s)),
+      documents: documents.data,
+    },
+  );
   return (
     <div className="on-stack">
-      <ConnectorPicker chosen={chosen} setChosen={setChosen} />
+      <ConnectorPicker
+        chosen={chosen}
+        setChosen={setChosen}
+        tables={tables}
+        keepSample={keepSample}
+      />
       <EventSourcePicker chosen={chosenEvents} setChosen={setChosenEvents} />
       <SetPicker
         chosen={chosenSets}
         setChosen={setChosenSets}
         chosenEvents={chosenEvents}
         failed={failed}
+        keepSample={keepSample}
       />
     </div>
   );
@@ -845,11 +958,13 @@ export function SetPicker({
   setChosen,
   chosenEvents,
   failed,
+  keepSample = false,
 }: {
   chosen: Set<string> | null;
   setChosen: Dispatch<SetStateAction<Set<string> | null>>;
   chosenEvents: EventChoices | null;
   failed?: { error: Error; retry: () => void } | null;
+  keepSample?: boolean;
 }) {
   const { id } = useWorkspace();
   const sets = useQuery(documentSetQueries.list(id)),
@@ -878,7 +993,7 @@ export function SetPicker({
     owned,
     ordered: setList,
   } = pickerSets(
-    sets.data || [],
+    (sets.data || []).filter((x) => keepSample || !isSampleSet(x)),
     connectors.data?.connectors || [],
     connectorLabel,
   );
@@ -965,7 +1080,7 @@ export function SetPicker({
           size="sm"
           icon={FileText}
           title="No documents yet"
-          text="Upload contracts and notes (Markdown, MDX, text or PDF), or tables (CSV, TSV, JSON, JSONL or Parquet). They go in a new set, General, chosen here."
+          text="Upload contracts, notes and meeting transcripts (Markdown, MDX, text, PDF or WebVTT), or tables (CSV, TSV, JSON, JSONL or Parquet). They go in a new set, General, chosen here."
           action={upload}
         />
       ) : (

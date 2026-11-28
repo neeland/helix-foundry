@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/helixdb/helix-foundry/backend/access"
 	"log/slog"
 	"maps"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"github.com/helixdb/helix-foundry/backend/ai"
 	"github.com/helixdb/helix-foundry/backend/boost"
 	"github.com/helixdb/helix-foundry/backend/config"
+	"github.com/helixdb/helix-foundry/backend/connector"
 	"github.com/helixdb/helix-foundry/backend/graphproxy"
 	"github.com/helixdb/helix-foundry/backend/ontologyagent"
 	"github.com/helixdb/helix-foundry/backend/ontologyagent/contracttest"
@@ -130,6 +132,14 @@ type memStore struct {
 	version    *model.OntologyVersion
 	generation *model.OntologyGeneration
 	history    []*model.FoundryQuestion
+	// holdings are what each load holds, document by document, and seen what
+	// each question that read part of its load read, and seenItems the
+	// channels its documents were of.
+	holdings  map[string]access.Holdings
+	seen      map[string]*access.Inputs
+	seenItems map[string][]access.ItemRef
+	// olderLoads are loads other than the current ones, by load.
+	olderLoads map[string]model.FoundryLoadInputs
 	// cancelAfter cancels the question once that many appends stored events
 	// (0: never): every write of its attempt then finds no lease.
 	cancelAfter int
@@ -149,6 +159,42 @@ type memStore struct {
 	renews int
 	// aiConfig is the workspace's AI setting; nil is Helix's Claude.
 	aiConfig *model.FoundryAIConfig
+	// grants and currentLoads are what a grantee's question is checked
+	// against: the workspace's grants, and each ontology's current load.
+	grants       []model.FoundryAccessGrant
+	currentLoads map[string]model.FoundryLoadInputs
+	// teams are each user's teams.
+	teams map[string][]string
+	// slack adds a Slack connection, conn-slack, whose source's permissions
+	// sharing says, by reader's email ("agent" for no one).
+	slack   bool
+	sharing map[string][]model.FoundrySourceSharing
+	// botScopes are the scopes of the workspace's Slack bot, by its key;
+	// botErr fails reading them.
+	botScopes map[string]model.SlackBotScope
+	botErr    error
+}
+
+func (s *memStore) FoundrySlackBotScope(_ context.Context, _, credentialID string) (model.SlackBotScope, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.botErr != nil {
+		return nil, s.botErr
+	}
+	scope, ok := s.botScopes[credentialID]
+	if !ok {
+		return nil, foundrystore.ErrNotFound
+	}
+	return scope, nil
+}
+
+func (s *memStore) SourceSharingFor(_ context.Context, _ string, reader *connector.Email) ([]model.FoundrySourceSharing, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reader == nil {
+		return s.sharing["agent"], nil
+	}
+	return s.sharing[reader.String()], nil
 }
 
 func (s *memStore) GetActiveFoundryAIConfig(context.Context, string) (*model.FoundryAIConfig, error) {
@@ -208,7 +254,11 @@ func (s *memStore) GetOntologyGeneration(_ context.Context, _, id string) (*mode
 }
 
 func (s *memStore) ListConnectors(context.Context, string) ([]*model.Connector, error) {
-	return []*model.Connector{{ID: "conn-1", WorkspaceID: "ws-1", Kind: "stripe", Name: "Stripe"}}, nil
+	out := []*model.Connector{{ID: "conn-1", WorkspaceID: "ws-1", Kind: "stripe", Name: "Stripe"}}
+	if s.slack {
+		out = append(out, &model.Connector{ID: "conn-slack", WorkspaceID: "ws-1", Kind: "slack", Name: "Slack"})
+	}
+	return out, nil
 }
 
 // ListFoundryDocumentSets knows set-1, Contracts, and set-notes, a Granola
@@ -236,6 +286,69 @@ func (s *memStore) GetOntologyVersionScope(_ context.Context, ontologyID, id str
 		return []string{}, nil
 	}
 	return *s.version.DocumentSetIDs, nil
+}
+
+func (s *memStore) ListFoundryAccessGrants(_ context.Context, _ string, principals []access.Principal) ([]model.FoundryAccessGrant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.FoundryAccessGrant
+	for _, g := range s.grants {
+		if slices.Contains(principals, g.Principal) {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) ListFoundryCurrentLoadInputs(_ context.Context, _ string, ontologyIDs []string) (map[string]model.FoundryLoadInputs, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]model.FoundryLoadInputs{}
+	for _, id := range ontologyIDs {
+		if l, ok := s.currentLoads[id]; ok {
+			out[id] = l
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) FoundryLoadHoldings(_ context.Context, _, loadID string) (access.Holdings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.holdings[loadID], nil
+}
+
+func (s *memStore) SetFoundryQuestionSeen(_ context.Context, questionID string, seen *access.Inputs, items []access.ItemRef) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen == nil {
+		s.seen, s.seenItems = map[string]*access.Inputs{}, map[string][]access.ItemRef{}
+	}
+	s.seen[questionID], s.seenItems[questionID] = seen, items
+	return nil
+}
+
+func (s *memStore) ListFoundryLoadInputs(_ context.Context, _ string, loadIDs []string) (map[string]model.FoundryLoadInputs, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]model.FoundryLoadInputs{}
+	for _, l := range s.currentLoads {
+		if slices.Contains(loadIDs, l.LoadID) {
+			out[l.LoadID] = l
+		}
+	}
+	for id, l := range s.olderLoads {
+		if slices.Contains(loadIDs, id) {
+			out[id] = l
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) FoundryTeamsOf(_ context.Context, _, userID string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.teams[userID], nil
 }
 
 func (s *memStore) ListFoundryQuestionHistory(context.Context, *model.FoundryQuestion, int) ([]*model.FoundryQuestion, error) {
@@ -396,8 +509,9 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(func() { _ = proxy.Close() })
 	task := &Task{
 		cfg: cfg.Foundry.Ask, queue: store, boosts: store, workerID: "w1", closeFn: func() error { return nil }, slots: make(chan struct{}, cfg.Foundry.Ask.Concurrency),
-		now:    func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) },
-		runner: &runner{db: store, dbs: store, boosts: store, agent: startAgent(t, agent), ai: resolver, cfg: &cfg, workerID: "w1", proxy: proxy, flushEvery: 5 * time.Millisecond},
+		now: func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) },
+		runner: &runner{db: store, dbs: store, people: emails{}, boosts: store, agent: startAgent(t, agent), ai: resolver, cfg: &cfg, workerID: "w1", proxy: proxy,
+			flushEvery: 5 * time.Millisecond},
 	}
 	return &harness{task: task, store: store, agent: agent, gateway: g, ai: resolver}
 }
@@ -416,7 +530,7 @@ const (
 		`"citations":[{"marker":"c1","evidence_id":"e1","target":{"entity":{"type":"Customer","id":"acme"}}},` +
 		`{"marker":"c2","evidence_id":"e1","target":{"result":{"evidence_id":"e1"}}}],"queries":[],` +
 		`"usage":{"input":1000,"cache_read":200,"cache_write":300,"output":400,"usd":0.031}}`
-	cannotResult = `{"status":"cannot_answer","reason":"No link says who signed.","gap":"A signed_by link.","queries":[],` +
+	cannotResult = `{"status":"cannot_answer","reason":"No link says who signed.","gap":"A signed_by link.","kind":"undeclared_relation","queries":[],` +
 		`"usage":{"input":10,"cache_read":0,"cache_write":0,"output":5,"usd":0.002}}`
 	budgetResult = `{"status":"budget_exhausted","queries":[],"usage":{"input":10,"cache_read":0,"cache_write":0,"output":5,"usd":0.5}}`
 )
@@ -430,7 +544,7 @@ func failedResult(reason ontologyagent.AskFailure) string {
 // agent refused, and the answer that ended the question, which has neither.
 var askEvents = []string{
 	`{"event":"started","model":"claude-sonnet-5-5","provider":"anthropic"}`,
-	`{"event":"tool_call","call_id":"c1","tool":"query","input":{"start":{"type":"Customer"}}}`,
+	`{"event":"tool_call","call_id":"c1","tool":"query","input":{"query":{"start":{"type":"Customer"}}}}`,
 	`{"event":"tool_result","call_id":"c1","evidence_id":"e1","summary":"2 rows"}`,
 	`{"event":"tool_call","call_id":"c2","tool":"find_entities","input":{"type":"Planet","by":"name","value":"Mars"}}`,
 	"{\"event\":\"tool_result\",\"call_id\":\"c2\",\"summary\":\"find_entities\",\"error\":\"no type `Planet`\"}",
@@ -594,14 +708,51 @@ func TestAnswer(t *testing.T) {
 		case req.Goal != "Track who signs our contracts" || fmt.Sprint(req.Catalog) != fmt.Sprint(catalog):
 			t.Fatalf("goal %q, catalog %+v", req.Goal, req.Catalog)
 		case req.Question != "Which customers signed this year?" || req.Focus == nil ||
-			*req.Focus != (ontologyagent.EntityRef{Type: "Customer", ID: "scus_1"}) || req.AsOf != "2026-10-19T11:59:00Z":
+			req.Focus.Type != "Customer" || req.Focus.ID != "scus_1" || req.Focus.Key != nil || req.AskedAt != "2026-10-19T11:59:00Z":
 			t.Fatalf("question = %+v", req)
 		case len(req.History) != 1 || req.History[0] != (ontologyagent.AskTurn{Question: "Who are our customers?", Answer: "Acme signed [c1].\n\n- Globex [c2]"}):
 			t.Fatalf("history = %+v", req.History)
-		case req.Limits != (ontologyagent.Limits{MaxUSD: 0.5, MaxSteps: 20, MaxWallSecs: 240}):
+		case req.Limits != (ontologyagent.AskLimits{MaxUSD: 0.5, MaxSteps: 20, MaxWallSecs: 240, Read: ontologyagent.AskReadLimits{WallMS: 5000, ScanEntities: 20000}}):
 			t.Fatalf("limits = %+v", req.Limits)
 		case !strings.HasPrefix(req.Helix.URL, "http://127.0.0.1:") || req.Helix.Token == "" || req.Helix.TimeoutSecs != 30:
 			t.Fatalf("helix = %+v", req.Helix)
+		}
+	})
+
+	// A question asked as of a day sends it as valid_at beside when it was
+	// asked (contract 4.28.0), in a request the agent accepts; one asked as of
+	// now sends no valid_at.
+	t.Run("asks as of the question's day", func(t *testing.T) {
+		h := newHarness(t)
+		q := question(1)
+		day := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		q.ValidAt = &day
+		if settled := h.run(t, q); len(settled) != 1 || settled[0].Status != model.FoundryQuestionAnswered {
+			t.Fatalf("settled %+v", settled)
+		}
+		body := h.agent.calls()[0]
+		if err := contracttest.Validate(t, contracttest.Schema(t, "ask_request.json"), []byte(body)); err != nil {
+			t.Fatalf("the request does not match ask_request.json: %v", err)
+		}
+		req, _ := decodeAsk(t, body)
+		if req.AskedAt != "2026-10-19T11:59:00Z" || req.ValidAt != "2026-03-01" {
+			t.Fatalf("asked_at %q, valid_at %q", req.AskedAt, req.ValidAt)
+		}
+		// Accepted as of a day the API's clock reached before the database's
+		// created_at did, it is asked no earlier than that day.
+		ahead := newHarness(t)
+		early := question(1)
+		next := early.CreatedAt.UTC().Truncate(24*time.Hour).AddDate(0, 0, 1)
+		early.ValidAt = &next
+		ahead.run(t, early)
+		req, _ = decodeAsk(t, ahead.agent.calls()[0])
+		if req.AskedAt != next.Format(time.RFC3339) || req.ValidAt != next.Format(time.DateOnly) {
+			t.Fatalf("asked_at %q, valid_at %q", req.AskedAt, req.ValidAt)
+		}
+		plain := newHarness(t)
+		plain.run(t, question(1))
+		if body := plain.agent.calls()[0]; strings.Contains(body, "valid_at") || !strings.Contains(body, `"asked_at":"2026-10-19T11:59:00Z"`) {
+			t.Fatalf("a question as of now sent %s", body)
 		}
 	})
 
@@ -629,6 +780,24 @@ func TestAnswer(t *testing.T) {
 			if got := <-left; got < want || got > bound {
 				t.Fatalf("info after %s: the agent's call had %s left, want at least %s and at most %s", delay, got, want, bound)
 			}
+		}
+	})
+
+	// Each read of the question runs under the deployment's caps, not the
+	// agent's own: a local install raises them for reads over a month of
+	// rows, and a question set past them reads within them all the same.
+	t.Run("sends the configured caps of each read", func(t *testing.T) {
+		h := newHarness(t)
+		h.task.runner.cfg.Foundry.Ask.ReadWallMS, h.task.runner.cfg.Foundry.Ask.ReadScanEntities = 30_000, 100_000
+		if settled := h.run(t, question(1)); len(settled) != 1 || settled[0].Status != model.FoundryQuestionAnswered {
+			t.Fatalf("settled %+v", settled)
+		}
+		raw := h.agent.calls()[0]
+		if err := contracttest.Validate(t, contracttest.Schema(t, "ask_request.json"), []byte(raw)); err != nil {
+			t.Fatalf("the request does not match ask_request.json: %v", err)
+		}
+		if req, _ := decodeAsk(t, raw); req.Limits.Read != (ontologyagent.AskReadLimits{WallMS: 30_000, ScanEntities: 100_000}) {
+			t.Fatalf("read caps = %+v", req.Limits.Read)
 		}
 	})
 
@@ -669,9 +838,10 @@ func TestAnswer(t *testing.T) {
 	// the agent gives; it keeps the result and is charged what it spent.
 	t.Run("words each failure's reason", func(t *testing.T) {
 		for reason, want := range map[ontologyagent.AskFailure]string{
-			ontologyagent.AskModelFailed: "could not be reached", ontologyagent.AskModelRefused: "declined",
-			ontologyagent.AskNoAnswer: "without an answer", ontologyagent.AskLoadUnknown: "no longer in the database",
-			ontologyagent.AskLoadMismatch: "another version", ontologyagent.AskStoreFailed: "graph could not be read",
+			ontologyagent.AskModelFailed: "provider is busy", ontologyagent.AskModelRefused: "declined",
+			ontologyagent.AskModelTimeout: "provider stopped responding", ontologyagent.AskNoAnswer: "without an answer",
+			ontologyagent.AskLoadUnknown: "no longer in the database", ontologyagent.AskLoadMismatch: "another version",
+			ontologyagent.AskStoreFailed: "graph could not be read",
 		} {
 			h := newHarness(t)
 			h.agent.ask = answer(failedResult(reason))
@@ -978,6 +1148,42 @@ func TestRetries(t *testing.T) {
 		}
 	})
 
+	// The agent's internal error is its bug on this question: retried once,
+	// whatever max_attempts says, so a raised max_attempts can't charge a
+	// panic's cap more often, and logged as an error with its code and
+	// description; the stored copy is any stopped attempt's. Other codes
+	// still retry to max_attempts, warned of.
+	t.Run("retries the agent's internal error once", func(t *testing.T) {
+		const description = "the ask failed: a panic at crates/x.rs:1:2: boom"
+		const says = "the question stopped before an answer; Helix will retry"
+		for name, tc := range map[string]struct {
+			code             codes.Code
+			attempt          int
+			retried          bool
+			says, level, not string
+		}{
+			"an internal error on the first attempt":     {codes.Internal, 1, true, says, "ERROR", "WARN"},
+			"an internal error on the second attempt":    {codes.Internal, 2, false, says + " (gave up after 2 attempts)", "ERROR", "WARN"},
+			"an unavailable agent on the second attempt": {codes.Unavailable, 2, true, says, "WARN", "ERROR"},
+			"an unknown error on the second attempt":     {codes.Unknown, 2, true, says, "WARN", "ERROR"},
+			"an unavailable agent on the last attempt":   {codes.Unavailable, 5, false, says + " (gave up after 5 attempts)", "WARN", "ERROR"},
+		} {
+			h := newHarness(t)
+			h.task.cfg.MaxAttempts = 5
+			h.agent.ask = func(string, agentv1.Agent_AskServer) error { return status.Error(tc.code, description) }
+			settled, logged := h.runLogged(t, question(tc.attempt))
+			if len(settled) != 1 || settled[0].Error != tc.says || (settled[0].RetryAt != nil) != tc.retried ||
+				(settled[0].Status == model.FoundryQuestionFailed) == tc.retried || settled[0].Uncounted {
+				t.Fatalf("%s: settled %+v", name, settled)
+			}
+			if !strings.Contains(logged, `"level":"`+tc.level+`","msg":"question attempt failed"`) ||
+				strings.Contains(logged, `"level":"`+tc.not+`","msg":"question attempt failed"`) ||
+				strings.Contains(logged, `"code":"Internal","description":"`+description+`"`) != (tc.code == codes.Internal) {
+				t.Fatalf("%s: logged %s", name, logged)
+			}
+		}
+	})
+
 	// A failed flush keeps its events for the next one, so none is lost or reordered.
 	t.Run("keeps events a flush failed to store", func(t *testing.T) {
 		h := newHarness(t)
@@ -1052,7 +1258,7 @@ func TestFailures(t *testing.T) {
 	t.Run("fails a focus that isn't an entity without asking", func(t *testing.T) {
 		h := newHarness(t)
 		q := question(1)
-		q.Focus = json.RawMessage(`{"type":"Customer","key":"c1"}`)
+		q.Focus = json.RawMessage(`{"type":"Customer","id":"scus_1","key":"c1"}`)
 		settled := h.run(t, q)
 		if len(settled) != 1 || settled[0].Status != model.FoundryQuestionFailed || !strings.Contains(settled[0].Error, "focus is not an entity") ||
 			len(h.agent.calls()) != 0 {
@@ -1206,7 +1412,7 @@ func TestModelKeys(t *testing.T) {
 			want string
 			ops  bool
 		}{
-			"Helix's key refused":     {false, "the model could not be reached; ask again", true},
+			"Helix's key refused":     {false, "Helix's model account can't take questions right now; on-call has been told, so try again later", true},
 			"the owner's key refused": {true, "Claude refused the API key. An owner can enter a new one in Settings › AI models.", false},
 		} {
 			h := newHarness(t)

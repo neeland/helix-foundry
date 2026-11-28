@@ -7,8 +7,8 @@ import {
   type FoundryPlanResponse,
   type OpenBillingPortalResponse,
 } from "../../../shared/wfe";
+import { trackEvent } from "../../analytics";
 import { ApiError, api } from "../../api";
-import type { WorkspaceRole } from "../../ui";
 
 // Foundry Free, Pro and Max.
 // Autumn is the system of record and the WFE reads it live on every call, so
@@ -37,6 +37,22 @@ export const PLAN_PRICE: Record<Tier, string> = {
   free: "$0",
   pro: "$100",
   max: "$500",
+};
+
+/**
+ * What each plan includes, as Plan & billing and the site's agent pages
+ * (src/server/agent-context.ts) list it. Every plan has every connector;
+ * paid plans sync more often (the WFE's plan rules: Free daily, Pro hourly
+ * reading only what changed, Max every 15 minutes).
+ */
+export const PLAN_FEATURES: Record<Tier, readonly string[]> = {
+  free: [
+    "Every connector, PostgreSQL, MySQL, S3 and API sources included",
+    "Daily syncs and synced tables",
+    "Ontology generation and versions",
+  ],
+  pro: ["Everything in Free", "Hourly syncs that read only what changed"],
+  max: ["Everything in Free", "Syncs every 15 minutes"],
 };
 
 const WFE_TIER: Record<PaidTier, FoundryPaidTier> = {
@@ -77,10 +93,6 @@ export function planSummary(plan: FoundryPlan | undefined): PlanSummary {
     periodEnd: end && !Number.isNaN(end.getTime()) ? end : null,
   };
 }
-
-/** Owners and admins hold workspace.billing.manage and workspace.members.manage. */
-export const canManage = (role: WorkspaceRole) =>
-  role === "owner" || role === "admin";
 
 export const planKey = (workspaceId: string) => [workspaceId, "foundry-plan"];
 export const planQuery = (workspaceId: string) => ({
@@ -178,12 +190,20 @@ export async function startCheckout({
 }
 
 /** Cancels or resumes whichever paid plan the workspace holds. */
-export const cancelPlan = async (workspaceId: string) =>
-  (await api<FoundryPlanResponse>("/v1/foundry/plan:cancel", { workspaceId }))
-    .plan || {};
-export const resumePlan = async (workspaceId: string) =>
-  (await api<FoundryPlanResponse>("/v1/foundry/plan:resume", { workspaceId }))
-    .plan || {};
+export const cancelPlan = async (workspaceId: string) => {
+  const { plan } = await api<FoundryPlanResponse>("/v1/foundry/plan:cancel", {
+    workspaceId,
+  });
+  trackEvent("plan_cancelled");
+  return plan || {};
+};
+export const resumePlan = async (workspaceId: string) => {
+  const { plan } = await api<FoundryPlanResponse>("/v1/foundry/plan:resume", {
+    workspaceId,
+  });
+  trackEvent("plan_resumed");
+  return plan || {};
+};
 
 /** The hosted billing portal's URL (invoices, payment methods). */
 export async function billingPortalUrl(workspaceId: string) {

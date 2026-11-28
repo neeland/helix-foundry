@@ -11,8 +11,8 @@ import {
   EVENT_SET_DEFAULTS,
   KINDS,
   MAX_NAME_BYTES,
-  canManage,
   configKind,
+  databuddyWebsites,
   emptyForm,
   eventCapacity,
   eventSourceLine,
@@ -47,6 +47,7 @@ import {
   setSpend,
   sourceSummary,
   suggestedName,
+  signInConfig,
   syncBadge,
   tableSelection,
   textFieldChoices,
@@ -69,7 +70,7 @@ const connector = (c: Partial<Connector>): Connector => ({
 });
 
 describe("kinds and roles", () => {
-  it("knows the WFE's fourteen kinds, which are databases and which offer tables", () => {
+  it("knows the WFE's sixteen kinds, which are databases and which offer tables", () => {
     expect(KINDS).toEqual([
       "stripe",
       "workos",
@@ -81,11 +82,17 @@ describe("kinds and roles", () => {
       "slack",
       "notion",
       "google",
+      "databuddy",
+      "attio",
       "postgres",
       "mysql",
       "s3",
       "events",
     ]);
+    expect(isKnownKind("databuddy")).toBe(true);
+    expect(isDatabase("databuddy")).toBe(false);
+    expect(isKnownKind("attio")).toBe(true);
+    expect(isDatabase("attio")).toBe(false);
     expect(isKnownKind("events")).toBe(true);
     expect(isKnownKind("google")).toBe(true);
     expect(isKnownKind("gdrive")).toBe(false);
@@ -108,12 +115,6 @@ describe("kinds and roles", () => {
     expect(isEventSource("event")).toBe(false);
     expect(isEventSource("Events")).toBe(false);
     expect(isEventSource("")).toBe(false);
-  });
-
-  it("lets owners and admins manage connectors, not members", () => {
-    expect(canManage("owner")).toBe(true);
-    expect(canManage("admin")).toBe(true);
-    expect(canManage("member")).toBe(false);
   });
 });
 
@@ -1160,8 +1161,10 @@ describe("credential forms", () => {
     // events, as the WFE's defaults do.
     expect(emptyForm("slack")).toEqual({
       kind: "slack",
+      credential: "token",
       botToken: "",
       historyDays: "90",
+      noticeVersion: 0,
     });
     expect(emptyForm("notion")).toEqual({ kind: "notion", token: "" });
     expect(emptyForm("google")).toEqual({
@@ -1174,14 +1177,22 @@ describe("credential forms", () => {
 
   it("sends Slack's, Notion's and Google Workspace's credentials trimmed, with their days", () => {
     expect(
-      toConfig({ kind: "slack", botToken: " xoxb-1-2 \n", historyDays: "30" }),
+      toConfig({
+        ...emptyForm("slack"),
+        botToken: " xoxb-1-2 \n",
+        historyDays: "30",
+      } as ConnectionForm),
     ).toEqual({ slack: { botToken: "xoxb-1-2", historyDays: 30 } });
     expect(toConfig(emptyForm("slack"))).toEqual({
       slack: { botToken: "", historyDays: 90 },
     });
     // Blank days are left to the WFE's default.
     expect(
-      toConfig({ kind: "slack", botToken: "xoxb-1", historyDays: "" }),
+      toConfig({
+        ...emptyForm("slack"),
+        botToken: "xoxb-1",
+        historyDays: "",
+      } as ConnectionForm),
     ).toEqual({ slack: { botToken: "xoxb-1", historyDays: 0 } });
     expect(toConfig({ kind: "notion", token: "\tntn_1 " })).toEqual({
       notion: { token: "ntn_1" },
@@ -1238,6 +1249,105 @@ describe("credential forms", () => {
         eventDays: 30,
       },
     });
+  });
+
+  it("sends a Databuddy key with its websites and days of history", () => {
+    expect(emptyForm("databuddy")).toEqual({
+      kind: "databuddy",
+      apiKey: "",
+      websiteIds: "",
+      historyDays: "90",
+    });
+    expect(
+      toConfig({
+        kind: "databuddy",
+        apiKey: " dbdy_1 \n",
+        websiteIds: "web_a\n web_b, ,web_c",
+        historyDays: "30",
+      }),
+    ).toEqual({
+      databuddy: {
+        apiKey: "dbdy_1",
+        websiteIds: ["web_a", "web_b", "web_c"],
+        historyDays: 30,
+      },
+    });
+    expect(toConfig(emptyForm("databuddy"))).toEqual({
+      databuddy: { apiKey: "", websiteIds: [], historyDays: 90 },
+    });
+    expect(
+      toConfig({
+        ...emptyForm("databuddy"),
+        historyDays: "",
+      } as ConnectionForm),
+    ).toEqual({ databuddy: { apiKey: "", websiteIds: [], historyDays: 0 } });
+    // An edit's blank key is sent blank, so the WFE keeps the stored one.
+    const edit = formFromConfig("databuddy", {
+      databuddy: { apiKey: "", websiteIds: ["web_a", "web_b"], historyDays: 7 },
+    });
+    expect(edit).toEqual({
+      kind: "databuddy",
+      apiKey: "",
+      websiteIds: "web_a\nweb_b",
+      historyDays: "7",
+    });
+    expect(toConfig(edit)).toEqual({
+      databuddy: { apiKey: "", websiteIds: ["web_a", "web_b"], historyDays: 7 },
+    });
+    expect(formFromConfig("databuddy", { databuddy: {} })).toEqual(
+      emptyForm("databuddy"),
+    );
+    expect(databuddyWebsites(" , \n")).toEqual([]);
+    expect(hasCredential(emptyForm("databuddy"))).toBe(false);
+    expect(
+      hasCredential({
+        ...emptyForm("databuddy"),
+        apiKey: "dbdy_1",
+      } as ConnectionForm),
+    ).toBe(true);
+    expect(suggestedName(emptyForm("databuddy"))).toBe("Databuddy");
+    // Databuddy connects with a key only.
+    expect(signInConfig(emptyForm("databuddy"))).toBeUndefined();
+    const summary = (websiteIds?: string[]) =>
+      sourceSummary(
+        connector({ kind: "databuddy", config: { databuddy: { websiteIds } } }),
+      );
+    expect(summary()).toBe("Every website");
+    expect(summary(["web_a", "web_b"])).toBe("web_a, web_b");
+    expect(summary(["a", "b", "c"])).toBe("3 websites");
+  });
+
+  it("sends an Attio access token, trimmed, and nothing else", () => {
+    const token = "a".repeat(60) + "WXYZ";
+    expect(emptyForm("attio")).toEqual({ kind: "attio", apiKey: "" });
+    expect(toConfig({ kind: "attio", apiKey: ` ${token}\n` })).toEqual({
+      attio: { apiKey: token },
+    });
+    // A blank token on an edit keeps the stored one.
+    expect(toConfig(emptyForm("attio"))).toEqual({ attio: { apiKey: "" } });
+    // The token never comes back, and Attio has no other setting.
+    expect(formFromConfig("attio", { attio: { apiKey: "" } })).toEqual(
+      emptyForm("attio"),
+    );
+    expect(formFromConfig("attio", { notion: {} })).toEqual(emptyForm("attio"));
+    expect(hasCredential(emptyForm("attio"))).toBe(false);
+    expect(hasCredential({ kind: "attio", apiKey: " " })).toBe(false);
+    expect(hasCredential({ kind: "attio", apiKey: token })).toBe(true);
+    expect(suggestedName({ kind: "attio", apiKey: token })).toBe("Attio");
+    // Signed in, Attio sends no settings.
+    expect(signInConfig({ kind: "attio", apiKey: token })).toEqual({
+      attio: {},
+    });
+    // Where it reads from is the token's hint.
+    expect(
+      sourceSummary(
+        connector({
+          kind: "attio",
+          config: { attio: {} },
+          secretHint: "…WXYZ",
+        }),
+      ),
+    ).toBe("…WXYZ");
   });
 
   it("sends API keys trimmed and nothing else", () => {
@@ -1401,7 +1511,10 @@ describe("credential forms", () => {
     ).toBe(true);
     expect(hasCredential(emptyForm("slack"))).toBe(false);
     expect(
-      hasCredential({ kind: "slack", botToken: "xoxb-1", historyDays: "" }),
+      hasCredential({
+        ...emptyForm("slack"),
+        botToken: "xoxb-1",
+      } as ConnectionForm),
     ).toBe(true);
     expect(hasCredential({ kind: "notion", token: " " })).toBe(false);
     expect(hasCredential({ kind: "notion", token: "ntn_1" })).toBe(true);
@@ -1558,7 +1671,7 @@ describe("editing a stored connector", () => {
     // with the credential blank; a sparse config takes the defaults.
     expect(
       formFromConfig("slack", { slack: { botToken: "", historyDays: 30 } }),
-    ).toEqual({ kind: "slack", botToken: "", historyDays: "30" });
+    ).toEqual({ ...emptyForm("slack"), historyDays: "30" });
     expect(formFromConfig("slack", { slack: { historyDays: 0 } })).toEqual(
       emptyForm("slack"),
     );
@@ -2266,5 +2379,66 @@ describe("S3", () => {
       ["1.10", "3.00"],
       [null, null],
     ]);
+  });
+});
+
+describe("signInConfig", () => {
+  it("sends each kind's settings without its credential", () => {
+    expect(
+      signInConfig({
+        kind: "github",
+        token: "ghp_ignored",
+        repos: "acme/api\nhttps://github.com/acme/web",
+        reviewDays: "30",
+      }),
+    ).toEqual({ github: { repos: ["acme/api", "acme/web"], reviewDays: 30 } });
+    expect(
+      signInConfig({
+        ...emptyForm("slack"),
+        botToken: "xoxb-1",
+        historyDays: "45",
+      } as ConnectionForm),
+    ).toEqual({ slack: { historyDays: 45 } });
+    expect(
+      signInConfig({
+        kind: "posthog",
+        apiKey: "phx_1",
+        region: "us",
+        host: "",
+        projectId: " 12345 ",
+        eventDays: "60",
+      }),
+    ).toEqual({ posthog: { region: "us", projectId: "12345", eventDays: 60 } });
+    // Signed in, Google reads as the person: no key, and no one to act as.
+    expect(
+      signInConfig({
+        kind: "google",
+        serviceAccountKey: "{}",
+        subject: "admin@example.com",
+        eventDays: "30",
+      }),
+    ).toEqual({ google: { eventDays: 30 } });
+    for (const kind of ["linear", "calcom", "stripe", "attio"] as const)
+      expect(signInConfig({ kind, apiKey: "secret" })).toEqual({ [kind]: {} });
+    expect(signInConfig({ kind: "notion", token: "ntn_1" })).toEqual({
+      notion: {},
+    });
+  });
+
+  it("has none for PostHog beyond US Cloud, or a kind that can't sign in", () => {
+    for (const region of ["eu", "custom"] as const)
+      expect(
+        signInConfig({
+          kind: "posthog",
+          apiKey: "",
+          region,
+          host: region === "custom" ? "https://posthog.example.com" : "",
+          projectId: "",
+          eventDays: "30",
+        }),
+        region,
+      ).toBeUndefined();
+    expect(signInConfig(emptyForm("granola"))).toBeUndefined();
+    expect(signInConfig(emptyForm("postgres"))).toBeUndefined();
   });
 });

@@ -1,6 +1,7 @@
 import type {
   DocumentExtraction,
   DocumentMediaType,
+  DocumentNameOutcome,
   DocumentRead,
   DocumentReadOutcome,
   DocumentSetReader,
@@ -14,8 +15,9 @@ import type {
 } from "../../../shared/wfe";
 import type { Status } from "../../kit";
 import { plural } from "../../kit/util";
-import { setFolders, type SetFolder } from "../data/model";
 import type { Span } from "../explore/model";
+import { isSampleSet } from "../ontology/sample";
+import { isRecord } from "../../../shared/json";
 
 // The documents' logic, kept apart from their components so it is tested
 // on its own: what may be uploaded and how a document or set may be named,
@@ -61,9 +63,10 @@ export type TableSource = "csv" | "tsv" | "jsonl" | "parquet";
  * click away; MDX too, never compiled or run, its frontmatter a code block),
  * plain text as it is, JSON as a tree (its source a click away), a table's
  * first rows in a grid, a PDF's text once read (its pages in the browser's
- * viewer a click away), and a type this page doesn't know as text with a
- * download. A PDF's pages, Parquet tables and `unknown` read the bytes
- * (`:bytes`); the others, and a PDF's text, the text (`:content`).
+ * viewer a click away), a WebVTT transcript as its turns, as ontologies
+ * read it (its cues a click away), and a type this page doesn't know as
+ * text with a download. A PDF's pages, Parquet tables and `unknown` read the
+ * bytes (`:bytes`); the others, and a PDF's text, the text (`:content`).
  */
 export type DocumentViewer =
   | { kind: "markdown"; mdx: boolean }
@@ -71,12 +74,14 @@ export type DocumentViewer =
   | { kind: "json" }
   | { kind: "table"; source: TableSource }
   | { kind: "pdf" }
+  | { kind: "transcript" }
   | { kind: "unknown" };
 
 /**
  * How ontologies read a format (the WFE's FoundryReadKind):
- * - text (Markdown, MDX, text): loads read its text for what the version's
- *   routes say it fills;
+ * - text (Markdown, MDX, text, WebVTT): loads read its text for what the
+ *   version's routes say it fills; a WebVTT transcript's text is its turns,
+ *   a line each with its start and speaker (src/shared/transcript.ts);
  * - table (CSV, TSV, JSON, JSONL, Parquet): Foundry reads it once, when its
  *   upload completes, as a table of its own that a version's mappings name
  *   by the document's id; never read as text;
@@ -173,6 +178,14 @@ export const DOCUMENT_FORMATS: readonly DocumentFormat[] = [
     kind: "pdf",
     maxBytes: MAX_FILE_BYTES,
   },
+  {
+    mediaType: "text/vtt",
+    name: "WebVTT",
+    extensions: [".vtt"],
+    viewer: { kind: "transcript" },
+    kind: "text",
+    maxBytes: MAX_TEXT_BYTES,
+  },
 ];
 
 /** The formats by name, as copy lists them: "Markdown, text, …, Parquet, or PDF". */
@@ -264,7 +277,8 @@ const STATES: Partial<
 
 /**
  * What reading a document has come to, from the WFE's `read`. A failure
- * with no message is said in the words of its code.
+ * with no message is said in the words of its code, and what to do: upload
+ * a fixed file, or, for a connection's document, fix it at its source.
  *
  * @example
  * fileRead({ id: "d", status: "uploaded", read: { state: "FOUNDRY_FILE_READ_STATE_READY", rows: "12" } }); // { state: "ready", rows: 12 }
@@ -303,7 +317,12 @@ export function fileRead(d: FoundryDocument): FileRead {
             (/[.!?]$/.test(message) ? "" : ".")
           : code === "too_large"
             ? "It is past a limit of what Foundry reads. Split it into smaller files."
-            : `It isn’t ${formatOf(d.mediaType)?.name || "what its type says"}. Upload a fixed file.`,
+            : `It isn’t ${formatOf(d.mediaType)?.name || "what its type says"}. ${
+                // A connection's (a Drive PDF) is read again when it changes.
+                d.source
+                  ? "Fix it where it is kept, and the next sync reads it again."
+                  : "Upload a fixed file."
+              }`,
       };
     }
     case undefined:
@@ -312,8 +331,8 @@ export function fileRead(d: FoundryDocument): FileRead {
 }
 
 /**
- * Whether ontologies read a document as text: Markdown, MDX and text, and a
- * PDF once its text is read. A table file never is: its rows load through
+ * Whether ontologies read a document as text: Markdown, MDX, text and
+ * WebVTT, and a PDF once its text is read. A table file never is: its rows load through
  * mappings.
  *
  * @example
@@ -387,7 +406,7 @@ export function kindText(d: FoundryDocument, setName: string) {
  * slash, backslash or control character.
  *
  * @example
- * fileProblem({ name: "deck.docx", size: 10 }); // "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, or PDF files can be uploaded."
+ * fileProblem({ name: "deck.docx", size: 10 }); // "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, PDF, or WebVTT files can be uploaded."
  */
 export function fileProblem(file: { name: string; size: number }) {
   const name = file.name.trim();
@@ -613,6 +632,33 @@ const failures: Record<NonNullable<ExtractionError["code"]>, string> = {
   model: "The model couldn’t read it.",
   store: "The database couldn’t store what was read.",
 };
+// Why the model couldn't read a document, by its failure class
+// (ExtractionError.modelFailure); any other class is "The model couldn’t
+// read it." Helix reads again on its own what the provider's quota, account
+// or a busy provider left unread.
+const modelFailures: Record<string, string> = {
+  quota:
+    "The model provider’s quota or credit ran out, so the model couldn’t read it.",
+  auth: "The model provider refused the account, so the model couldn’t read it.",
+  permission:
+    "The model provider refused the account, so the model couldn’t read it.",
+  not_found:
+    "The model provider refused the model, so the model couldn’t read it.",
+  unavailable: "The model provider was busy, so the model couldn’t read it.",
+  rate_limited: "The model provider was busy, so the model couldn’t read it.",
+  timeout: "The model provider was busy, so the model couldn’t read it.",
+  context_too_long: "It was too long for the model to read.",
+  truncated: "It was too long for the model to read.",
+};
+const rereads = new Set([
+  "quota",
+  "auth",
+  "permission",
+  "not_found",
+  "unavailable",
+  "rate_limited",
+  "timeout",
+]);
 /**
  * Why reading a document failed, in a sentence, and whether a load retries
  * it. A load records a PDF whose text couldn't be read with its read's code
@@ -620,7 +666,8 @@ const failures: Record<NonNullable<ExtractionError["code"]>, string> = {
  * before its text was read (an older load) is read by the next load.
  *
  * @example
- * failureText({ code: "model", retryable: true }); // "The model couldn’t read it. The next load tries again."
+ * failureText({ code: "model", retryable: true, modelFailure: "context_too_long" }); // "It was too long for the model to read. The next load tries again."
+ * failureText({ code: "model", retryable: true, modelFailure: "quota" }); // "The model provider’s quota or credit ran out, so the model couldn’t read it. Helix tries again on its own."
  * failureText(
  *   { code: "unsupported" },
  *   { id: "d", status: "uploaded", mediaType: "application/pdf", read: { state: "FOUNDRY_FILE_READ_STATE_FAILED", error: { message: "Scanned PDF: no text to read." } } },
@@ -638,8 +685,16 @@ export function failureText(
         : read.state === "ready"
           ? "Its text wasn’t read when this load ran. The next load reads it."
           : "Foundry couldn’t read its text."
-      : failures[error?.code || "model"] || failures.model;
-  return error?.retryable ? `${why} The next load tries again.` : why;
+      : error?.code === "model" && error.modelFailure
+        ? modelFailures[error.modelFailure] || failures.model
+        : failures[error?.code || "model"] || failures.model;
+  if (!error?.retryable) return why;
+  // One whose class wasn't kept (failed before Foundry kept it) is read
+  // again as the passing ones are.
+  return error.code === "model" &&
+    (!error.modelFailure || rereads.has(error.modelFailure))
+    ? `${why} Helix tries again on its own.`
+    : `${why} The next load tries again.`;
 }
 
 const isLive = (j?: GraphJob | null) =>
@@ -719,72 +774,6 @@ export function extractionBadge(x: DocumentExtraction): {
   }
 }
 
-/** A document's dot in an ontology's documents explorer: one of four colours. */
-export type DocumentDot = {
-  // Orange, red, green, and grey (waiting, or not read).
-  status: Extract<
-    Status,
-    "review" | "failed" | "succeeded" | "queued" | "canceled"
-  >;
-  label: string;
-};
-
-/**
- * What an ontology's current load made of a document, as its dot in the
- * Ontologies panel's documents explorer, in the words of the documents
- * list's filters and `documentBadge`: orange when it needs review, red when
- * it couldn't be read (a PDF's says why), green when read; grey while it
- * waits (uploading, a PDF's text being read, or not read yet) and when it
- * isn't read as text (deleted, a duplicate, out of its version's scope, a
- * table file, whose rows load through mappings, or a type the WFE doesn't
- * read).
- *
- * @example
- * documentDot({ id: "d", extraction: { status: "extracted", reviews: 2 } }); // { status: "review", label: "Needs review · 2" }
- * documentDot({ id: "d", status: "uploaded", mediaType: "application/pdf", read: { state: "FOUNDRY_FILE_READ_STATE_FAILED", error: { message: "Scanned PDF: no text to read." } } }); // { status: "failed", label: "Scanned PDF: no text to read." }
- * documentDot({ id: "d", mediaType: "text/csv" }); // { status: "canceled", label: "A table file: loads read its rows through mappings" }
- */
-export function documentDot(d: FoundryDocument): DocumentDot {
-  if (d.status === "deleted") return { status: "canceled", label: "Deleted" };
-  if (d.status === "pending_upload")
-    return { status: "queued", label: "Uploading" };
-  if (readKindOf(d) === "table")
-    return {
-      status: "canceled",
-      label: "A table file: loads read its rows through mappings",
-    };
-  const x = d.extraction,
-    read = readKindOf(d) === "pdf" ? fileRead(d) : undefined;
-  if (!x)
-    return read?.state === "reading"
-      ? { status: "queued", label: "Reading its text" }
-      : read?.state === "failed"
-        ? { status: "failed", label: read.message }
-        : { status: "queued", label: "Waiting" };
-  switch (x.status) {
-    case "extracted":
-      return (x.reviews || 0) > 0
-        ? { status: "review", label: `Needs review · ${x.reviews}` }
-        : { status: "succeeded", label: "Read" };
-    case "failed": {
-      const code = x.error?.code;
-      // A PDF's read says why; the WFE doesn't read a type this page
-      // doesn't know.
-      return read && (code === "unsupported" || code === "too_large")
-        ? { status: "failed", label: failureText(x.error, d) }
-        : code === "unsupported"
-          ? { status: "canceled", label: failureText(x.error).slice(0, -1) }
-          : { status: "failed", label: "Couldn’t be read" };
-    }
-    case "duplicate":
-      return { status: "canceled", label: "Duplicate" };
-    case "out_of_scope":
-      return { status: "canceled", label: "Not read by its version" };
-    default:
-      return { status: "canceled", label: "Unknown" };
-  }
-}
-
 /**
  * Which ontologies read a set, in a sentence: those whose reading version
  * has it in scope.
@@ -861,15 +850,17 @@ export const DEFAULT_SET_NAME = "General";
 /**
  * The set uploads go to unless another is picked: of the sets people made,
  * General when the workspace has it, else the oldest; "" when it has none.
- * A connector's sets take no uploads, so a workspace with only those has
- * none, and its first upload makes General.
+ * A connector's sets take no uploads, and the sample company's only one
+ * sent to it, so a workspace with only those has none, and its first upload
+ * makes General.
  *
  * @example
  * defaultSetId([{ id: "a", name: "Board" }, { id: "g", name: "General" }]); // "g"
  * defaultSetId([{ id: "n", name: "Notes", connector: { connectorId: "c" } }]); // ""
+ * defaultSetId([{ id: "s", name: "Acme Corp sample" }]); // ""
  */
 export function defaultSetId(sets: readonly FoundryDocumentSet[]) {
-  const made = sets.filter((s) => !s.connector);
+  const made = sets.filter((s) => !s.connector && !isSampleSet(s));
   return (made.find((s) => s.name === DEFAULT_SET_NAME) || made[0])?.id || "";
 }
 
@@ -885,46 +876,6 @@ export const setLabel = (s: FoundryDocumentSet) =>
   [s.connector && (s.connector.connectorName || "A connection"), s.name || s.id]
     .filter(Boolean)
     .join(" / ");
-
-/** A folder of an ontology's documents explorer, and how many of the documents it shows need review. */
-export type OntologySetFolder = SetFolder & { review: number };
-
-/**
- * An ontology's documents explorer (the Ontologies panel on its documents
- * pages): the sets ontology `o` reads (their `readBy` names it) or holds
- * documents of (its current load's, from before they moved), each with
- * what it reads of them (`documents`, its documents list), ordered and
- * filtered by a search `term` as the Data tree's documents/ (`setFolders`),
- * and how many of those shown need review.
- *
- * @example
- * ontologySetFolders(
- *   "o1",
- *   [
- *     { id: "g", name: "General", readBy: [{ ontologyId: "o1" }] },
- *     { id: "b", name: "Board" },
- *   ],
- *   [{ id: "d", setId: "g", extraction: { status: "extracted", reviews: 1 } }],
- * ).map((f) => [f.set.id, f.documents.length, f.review]);
- * // [["g", 1, 1]]
- */
-export function ontologySetFolders(
-  o: string,
-  sets: readonly FoundryDocumentSet[],
-  documents: readonly FoundryDocument[],
-  term = "",
-): OntologySetFolder[] {
-  const read = sets.filter(
-    (s) =>
-      s.readBy?.some((r) => r.ontologyId === o) ||
-      documents.some((d) => d.setId === s.id),
-  );
-  return setFolders(read, documents, term).map((f) => ({
-    ...f,
-    review: f.documents.filter((d) => documentDot(d).status === "review")
-      .length,
-  }));
-}
 
 // ---------------------------------------------------------------- Viewers
 
@@ -954,6 +905,7 @@ export const readsBytes = (v: DocumentViewer) =>
 export function renderedLabel(v: DocumentViewer) {
   if (v.kind === "markdown") return "Rendered";
   if (v.kind === "json") return "Tree";
+  if (v.kind === "transcript") return "Transcript";
   if (v.kind === "table" && v.source !== "parquet") return "Table";
   return undefined;
 }
@@ -1075,11 +1027,7 @@ export function jsonlPreview(text: string): TablePreview {
     if (!line.trim()) return [];
     try {
       const v: unknown = JSON.parse(line);
-      return [
-        v && typeof v === "object" && !Array.isArray(v)
-          ? (v as Record<string, unknown>)
-          : { value: v },
-      ];
+      return [isRecord(v) ? v : { value: v }];
     } catch {
       failed.push(i + 1);
       return [];
@@ -1443,7 +1391,11 @@ export type ReviewReason =
   | "prop_conflict"
   | "attribute_low_confidence"
   | "identifier_conflict"
-  | "adjudicated";
+  | "identity"
+  | "adjudicated"
+  | "legal_form"
+  | "part_name"
+  | "own_name";
 
 const reviews: Record<ReviewReason, { title: string; text: string }> = {
   unresolved: {
@@ -1468,7 +1420,7 @@ const reviews: Record<ReviewReason, { title: string; text: string }> = {
   },
   conflict: {
     title: "Disagrees with your data",
-    text: "The text says something different from what the tables say.",
+    text: "The text gives a link another value than the one your data holds, so it wasn’t stored. Where the link holds one value, approving it decides the link: it replaces that value unless that one is dated later.",
   },
   violation: {
     title: "Would break a rule",
@@ -1482,9 +1434,21 @@ const reviews: Record<ReviewReason, { title: string; text: string }> = {
     title: "Matched by the model",
     text: "The model linked this name to an entity. Undo the link if it’s wrong; the next load leaves the name unlinked.",
   },
+  legal_form: {
+    title: "Linked by its legal form",
+    text: "This name and its row differ only in a legal form, such as Ltd and Limited, and no other row fits, so it was linked to that row, without the document’s values for it. Link it to the row to store them, or undo the link; the next load then leaves the name unlinked.",
+  },
+  part_name: {
+    title: "Linked by part of a name",
+    text: "This name is part of one row’s name, and the words it leaves out only say what kind of thing the row is, so it was linked to that row, without the document’s values for it. A link made this way can be wrong, so it waits for you: link it to the row to keep it and store them, or undo the link; the next load then leaves the name unlinked.",
+  },
+  own_name: {
+    title: "Linked by an identifier used as its name",
+    text: "The text calls this only by an identifier that one row holds, and the check of that identifier wasn’t sure of it, so it was linked to that row, without the document’s values for it. A link made this way can be wrong, so it waits for you: link it to the row to keep it and store them, or undo the link; the next load then leaves the name unlinked.",
+  },
   prop_conflict: {
     title: "Disagrees on a value",
-    text: "Documents state different values for this property, or one the tables don’t hold, so the stored value is the table’s or none.",
+    text: "Documents state different values for this property, or one the tables don’t hold, so the stored value is the table’s, none, or the one a person chose.",
   },
   attribute_low_confidence: {
     title: "The model wasn’t sure of a value",
@@ -1494,7 +1458,172 @@ const reviews: Record<ReviewReason, { title: string; text: string }> = {
     title: "Its identifiers point at different entities",
     text: "The text quotes identifiers of more than one entity for one name, so it wasn’t linked to any.",
   },
+  identity: {
+    title: "Its identifier and its names point at different entities",
+    text: "A verified identifier leads to one entity and the names to another, so the claim was held back and nothing was stored.",
+  },
 };
-/** A review's reason as a title and a sentence for people who didn't build the ontology. */
-export const reviewCopy = (reason?: string) =>
-  reviews[(reason || "unverified") as ReviewReason] || reviews.unverified;
+// An ambiguous review offering one row: a link too weak to make, or for this
+// fact, not a name several entities share. The engine offers the row where
+// the name is only part of its name, or the link is one a fact that holds
+// one value doesn't stand on (by a legal form, part of a name, a code the
+// text calls it by, or a short name), said in a person's words.
+const oneCandidate = {
+  title: "May be this entity",
+  text: "The name points at one entity, but not firmly enough to store what the document says of it here: it may be only part of that entity’s name, or match it only loosely, such as by a short name, another legal form or a code the document calls it by. Link the name to that entity if it’s the one meant, and the next load stores it.",
+};
+// A held claim the checker scored high whose end its part of the document
+// doesn't name (contract 4.18.0): the engine holds it under the same
+// reasons as an unsure one, whatever its score.
+const capped = {
+  low_confidence: {
+    title: "Not sure who it’s about",
+    text: "The checker scored it high, but this part of the document doesn’t name who or what it’s about, so it was held for a person. Check the quote names the right one.",
+  },
+  attribute_low_confidence: {
+    title: "Not sure whose value it is",
+    text: "The checker scored the value high, but this part of the document doesn’t name who or what it belongs to, so it was held for a person. Check the quote names the right one.",
+  },
+};
+/**
+ * Whether a review is a claim or value held because its part of the
+ * document doesn't name its end, not for an unsure score: an unsure reason
+ * the checker scored 0.9 or more (contract 4.18.0's cap).
+ *
+ * @example
+ * heldUnnamed("low_confidence", 0.95); // true
+ * heldUnnamed("low_confidence", 0.72); // false
+ * heldUnnamed("unverified", 0.95); // false
+ */
+export const heldUnnamed = (
+  reason?: string,
+  confidence?: number,
+): reason is keyof typeof capped =>
+  (reason === "low_confidence" || reason === "attribute_low_confidence") &&
+  confidence !== undefined &&
+  confidence >= 0.9;
+// A reason a newer engine gives: nothing is known of it but that it waits.
+const newReason = {
+  title: "Held for a person to check",
+  text: "This load held something back here, and this page can’t say why.",
+};
+
+/**
+ * A review's reason as a title and a sentence for people who didn't build the
+ * ontology. `candidates` is how many entities it offers; `confidence` is the
+ * checker's score, which tells an unsure claim from one held because its
+ * part of the document doesn't name its end (heldUnnamed).
+ *
+ * @example
+ * reviewCopy("ambiguous", 2).title; // "Could mean more than one entity"
+ * reviewCopy("ambiguous", 1).title; // "May be this entity"
+ * reviewCopy("low_confidence", 0, 0.72).title; // "The model wasn’t sure"
+ * reviewCopy("low_confidence", 0, 0.95).title; // "Not sure who it’s about"
+ */
+export const reviewCopy = (
+  reason?: string,
+  candidates?: number,
+  confidence?: number,
+) => {
+  if (reason === "ambiguous" && candidates === 1) return oneCandidate;
+  if (heldUnnamed(reason, confidence)) return capped[reason];
+  return reviews[(reason || "unverified") as ReviewReason] || newReason;
+};
+
+/**
+ * What a load made of a name decision it met in a document (contract
+ * 4.22.0), in plain words: written, nothing waiting on it, not named here,
+ * or refused for its reason. An outcome or reason this site doesn't know
+ * says only that it wasn't applied, never the code.
+ *
+ * @example
+ * nameOutcomeText({ outcome: "written" }); // "Written to this load"
+ * nameOutcomeText({ outcome: "refused", reason: "role_term" }); // "A role, like “the Customer”, not a name"
+ * nameOutcomeText({ outcome: "refused", reason: "new_rung" }); // "Not applied in this load"
+ */
+export function nameOutcomeText(n: DocumentNameOutcome): string {
+  switch (n.outcome) {
+    case "written":
+      return "Written to this load";
+    case "not_asked":
+      return "Nothing in this load waited on it";
+    case "not_named":
+      return "This document doesn’t name it";
+  }
+  if (n.outcome !== "refused") return "Not applied in this load";
+  switch (n.reason) {
+    case "absent":
+      return "The record chosen isn’t in this load";
+    case "bound":
+      return "This document already links the name another way; that changes when the document is read again";
+    case "collides":
+      return "Another name in this document is already that record";
+    case "differs":
+      return "The load no longer matches what the document gave; it applies when the document is read again";
+    case "too_large":
+      return "Too large to write in place; it applies when the document is read again";
+    case "two_rows":
+      return "Another record goes by this name too, or people chose different records for it";
+    case "role_term":
+      return "A role, like “the Customer”, not a name";
+    case "shared":
+      return "Another party in this document goes by it too";
+    case "identifier":
+      return "The document gives an ID that doesn’t match the record chosen";
+    case "other_identity":
+      return "The names show a different legal company";
+    case "not_replayed":
+      return "Built before names could be applied at once; the next load applies it";
+    default:
+      return "Not applied in this load";
+  }
+}
+
+/**
+ * Whose choice a name decision is: the document's own, or one made in
+ * another document and carried here; undefined for a kind this site
+ * doesn't know.
+ *
+ * @example
+ * nameDecisionText("alias"); // "A choice made in another document"
+ */
+export function nameDecisionText(decision?: string): string | undefined {
+  switch (decision) {
+    case "resolve":
+      return "Your choice for this document";
+    case "alias":
+      return "A choice made in another document";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * How a held claim's quote states it (a review's `evidence_shape`, contract
+ * 4.18.0), in plain words; undefined for none or a shape this site doesn't
+ * know, so no code shows.
+ *
+ * @example
+ * evidenceShapeText("table_row_or_cell"); // "A table row"
+ * evidenceShapeText("sung"); // undefined
+ */
+export function evidenceShapeText(shape?: string): string | undefined {
+  switch (shape) {
+    case "prose_sentence":
+      return "A sentence";
+    case "list_item":
+      return "A list item";
+    case "table_row_or_cell":
+      return "A table row";
+    case "header_title_or_form_field":
+      return "A heading or form field";
+    case "spread_across_sentences":
+      return "Across several sentences";
+    case "spread_across_sections":
+      return "Across sections";
+    case "implied":
+      return "Implied, not stated";
+    default:
+      return undefined;
+  }
+}

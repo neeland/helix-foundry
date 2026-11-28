@@ -47,6 +47,13 @@ const (
 	FoundryLoadByRefresh FoundryLoadOrigin = "refresh"
 )
 
+// FoundryRebuildToken prefixes the client token of a rebuild's load job
+// (store.QueueFoundryRebuild): a refresh load that writes again, with a
+// later engine, a current load an earlier one wrote. Telling it from other
+// refreshes, the graph worker doesn't measure it as apply drift, and the
+// store counts the rebuilds of a load that ended without replacing it.
+const FoundryRebuildToken = "rebuild:"
+
 // FoundryLoadStatus is where a load is in its life.
 type FoundryLoadStatus string
 
@@ -115,6 +122,40 @@ type FoundryLoad struct {
 	AppliedAt *time.Time
 }
 
+// FoundryLoadDocumentSet is what a load made of the documents of one document
+// set: its uploaded documents that joined the load, by how extracting each
+// into the load ended, and what those extractions wrote. A document counts
+// under the set it joined with. Documents is
+// Read + Duplicate + Failed + NotRead + Waiting.
+type FoundryLoadDocumentSet struct {
+	SetID     string
+	Documents int
+	// Read are those a model read for names and facts (extracted).
+	Read      int
+	Duplicate int
+	Failed    int
+	// NotRead are those no extraction route of the load's version reads
+	// (out_of_scope): stored with their sections, and read by no model.
+	NotRead int
+	// Waiting are those the load has not extracted yet.
+	Waiting int
+	// Facts are its documents' fact writes: each document counts the facts
+	// it created and those it added its evidence to, so a fact two documents
+	// state counts twice.
+	Facts int64
+	// Attributes are its documents' values written: property values each
+	// stated that were written as evidence, counted by document as Facts are.
+	Attributes int64
+	// Reviews are the reviews its documents left when the load last wrote
+	// each, of every kind; one a person settled since stays counted until
+	// the load writes the decision.
+	Reviews int64
+	// Unresolved are the names the load matched to no one record (none,
+	// several, or identifiers that disagree). Nearly every one left a
+	// review too, so it overlaps Reviews.
+	Unresolved int64
+}
+
 // OntologyVersion is the version the graph records the load under.
 func (l *FoundryLoad) OntologyVersion() string {
 	return fmt.Sprintf("foundry-v%d", l.Version)
@@ -173,20 +214,24 @@ const (
 	FoundryMediaJSONL     FoundryMediaType = "application/x-ndjson"
 	FoundryMediaParquet   FoundryMediaType = "application/vnd.apache.parquet"
 	FoundryMediaPDF       FoundryMediaType = "application/pdf"
+	// FoundryMediaVTT is a WebVTT transcript, of a meeting or a call: read
+	// as its turns, a line each with its start and speaker
+	// (transcript.Text), not as the cues it is stored as.
+	FoundryMediaVTT FoundryMediaType = "text/vtt"
 )
 
 // FoundryMediaTypes are the types Foundry stores, in a fixed order.
 func FoundryMediaTypes() []FoundryMediaType {
 	return []FoundryMediaType{
 		FoundryMediaMarkdown, FoundryMediaMDX, FoundryMediaPlainText, FoundryMediaJSON, FoundryMediaCSV,
-		FoundryMediaTSV, FoundryMediaJSONL, FoundryMediaParquet, FoundryMediaPDF,
+		FoundryMediaTSV, FoundryMediaJSONL, FoundryMediaParquet, FoundryMediaPDF, FoundryMediaVTT,
 	}
 }
 
 // FoundryMediaTypesRead are the types Foundry stores that ontologies read
 // as one of kinds, in FoundryMediaTypes' order.
 //
-//	FoundryMediaTypesRead(FoundryReadText) // text/markdown, text/mdx, text/plain
+//	FoundryMediaTypesRead(FoundryReadText) // text/markdown, text/mdx, text/plain, text/vtt
 func FoundryMediaTypesRead(kinds ...FoundryReadKind) []FoundryMediaType {
 	var out []FoundryMediaType
 	for _, t := range FoundryMediaTypes() {
@@ -201,8 +246,8 @@ func FoundryMediaTypesRead(kinds ...FoundryReadKind) []FoundryMediaType {
 type FoundryReadKind string
 
 const (
-	// FoundryReadText is read as text, by extraction: Markdown, MDX and
-	// plain text.
+	// FoundryReadText is read as text, by extraction: Markdown, MDX, plain
+	// text and WebVTT transcripts.
 	FoundryReadText FoundryReadKind = "text"
 	// FoundryReadTable loads as a table of its own, through mappings, whose
 	// source id is the document's id: CSV, TSV, JSON, JSONL and Parquet. The
@@ -220,7 +265,7 @@ const (
 // store.
 func (t FoundryMediaType) ReadKind() FoundryReadKind {
 	switch t {
-	case FoundryMediaMarkdown, FoundryMediaMDX, FoundryMediaPlainText:
+	case FoundryMediaMarkdown, FoundryMediaMDX, FoundryMediaPlainText, FoundryMediaVTT:
 		return FoundryReadText
 	case FoundryMediaJSON, FoundryMediaCSV, FoundryMediaTSV, FoundryMediaJSONL, FoundryMediaParquet:
 		return FoundryReadTable
@@ -252,6 +297,8 @@ func (t FoundryMediaType) Format() string {
 		return "Parquet"
 	case FoundryMediaPDF:
 		return "PDF"
+	case FoundryMediaVTT:
+		return "WebVTT"
 	}
 	return ""
 }
@@ -401,6 +448,11 @@ type ConnectorDocumentsPublish struct {
 	Update []ConnectorDocumentUpdate
 	// Remove are documents of the set replaced or gone at the source.
 	Remove []string
+	// Expire are documents of the set that left their source's retention
+	// window (a Slack app connector's days past its history): removed as
+	// Remove's are, but they leave every load of every ontology, whatever
+	// its refresh setting. No id is in both Remove and Expire.
+	Expire []string
 	// Grace is how long the purge sweep leaves a purge row
 	// (ListFoundryDocumentPurges' before is now less Grace). A reservation
 	// older than Grace/2 is refused, so the sweep never deletes the bytes
@@ -565,6 +617,11 @@ type FoundryExtractionError struct {
 	Code FoundryExtractionErrorCode
 	// Retryable means a later load may succeed: the next one sends it again.
 	Retryable bool
+	// ModelFailure is how the model failed a document of code model: the
+	// engine's model failure class (quota, rate_limited, unavailable, ...).
+	// Empty for every other code, and for a model failure recorded before
+	// Foundry kept the class.
+	ModelFailure string
 }
 
 // FoundryExtractionCounts are what one document put in the database.
@@ -581,6 +638,10 @@ type FoundryExtractionCounts struct {
 	ResolvedName          int
 	ResolvedAlias         int
 	ResolvedCreated       int
+	// ResolvedCarried are entities linked by an alias: a name a person linked
+	// to the entity in another document, which the load carries to every
+	// document (contract 4.22.0).
+	ResolvedCarried int
 
 	Sections   int
 	Entities   int
@@ -612,6 +673,171 @@ type FoundryDocumentExtraction struct {
 	// ArtifactKey is the saved model output the document was committed from.
 	ArtifactKey *string
 	FinishedAt  time.Time
+	// Releases are what the engine said of each release decision the job
+	// sent with the document, which RecordFoundryDocumentExtraction records
+	// on the load's decisions; nothing reads them back.
+	Releases []FoundryReleaseOutcome
+	// Released are the reviews the run's releases wrote as facts. On a row
+	// that stays (a document the load held already) they leave its reviews;
+	// the facts they became are in Counts.Facts, one a decision written,
+	// which several reviews of one claim share. Nothing reads it back.
+	Released int
+	// Names are what the load's runs did with each name decision that met
+	// the document (contract 4.22.0): its own resolve decisions, and the
+	// aliases the load carries where the names rung asked. An event of a
+	// document the load held already adds to them (MergeFoundryDocumentNames).
+	Names []FoundryDocumentName
+	// SettlesNames is that the run read the document with its saved model
+	// work, so its word on a resolve of the document is the decision's, which
+	// the load's copy that waits to be settled records
+	// (FoundryNameApplied). A send without it can't settle a name, and says
+	// not_replayed whatever the load. Nothing stores it.
+	SettlesNames bool
+}
+
+// FoundryNameDecision is which kind of decision a document's name outcome is
+// of: the document's own resolve decision, or an alias, a name a resolve
+// decision of another document linked to an entity, which the load carries
+// to every document. An alias is sent, never stored as a decision.
+type FoundryNameDecision string
+
+const (
+	FoundryNameResolve FoundryNameDecision = "resolve"
+	FoundryNameAlias   FoundryNameDecision = "alias"
+)
+
+// FoundryNameOutcomeKind is what a run did with a name decision of a document.
+type FoundryNameOutcomeKind string
+
+const (
+	// FoundryNameWritten: what it settles is written, by the document's
+	// commit or, of a document the load held, in place.
+	FoundryNameWritten FoundryNameOutcomeKind = "written"
+	// FoundryNameNotAsked: of a document the load held, whose reviews ask
+	// about no such name: nothing waited on it and nothing is written. It
+	// applies when the document is read again.
+	FoundryNameNotAsked FoundryNameOutcomeKind = "not_asked"
+	// FoundryNameNotNamed: the document names no entity so.
+	FoundryNameNotNamed FoundryNameOutcomeKind = "not_named"
+	// FoundryNameRefused: the name isn't settled, for a FoundryNameRefusal.
+	FoundryNameRefused FoundryNameOutcomeKind = "refused"
+)
+
+// FoundryNameRefusal is the engine's reason a name decision didn't settle its
+// name (extract_event.json $defs/NameRefusal). It is kept as it came: a later
+// engine may give one this backend hasn't seen, which a reader words as not
+// applied.
+type FoundryNameRefusal string
+
+const (
+	// FoundryNameAbsent: the entity chosen isn't in the load.
+	FoundryNameAbsent FoundryNameRefusal = "absent"
+	// FoundryNameBound: the load links the name already another way; it
+	// changes when the document is read again.
+	FoundryNameBound FoundryNameRefusal = "bound"
+	// FoundryNameCollides: another of the document's names is that entity.
+	FoundryNameCollides FoundryNameRefusal = "collides"
+	// FoundryNameDiffers: what the load holds of the document's names isn't
+	// what reading it again gives.
+	FoundryNameDiffers FoundryNameRefusal = "differs"
+	// FoundryNameTooLarge: too large to write in place.
+	FoundryNameTooLarge FoundryNameRefusal = "too_large"
+	// FoundryNameTwoRows: another entity goes by the name, or two aliases of
+	// it choose different entities.
+	FoundryNameTwoRows FoundryNameRefusal = "two_rows"
+	// FoundryNameRoleTerm: a role or defined term, such as "the Customer".
+	FoundryNameRoleTerm FoundryNameRefusal = "role_term"
+	// FoundryNameShared: another of the document's entities goes by it.
+	FoundryNameShared FoundryNameRefusal = "shared"
+	// FoundryNameIdentifier: an identifier the document gives the entity
+	// found no row.
+	FoundryNameIdentifier FoundryNameRefusal = "identifier"
+	// FoundryNameOtherIdentity: the entity's names state another legal person.
+	FoundryNameOtherIdentity FoundryNameRefusal = "other_identity"
+	// FoundryNameNotReplayed: the document's saved model work lacks what
+	// settling the name in place needs (a load read under an earlier prompt,
+	// or a resend, which sends no artifact); the next load applies it.
+	FoundryNameNotReplayed FoundryNameRefusal = "not_replayed"
+)
+
+// FoundryNameApplied is what the load's copy of resolve decision records of
+// the engine's word on its own document (foundry_load_decisions
+// applied_status and applied_reason): written is written; not_asked is
+// written with not_asked as its reason, as the copy waited on a review that
+// asked about the name and none asks now: the name is settled in the load,
+// by this decision in a run whose word was lost, or by another since (an
+// alias of it); anything else is refused, with the refusal, or not_named,
+// as its reason.
+func FoundryNameApplied(n FoundryDocumentName) (FoundryReleaseStatus, string) {
+	switch n.Outcome {
+	case FoundryNameWritten:
+		return FoundryReleaseWritten, ""
+	case FoundryNameNotAsked:
+		return FoundryReleaseWritten, string(FoundryNameNotAsked)
+	case FoundryNameRefused:
+		return FoundryReleaseRefused, string(n.Reason)
+	}
+	return FoundryReleaseRefused, string(n.Outcome)
+}
+
+// FoundryNameNoWord is the backend's reason a resolve waiting in the
+// current load is refused when the job that sent its document ended with no
+// event of the document: no word came, and the next load applies it.
+const FoundryNameNoWord = "no_word"
+
+// FoundryDocumentName is what a run did with one name decision of a
+// document: Reason is set exactly for refused. DecisionID is the decision's
+// id, nil when the engine named none. Stored as JSON on the load's
+// extraction row (foundry_load_extractions.names), in these field names.
+type FoundryDocumentName struct {
+	Decision   FoundryNameDecision    `json:"decision"`
+	Type       string                 `json:"type"`
+	NormName   string                 `json:"norm_name"`
+	DecisionID *string                `json:"decision_id,omitempty"`
+	Outcome    FoundryNameOutcomeKind `json:"outcome"`
+	Reason     FoundryNameRefusal     `json:"reason,omitempty"`
+}
+
+// MergeFoundryDocumentNames is a document's names once a later event of it
+// in a load that holds it already (a resend, already_ingested) says more:
+// each entry is one decision of one name, keyed by its kind, type, name and
+// id; a later entry replaces the earlier one, but a later not_asked or
+// not_replayed never does: not_asked says only that nothing waited on the
+// decision this time (one written before reads not_asked when sent again),
+// and not_replayed only that this send carried no model work to settle it
+// with (a resend sends no artifact), so the word the document's commit gave
+// (written, or a refusal such as two_rows) stands. A new key is added after
+// the earlier ones. An event that commits the document replaces the list
+// instead.
+func MergeFoundryDocumentNames(earlier, later []FoundryDocumentName) []FoundryDocumentName {
+	type key struct {
+		decision      FoundryNameDecision
+		typ, name, id string
+	}
+	keyOf := func(n FoundryDocumentName) key {
+		k := key{decision: n.Decision, typ: n.Type, name: n.NormName}
+		if n.DecisionID != nil {
+			k.id = *n.DecisionID
+		}
+		return k
+	}
+	out := slices.Clone(earlier)
+	at := map[key]int{}
+	for i, n := range out {
+		at[keyOf(n)] = i
+	}
+	for _, n := range later {
+		k := keyOf(n)
+		i, held := at[k]
+		switch {
+		case !held:
+			at[k] = len(out)
+			out = append(out, n)
+		case n.Outcome != FoundryNameNotAsked && (n.Outcome != FoundryNameRefused || n.Reason != FoundryNameNotReplayed):
+			out[i] = n
+		}
+	}
+	return out
 }
 
 // FoundryGraphJobKind is what a graph job does.
@@ -631,6 +857,11 @@ const (
 	// snapshots in place, writing only what changed, then extracts the
 	// documents it waits for. A refresh queues it instead of a new load.
 	FoundryGraphJobApply FoundryGraphJobKind = "apply"
+	// FoundryGraphJobResend sends documents its load already holds to the
+	// engine again: those the load owes a resend (FoundryLoadResend). A
+	// person's approval of a held claim queues it, so the engine writes what
+	// the approval releases from the review the load keeps, at no cost.
+	FoundryGraphJobResend FoundryGraphJobKind = "resend"
 )
 
 // FoundryGraphJobStatus is where a graph job is in its run.
@@ -758,6 +989,9 @@ type FoundryGraphJob struct {
 	CreatedAt         time.Time
 	StartedAt         *time.Time
 	FinishedAt        *time.Time
+	// IndexesPendingSince is when the job's attempts began finding an index
+	// still building, kept across those retries; nil while none is pending.
+	IndexesPendingSince *time.Time
 	// Sources are the snapshots a load job reads, pinned on its first attempt.
 	Sources []FoundryLoadSource
 	// Origin and RefreshesLoadID are written to the load a load job creates;
@@ -786,7 +1020,11 @@ type FoundryGraphJobOutcome struct {
 	// still building an index. The retry gives the attempt back, so it
 	// doesn't count against max_attempts.
 	Uncounted bool
-	Status    FoundryGraphJobStatus
+	// IndexesPendingSince is the job's FoundryGraphJob.IndexesPendingSince
+	// after this attempt: when an index still building was first found, for
+	// a retry of one; nil clears it.
+	IndexesPendingSince *time.Time
+	Status              FoundryGraphJobStatus
 	// Error is why, written for the customer.
 	Error string
 	// IngestDone means the version's tables are in the load: a retry skips
@@ -794,6 +1032,11 @@ type FoundryGraphJobOutcome struct {
 	IngestDone bool
 	Report     json.RawMessage
 	Progress   FoundryGraphJobProgress
+	// ReindexReviews says the attempt may have changed the load's reviews
+	// past the documents it recorded: it sent an Extract (its end-of-run
+	// sweep, the value decisions it carried) or an apply's diff changed
+	// rows. The load's review cards are owed a full pass.
+	ReindexReviews bool
 	// HeldSets, only with Status budget_exhausted, are the sets with an
 	// allowance (FoundrySetAllowance) some of whose documents the job left
 	// unrecorded when a budget, theirs, the job's or the month's, stopped
@@ -803,6 +1046,17 @@ type FoundryGraphJobOutcome struct {
 	// recorded, those deleted since included, and is deleted otherwise
 	// (FinishFoundryGraphJob). Any other job ignores them.
 	HeldSets []string
+	// MoveSent means the attempt sent its load's move in place (a resend
+	// job's fold): only such an attempt's failure counts against the move
+	// (store failFoundryLoadMove), not one that failed before it.
+	MoveSent bool
+	// ModelUnread, only with Status budget_exhausted, means the model left
+	// documents unread, not a budget: a workspace's own provider refused its
+	// key or quota, or the model failed documents the run sent. A load job's
+	// partial load a person started then replaces the current load, as a
+	// ready one would, so they are read again (QueueFoundryReread); one a
+	// budget stopped waits for a person.
+	ModelUnread bool
 	// Next is what an ended job may queue after it; a retry ignores it.
 	Next FoundryGraphNext
 }
@@ -814,6 +1068,9 @@ type FoundryGraphJobOutcome struct {
 type FoundryGraphNext struct {
 	ExtractID string
 	DeleteID  string
+	// ResendID is the id of the resend job queued when the current load owes
+	// documents one (FoundryLoadResend) and nothing else goes first.
+	ResendID string
 	// RefreshID is the id of the full refresh load an apply queues: in its
 	// place when it failed before its tables were in, or after it when the
 	// load it brought up to date was built before RebuildBefore (a rebuild of

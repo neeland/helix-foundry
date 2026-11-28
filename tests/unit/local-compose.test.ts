@@ -294,6 +294,26 @@ describe.skipIf(!compose)("local/compose.yaml's AI default", () => {
     ).toMatchObject({ ANTHROPIC_API_KEY: "", OPENAI_API_KEY: "" });
   });
 
+  // The star prompt's (src/server/github-star.ts), to the site alone.
+  it("passes the shell's GitHub token to the site, and no other service", () => {
+    const { services } = composed({}, undefined, {
+      GH_TOKEN: "gho_shell",
+      GITHUB_TOKEN: "ghp_shell",
+    });
+    expect(services.site.environment).toMatchObject({
+      GH_TOKEN: "gho_shell",
+      GITHUB_TOKEN: "ghp_shell",
+    });
+    for (const [name, service] of Object.entries(services))
+      if (name !== "site")
+        expect(
+          Object.keys(service.environment ?? {}).filter((k) =>
+            /^(GH|GITHUB)_TOKEN$/.test(k),
+          ),
+          name,
+        ).toEqual([]);
+  });
+
   // An .env written by hand from .env.example, as its comments say: no
   // task keeps another provider's model.
   it("runs every task on FOUNDRY_AI_MODEL in an .env filled in from .env.example", () => {
@@ -321,6 +341,23 @@ describe.skipIf(!compose)("local/compose.yaml's AI default", () => {
 // adopting an old .env's; every other service waits for it and reads its
 // own secret from the volume, read-only.
 describe.skipIf(!compose)("local/compose.yaml's secrets", () => {
+  // HelixDB's telemetry follows the site's switch (local/README.md).
+  it("turns HelixDB's telemetry off with the site's", () => {
+    const helix = (vars: Record<string, string>) =>
+      composed(vars).services.helix.environment as Record<string, string>;
+    expect(helix({ FOUNDRY_TELEMETRY: "off" })).toMatchObject({
+      HELIX_TELEMETRY_LEVEL: "off",
+      DO_NOT_TRACK: "",
+    });
+    expect(helix({ FOUNDRY_TELEMETRY: "" })).toMatchObject({
+      HELIX_TELEMETRY_LEVEL: "basic",
+    });
+    expect(helix({ DO_NOT_TRACK: "1" })).toMatchObject({
+      HELIX_TELEMETRY_LEVEL: "basic",
+      DO_NOT_TRACK: "1",
+    });
+  });
+
   it("runs from a fresh clone with nothing set", () => {
     const { services, volumes } = composed({});
     expect(Object.keys(services).sort()).toEqual([
@@ -404,11 +441,22 @@ describe.skipIf(!compose)("local/compose.yaml's secrets", () => {
         ) ?? false,
         name,
       ).toBe(false);
-    // Not from the .env: an old one's values reach the volume alone.
+    // No secret from the .env: an old one's values reach the volume alone.
+    // The .env may turn usage analytics off (local/README.md), and the
+    // shell's GitHub token stars the repository when asked.
     expect(services.site.environment).toEqual({
       HELIX_WFE_ORIGIN: "http://pod:8081",
       FOUNDRY_ORIGIN: "http://localhost:3000",
       FOUNDRY_LOCAL_TOKEN_FILE: "/secrets/site-token",
+      FOUNDRY_TELEMETRY: "",
+      DO_NOT_TRACK: "",
+      GH_TOKEN: "",
+      GITHUB_TOKEN: "",
+    });
+    expect(services.helix.environment).toEqual({
+      HELIX_DATA_DIR: "/var/lib/helix",
+      HELIX_TELEMETRY_LEVEL: "basic",
+      DO_NOT_TRACK: "",
     });
     expect(services.mysql.environment).toEqual({
       MYSQL_RANDOM_ROOT_PASSWORD: "yes",
@@ -433,8 +481,8 @@ describe.skipIf(!compose)("local/compose.yaml's secrets", () => {
 // answers on the pod's loopback.
 describe.skipIf(!compose)("local/compose.yaml's foundry", () => {
   it("runs the foundry image, FOUNDRY_IMAGE's when set", () => {
-    expect(composed({}).services.foundry.image).toBe(
-      "ghcr.io/helixdb/foundry:0.1.1",
+    expect(composed({}).services.foundry.image).toMatch(
+      /^ghcr\.io\/helixdb\/foundry:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/,
     );
     expect(
       composed({ FOUNDRY_IMAGE: "ghcr.io/helixdb/foundry:1.2.3" }).services
@@ -442,25 +490,61 @@ describe.skipIf(!compose)("local/compose.yaml's foundry", () => {
     ).toBe("ghcr.io/helixdb/foundry:1.2.3");
   });
 
-  it("passes the secrets directory, the API keys and the AI default, nothing else", () => {
+  // An override is used as given, a plain tag too: tests/stack/run.sh runs
+  // helix-foundry/{site,foundry}:local this way.
+  it("runs every other release image's override as given", () => {
+    const { services } = composed({
+      FOUNDRY_SITE_IMAGE: "helix-foundry/site:local",
+      FOUNDRY_AGENT_IMAGE: "helix-foundry/agent:local",
+      FOUNDRY_HELIX_IMAGE: "helix-foundry/helix:local",
+    });
+    expect(services.site.image).toBe("helix-foundry/site:local");
+    expect(services["ontology-agent"].image).toBe("helix-foundry/agent:local");
+    expect(services.helix.image).toBe("helix-foundry/helix:local");
+  });
+
+  it("passes the secrets directory, the API keys, the AI default and review advice, nothing else", () => {
     const { services } = composed(SECRETS);
     const foundry = services.foundry;
     const environment = foundry.environment as Record<string, string>;
     expect(
       Object.keys(environment)
-        .filter((k) => !k.startsWith("HELIX_FOUNDRY__AI__DEFAULT__"))
+        .filter(
+          (k) =>
+            !k.startsWith("HELIX_FOUNDRY__AI__DEFAULT__") &&
+            !k.startsWith("HELIX_FOUNDRY__REVIEWS__ADVISE__"),
+        )
         .sort(),
     ).toEqual([
       "ANTHROPIC_API_KEY",
       "HELIX_DB_DSN",
+      "HELIX_LOCAL__MCP_PORT",
       "HELIX_LOCAL__SECRETS_DIR",
+      "HELIX_LOCAL__SITE_ORIGIN",
       "OPENAI_API_KEY",
     ]);
+    // Agents' links go where the site answers: moving one means moving both.
+    expect(environment.HELIX_LOCAL__SITE_ORIGIN).toBe(
+      services.site.environment.FOUNDRY_ORIGIN,
+    );
     expect(environment).toMatchObject({
       // No password: foundry reads it from the directory.
       HELIX_DB_DSN:
         "helix@tcp(mysql:3306)/helix?parseTime=true&multiStatements=true",
       HELIX_LOCAL__SECRETS_DIR: "/secrets",
+      // Review advice is on, at $10 a month, unless local/.env says not.
+      HELIX_FOUNDRY__REVIEWS__ADVISE__ENABLED: "true",
+      HELIX_FOUNDRY__REVIEWS__ADVISE__MONTHLY_USD: "10",
+    });
+    expect(
+      composed({
+        ...SECRETS,
+        FOUNDRY_REVIEW_ADVICE: "false",
+        FOUNDRY_REVIEW_ADVICE_MONTHLY_USD: "2.5",
+      }).services.foundry.environment,
+    ).toMatchObject({
+      HELIX_FOUNDRY__REVIEWS__ADVISE__ENABLED: "false",
+      HELIX_FOUNDRY__REVIEWS__ADVISE__MONTHLY_USD: "2.5",
     });
     expect(foundry.network_mode).toBe("service:pod");
     expect(foundry.healthcheck.test).toEqual([
@@ -471,6 +555,34 @@ describe.skipIf(!compose)("local/compose.yaml's foundry", () => {
     ]);
     expect(services.site.depends_on.foundry.condition).toBe("service_healthy");
     expect(services.site.environment.HELIX_WFE_ORIGIN).toBe("http://pod:8081");
+  });
+
+  // The MCP, HTTP Ask and Founder's helper reach foundry on this
+  // machine's loopback alone, where FOUNDRY_MCP_PORT puts it.
+  it("publishes MCP, HTTP Ask and the helper's routes on loopback only", () => {
+    type Port = { host_ip: string; target: number; published: string };
+    const published = (vars: Record<string, string>) =>
+      (composed(vars).services.pod.ports as Port[]).find(
+        (port) => port.target === 8081,
+      );
+    expect(published({})).toMatchObject({
+      host_ip: "127.0.0.1",
+      published: "8081",
+    });
+    expect(published({ FOUNDRY_MCP_PORT: "9081" })).toMatchObject({
+      host_ip: "127.0.0.1",
+      published: "9081",
+    });
+    // foundry is told the port, which the helper's pair command names.
+    const told = (vars: Record<string, string>) =>
+      (composed(vars).services.foundry.environment as Record<string, string>)
+        .HELIX_LOCAL__MCP_PORT;
+    expect(told({})).toBe("8081");
+    expect(told({ FOUNDRY_MCP_PORT: "9081" })).toBe("9081");
+    // The store stays published beside it, as uploads need, and nothing else.
+    const ports = composed({}).services.pod.ports as Port[];
+    expect(ports.map((port) => port.target).sort()).toEqual([8081, 8333]);
+    expect(ports.every((port) => port.host_ip === "127.0.0.1")).toBe(true);
   });
 });
 
@@ -505,6 +617,16 @@ describe.skipIf(!compose)("local/compose.yaml's ollama profile", () => {
     FOUNDRY_AI_BASE_URL: "http://127.0.0.1:11434",
     FOUNDRY_AI_MODEL: "qwen3.5:4b",
   };
+
+  // Every image, Helix's releases and the others, is pinned by its tag and
+  // digest: a tag alone could be pushed again under a running install.
+  it("pins every service's image by tag and digest", () => {
+    for (const [name, service] of Object.entries(composed(OLLAMA).services)) {
+      expect(service.image, name).toMatch(
+        /^(?:[^@\s]*\/)?[^/:@\s]+:[^/:@\s]+@sha256:[0-9a-f]{64}$/,
+      );
+    }
+  });
 
   it("is off unless .env turns it on", () => {
     const services = Object.keys(composed({}).services);

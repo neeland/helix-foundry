@@ -48,6 +48,32 @@ func TestBakedConfig(t *testing.T) {
 	if f := cfg.foundry(); !f.Host.Local || f.Host.GatewayKey != "" {
 		t.Fatalf("host = %+v", f.Host)
 	}
+	// Slack reaches the install through Helix's own relay, and its bot's
+	// links open on this machine's site.
+	if l.Relay != (RelayConfig{URL: helixDoor, SiteURL: helixSite}) {
+		t.Fatalf("relay = %+v", l.Relay)
+	}
+	if s := cfg.foundry().Foundry.Slack; !s.Enabled || s.SiteURL != l.SiteOrigin || s.HTTP.Listen != "127.0.0.1:8104" || s.ReadsHistory() {
+		t.Fatalf("foundry.slack = %+v", s)
+	}
+}
+
+// A development stamp's relay is allowed by name, over http too.
+func TestACustomRelay(t *testing.T) {
+	secrets(t)
+	t.Setenv("HELIX_LOCAL__RELAY__URL", "http://127.0.0.1:8090")
+	t.Setenv("HELIX_LOCAL__RELAY__SITE_URL", "https://dev.foundry.helix-db.com")
+	if _, err := load("foundry.yaml"); err == nil || !strings.Contains(err.Error(), "allow_custom_host") {
+		t.Fatalf("err = %v", err)
+	}
+	t.Setenv("HELIX_LOCAL__RELAY__ALLOW_CUSTOM_HOST", "true")
+	cfg, err := load("foundry.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Local.Relay.URL != "http://127.0.0.1:8090" {
+		t.Fatalf("relay = %+v", cfg.Local.Relay)
+	}
 }
 
 // The image's Foundry settings: one plan, sold to no one, with every
@@ -69,7 +95,7 @@ func TestBakedFoundryConfig(t *testing.T) {
 		t.Fatalf("plans = %+v", plans)
 	}
 	defaults := foundryconfig.Defaults()
-	if got := f.Foundry.AI; !slices.Equal(got.Kinds, []string{"ollama", "anthropic", "openai", "azure_openai", "openai_compatible", "bedrock"}) ||
+	if got := f.Foundry.AI; !slices.Equal(got.Kinds, []string{"ollama", "anthropic", "openai", "azure_openai", "openai_compatible", "bedrock", "cohere"}) ||
 		got.Default.Provider != "" || !got.AllowPrivateHosts || got.CallTimeout != 30*time.Minute ||
 		got.Probe.Timeout != 15*time.Minute || got.Probe.Lease != 20*time.Minute || got.Probe.PerHour != 10 ||
 		got.Probe.PollInterval != defaults.Foundry.AI.Probe.PollInterval || got.Probe.MaxAttempts != 3 {
@@ -80,8 +106,35 @@ func TestBakedFoundryConfig(t *testing.T) {
 	if got := f.Foundry.Ask.MaxWallSecs; got != foundryconfig.AskWallSecsLimit-1 {
 		t.Fatalf("foundry.ask.max_wall_secs = %d", got)
 	}
+	// Its reads may each take 30 s and 100,000 matches, past the agent's own
+	// caps, and no Helix request of one ends first.
+	if a := f.Foundry.Ask; a.ReadWallMS != 30_000 || a.ReadScanEntities != 100_000 || a.HelixTimeoutSecs*1000 < a.ReadWallMS ||
+		a.ReadWallMS <= defaults.Foundry.Ask.ReadWallMS || a.ReadScanEntities <= defaults.Foundry.Ask.ReadScanEntities {
+		t.Fatalf("foundry.ask read_wall_ms %d, read_scan_entities %d, helix_timeout_secs %d", a.ReadWallMS, a.ReadScanEntities, a.HelixTimeoutSecs)
+	}
 	if o := f.Foundry.Ontology; o.Agent.Limits.MaxWallSecs != 2400 || o.Timeout != 40*time.Minute+foundryconfig.AgentAttemptMargin {
 		t.Fatalf("foundry.ontology timeout %s, agent.limits %+v", o.Timeout, o.Agent.Limits)
+	}
+}
+
+// An install raises or lowers its questions' read caps with HELIX_
+// variables, as local/README.md says; one past the question's own wall time
+// stops the install before it starts.
+func TestAskReadCapsFromEnvironment(t *testing.T) {
+	secrets(t)
+	t.Setenv("HELIX_FOUNDRY__ASK__READ_WALL_MS", "60000")
+	t.Setenv("HELIX_FOUNDRY__ASK__READ_SCAN_ENTITIES", "200000")
+	t.Setenv("HELIX_FOUNDRY__ASK__HELIX_TIMEOUT_SECS", "60")
+	cfg, err := load("foundry.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := cfg.Foundry.Ask; a.ReadWallMS != 60_000 || a.ReadScanEntities != 200_000 || a.HelixTimeoutSecs != 60 {
+		t.Fatalf("foundry.ask read_wall_ms %d, read_scan_entities %d, helix_timeout_secs %d", a.ReadWallMS, a.ReadScanEntities, a.HelixTimeoutSecs)
+	}
+	t.Setenv("HELIX_FOUNDRY__ASK__READ_WALL_MS", "300000")
+	if _, err := load("foundry.yaml"); err == nil || !strings.Contains(err.Error(), "foundry.ask.read_wall_ms (300000) must be at most max_wall_secs (299s)") {
+		t.Fatalf("load = %v", err)
 	}
 }
 
@@ -188,6 +241,8 @@ func TestValidate(t *testing.T) {
 		"a helix query":      {func(c *Config) { c.Local.HelixURL = "http://helix:8080?x=1" }, "local.helix_url must be"},
 		"a helix user":       {func(c *Config) { c.Local.HelixURL = "http://u:p@helix:8080" }, "local.helix_url must be"},
 		"a helix fragment":   {func(c *Config) { c.Local.HelixURL = "http://helix:8080#x" }, "local.helix_url must be"},
+		"no site origin":     {func(c *Config) { c.Local.SiteOrigin = "" }, "local.site_origin must be"},
+		"a site path":        {func(c *Config) { c.Local.SiteOrigin = "http://localhost:3000/app" }, "local.site_origin must be"},
 		"another scheme":     {func(c *Config) { c.Local.HelixURL = "ftp://helix" }, "local.helix_url must be"},
 		"no store":           {func(c *Config) { c.Local.S3.Endpoint = "localhost:8333" }, "local.s3.endpoint must be"},
 		"no store key":       {func(c *Config) { c.Local.S3.AccessKeyID = "" }, "local.s3.access_key_id and"},
@@ -196,6 +251,14 @@ func TestValidate(t *testing.T) {
 		"no rest listener":   {func(c *Config) { c.Local.Listen.REST = "" }, "local.listen.rest is required"},
 		"no grpc listener":   {func(c *Config) { c.Local.Listen.GRPC = "" }, "local.listen.grpc is required"},
 		"no health listener": {func(c *Config) { c.Local.Listen.Health = "" }, "local.listen.health is required"},
+		// Helix's relay is Helix's own, but where allowed.
+		"another relay":      {func(c *Config) { c.Local.Relay.URL = "https://ingest.evil.example" }, "local.relay.url must be https://ingest.helix-db.com"},
+		"another relay site": {func(c *Config) { c.Local.Relay.SiteURL = "https://dev.foundry.helix-db.com" }, "local.relay.site_url must be"},
+		"a relay path": {func(c *Config) {
+			c.Local.Relay.AllowCustomHost, c.Local.Relay.URL = true, "https://ingest.dev.helix-db.com/v1"
+		}, "local.relay.url must be an http(s) origin"},
+		"a relay of no scheme": {func(c *Config) { c.Local.Relay.SiteURL = "foundry.helix-db.com" }, "local.relay.site_url must be an http(s) origin"},
+		"a Slack listener":     {func(c *Config) { c.Foundry.Slack.HTTP.Listen = "" }, "foundry.slack.http.listen"},
 		// Foundry's own checks, for a host on one machine running every part
 		// the install runs.
 		"no data bucket":    {func(c *Config) { c.Foundry.Sync.DataBucket = "" }, "local mode needs foundry.sync.data_bucket"},

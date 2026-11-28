@@ -66,6 +66,7 @@ export type StartLoginRequest = {
   provider: AuthProvider;
   application: AuthApplication;
   invitationSession?: string;
+  // Required for AUTH_PROVIDER_SSO, which routes by its domain.
   email?: string;
 };
 /** v1StartLoginResponse: the WorkOS authorize URL and the pending login. */
@@ -77,7 +78,12 @@ export type ExchangeAuthCodeRequest = {
   code: string;
   state: string;
 };
-/** v1ExchangeAuthCodeResponse */
+/**
+ * v1ExchangeAuthCodeResponse. Tokens, or no tokens and one of: the code
+ * WorkOS emailed to `email` is needed (emailVerificationRequired: VerifyEmail
+ * under the same sessionId), or the email's company requires its single
+ * sign-on (ssoRequired: a new login with AUTH_PROVIDER_SSO and `email`).
+ */
 export type ExchangeAuthCodeResponse = {
   accessToken?: string;
   refreshToken?: string;
@@ -88,6 +94,70 @@ export type ExchangeAuthCodeResponse = {
   invitationOnboarding?: boolean;
   ssoRequired?: boolean;
 };
+
+/** v1VerifyEmailRequest: POST /v1/auth/verify-email, under the exchange's sessionId. */
+export type VerifyEmailRequest = { sessionId: string; code: string };
+/**
+ * v1VerifyEmailResponse: tokens, or ssoRequired as an exchange answers it.
+ * A wrong code is INVALID_ARGUMENT and keeps the session for another try;
+ * an expired or unknown one is UNAUTHENTICATED.
+ */
+export type VerifyEmailResponse = {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: string;
+  email?: string;
+  workspaceId?: string;
+  invitationOnboarding?: boolean;
+  ssoRequired?: boolean;
+};
+
+/** v1SignInWithPasswordRequest: POST /v1/auth/password:sign-in */
+export type SignInWithPasswordRequest = {
+  email: string;
+  password: string;
+  application: AuthApplication;
+};
+/**
+ * v1SignUpWithPasswordRequest: POST /v1/auth/password:sign-up. WorkOS makes
+ * the user, then it signs in as SignInWithPassword does. An email with an
+ * account is ALREADY_EXISTS, a password WorkOS refuses INVALID_ARGUMENT with
+ * its reasons.
+ */
+export type SignUpWithPasswordRequest = {
+  email: string;
+  password: string;
+  firstName?: string;
+  lastName?: string;
+  application: AuthApplication;
+};
+/**
+ * v1PasswordAuthResponse, both password calls' answer: tokens, or none and
+ * one of an exchange's two detours. emailVerificationRequired comes with the
+ * `sessionId` VerifyEmail takes the emailed code under.
+ */
+export type PasswordAuthResponse = {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: string;
+  email?: string;
+  emailVerificationRequired?: boolean;
+  sessionId?: string;
+  workspaceId?: string;
+  invitationOnboarding?: boolean;
+  ssoRequired?: boolean;
+};
+/**
+ * v1RequestPasswordResetRequest: POST /v1/auth/password:forgot. WorkOS emails
+ * a link to the application's reset page (Foundry's /reset-password?token=),
+ * and answers the same for an address without an account.
+ */
+export type RequestPasswordResetRequest = {
+  email: string;
+  application: AuthApplication;
+};
+/** v1ResetPasswordRequest: POST /v1/auth/password:reset, the emailed link's token. */
+export type ResetPasswordRequest = { token: string; newPassword: string };
 
 /** v1RefreshSessionRequest: POST /v1/auth/refresh (the BFF refreshes through WorkOS). */
 export type RefreshSessionRequest = {
@@ -118,13 +188,33 @@ export type WorkspaceRole =
   | "WORKSPACE_ROLE_MEMBER"
   | "WORKSPACE_ROLE_OWNER";
 
-/** v1WorkspaceMember. `projectAccess` is left out: Foundry does not use it. */
+/**
+ * v1ResourceScope: which projects a scope reaches. `mode` is "all", "none"
+ * or "selected" (then `projectIds` names them); unset reads as none.
+ */
+export type ResourceScope = { mode?: string; projectIds?: string[] };
+
+/**
+ * v1ProjectAccess: a member's effective project policy. `write`, `queryRead`
+ * or `queryWrite` reaching any project lets them read databases outside
+ * Foundry, so they can't be restricted to source grants.
+ */
+export type ProjectAccess = {
+  version?: string;
+  read?: ResourceScope;
+  write?: ResourceScope;
+  queryRead?: ResourceScope;
+  queryWrite?: ResourceScope;
+};
+
+/** v1WorkspaceMember */
 export type WorkspaceMember = {
   id?: string;
   workspaceId: string;
   user?: User;
   role?: WorkspaceRole;
   timestamps?: Timestamps;
+  projectAccess?: ProjectAccess;
 };
 
 /** v1WhoamiResponse: GET /v1/whoami. `workspaces` are the user's memberships. */
@@ -165,6 +255,20 @@ export type CreateWorkspaceRequest = {
   slug: string;
   region: string;
   displayName?: string;
+  /** Kept as the person's signup source if it is the first workspace they own. */
+  attribution?: SignupAttribution;
+};
+
+/**
+ * v1SignupAttribution: the site's first touch (src/web/first-touch.ts), its
+ * utm_ tags and referring host, each a tag of lowercase [a-z0-9._-], at most
+ * 40 characters. The WFE keeps only that much of any value.
+ */
+export type SignupAttribution = {
+  utmSource?: string;
+  utmMedium?: string;
+  utmCampaign?: string;
+  referrerDomain?: string;
 };
 
 /** helixwfev1ListWorkspaceMembersResponse: GET /v1/workspaces/{workspaceId}/members */
@@ -184,6 +288,102 @@ export type InviteWorkspaceMemberRequest = {
   email: string;
   role: WorkspaceRole;
 };
+
+// ---------------------------------------------------------------- Directory sync
+
+/**
+ * v1WorkspaceDirectory: GET /v1/workspaces/{workspaceId}/directory, the
+ * workspace's directory (SCIM through WorkOS) as its last sync saw it. Needs
+ * workspace.members.manage (owners and admins). A workspace without the SSO
+ * entitlement answers `{workspaceId}` alone (`entitled` false); `directory`
+ * is unset until an IT admin connects one in the Admin Portal. Roles from
+ * groups stay in the Helix dashboard: Foundry reads `groups` only to count
+ * them.
+ */
+export type WorkspaceDirectory = {
+  workspaceId?: string;
+  entitled?: boolean;
+  directory?: DirectoryConnection;
+  rolesFromDirectory?: boolean;
+  groups?: DirectoryGroup[];
+  issues?: DirectoryIssue[];
+  syncState?: DirectorySyncState;
+  syncError?: string;
+  lastSyncedAt?: string;
+  userCount?: number;
+  managedMemberCount?: number;
+};
+
+/** v1DirectoryConnection: `provider` is the name people know ("Okta"), or empty. */
+export type DirectoryConnection = {
+  id?: string;
+  type?: string;
+  provider?: string;
+  name?: string;
+  state?: DirectoryState;
+};
+
+export type DirectoryState =
+  | "DIRECTORY_STATE_UNSPECIFIED"
+  | "DIRECTORY_STATE_LINKED"
+  | "DIRECTORY_STATE_VALIDATING"
+  | "DIRECTORY_STATE_INVALID_CREDENTIALS"
+  | "DIRECTORY_STATE_UNLINKED"
+  | "DIRECTORY_STATE_DELETING";
+
+export type DirectorySyncState =
+  | "DIRECTORY_SYNC_STATE_UNSPECIFIED"
+  | "DIRECTORY_SYNC_STATE_IDLE"
+  | "DIRECTORY_SYNC_STATE_PENDING"
+  | "DIRECTORY_SYNC_STATE_FAILED";
+
+/** v1DirectoryGroup: `foundryTeamId` is the team it syncs to. */
+export type DirectoryGroup = {
+  id?: string;
+  name?: string;
+  memberCount?: number;
+  role?: WorkspaceRole;
+  foundryTeamId?: string;
+};
+
+/** v1DirectoryIssue: about a person (email, userId, displayName) or a group. */
+export type DirectoryIssue = {
+  kind?: DirectoryIssueKind;
+  email?: string;
+  userId?: string;
+  displayName?: string;
+  groupId?: string;
+  groupName?: string;
+};
+
+export type DirectoryIssueKind =
+  | "DIRECTORY_ISSUE_KIND_UNSPECIFIED"
+  | "DIRECTORY_ISSUE_KIND_NO_EMAIL"
+  | "DIRECTORY_ISSUE_KIND_NOT_PROVISIONED"
+  | "DIRECTORY_ISSUE_KIND_PENDING_INVITATION"
+  | "DIRECTORY_ISSUE_KIND_OWNER_KEPT"
+  | "DIRECTORY_ISSUE_KIND_TOO_MANY_GROUPS"
+  | "DIRECTORY_ISSUE_KIND_GROUP_TOO_LARGE"
+  | "DIRECTORY_ISSUE_KIND_LEFT_OUT_RAW_ACCESS";
+
+/**
+ * WfeServiceCreateDirectoryPortalLinkBody: POST
+ * /v1/workspaces/{workspaceId}/directory/portal-link. Needs
+ * workspace.sso.manage (owners) and the entitlement (else
+ * FAILED_PRECONDITION). `returnUrl`, an http(s) URL, is where the portal's
+ * back link goes.
+ */
+export type CreateDirectoryPortalLinkRequest = { returnUrl?: string };
+
+/** v1CreateDirectoryPortalLinkResponse: a single-use link, valid for minutes. */
+export type CreateDirectoryPortalLinkResponse = { link?: string };
+
+/**
+ * POST /v1/workspaces/{workspaceId}/directory:sync with `{}`: asks for a sync
+ * now (owners), answered with the WorkspaceDirectory. FAILED_PRECONDITION
+ * when no directory is connected.
+ */
+export type SyncWorkspaceDirectoryRequest = Record<string, never>;
 
 // ---------------------------------------------------------------- Plan and billing
 
@@ -284,7 +484,10 @@ export type FoundryUsageTask =
   | "FOUNDRY_USAGE_TASK_UNSPECIFIED"
   | "FOUNDRY_USAGE_TASK_LOADS"
   | "FOUNDRY_USAGE_TASK_API_SOURCES"
-  | "FOUNDRY_USAGE_TASK_QUESTIONS";
+  | "FOUNDRY_USAGE_TASK_QUESTIONS"
+  | "FOUNDRY_USAGE_TASK_WORKFLOW_ASSESSMENTS"
+  // Founder's model's review suggestions, on their own monthly budget.
+  | "FOUNDRY_USAGE_TASK_REVIEW_ADVICE";
 
 /** v1FoundryUsageEntry: one task's month. */
 export type FoundryUsageEntry = {
@@ -310,6 +513,36 @@ export type FoundryUsage = {
 /** helixwfev1FoundryUsageResponse */
 export type FoundryUsageResponse = { usage?: FoundryUsage };
 
+// ---------------------------------------------------------------- Feedback
+
+/**
+ * v1FeedbackCategory: what feedback is about. The site sends bug, missing
+ * capability (an idea), confusing result and other from its Feedback
+ * button, and connector request from Request a connector.
+ */
+export type FeedbackCategory =
+  | "FEEDBACK_CATEGORY_BUG"
+  | "FEEDBACK_CATEGORY_MISSING_CAPABILITY"
+  | "FEEDBACK_CATEGORY_CONFUSING_RESULT"
+  | "FEEDBACK_CATEGORY_OTHER"
+  | "FEEDBACK_CATEGORY_CONNECTOR_REQUEST";
+
+/**
+ * v1SendFeedbackRequest (POST /v1/feedback): a person's feedback, which the
+ * WFE stores and tells Helix's team of. `message` is 1 to 4096 bytes of
+ * UTF-8; `workspaceId`, when set, is one the caller belongs to; `page` is
+ * the path they were on (at most 255 bytes, starting "/").
+ */
+export type SendFeedbackRequest = {
+  category: FeedbackCategory;
+  message: string;
+  workspaceId?: string;
+  page?: string;
+};
+
+/** v1SendFeedbackResponse */
+export type SendFeedbackResponse = { id?: string };
+
 // ---------------------------------------------------------------- Data: connectors and syncs
 // Routes under /v1/workspaces/{workspaceId}/foundry/connectors....
 // Credentials are
@@ -329,6 +562,8 @@ export type ConnectorKindName =
   | "slack"
   | "notion"
   | "google"
+  | "databuddy"
+  | "attio"
   | "postgres"
   | "mysql"
   | "s3"
@@ -341,6 +576,32 @@ export type S3ConnectorSetup = {
   // This workspace's; required by the trust policy.
   externalId?: string;
 };
+/**
+ * v1GitHubConnectorSetup: Helix Foundry's GitHub App, which a signed-in
+ * GitHub connector reads private repositories through, where it is
+ * installed.
+ */
+export type GitHubConnectorSetup = { installUrl?: string };
+/**
+ * v1SlackConnectorSetup: what a Slack connection through Helix's Slack app
+ * needs, where the stamp offers it (foundry.slack.feed): the workspace's
+ * install, made by a Slack admin or owner with the permissions channel
+ * history needs, and the storage notice the owner or admin binding it
+ * accepts.
+ */
+export type SlackConnectorSetup = {
+  // The workspace's install; unset while it has none.
+  install?: FoundrySlackInstall | null;
+  // The caller may add the app, or add it again for new permissions.
+  canInstall?: boolean;
+  // The connection that reads the install already; a Slack workspace is
+  // read by one connection.
+  inUseByConnectorId?: string;
+  // False: a Slack workspace admin or owner must add the app again first.
+  installerAdmin?: boolean;
+  // The storage notice to show, and send back (SlackAppCredential).
+  noticeVersion?: number;
+};
 /** v1ConnectorKind: GET .../foundry/connector-kinds, in display order. */
 export type ConnectorKind = {
   kind: string;
@@ -350,6 +611,17 @@ export type ConnectorKind = {
   available?: boolean;
   // s3 only, and only where role access is configured (proto oneof setup).
   s3?: S3ConnectorSetup | null;
+  // github only, where it connects by signing in (the same oneof).
+  github?: GitHubConnectorSetup | null;
+  // slack only, where a connection may read through Helix's Slack app (the
+  // same oneof).
+  slack?: SlackConnectorSetup | null;
+  // True when the caller can connect the kind by signing in at its
+  // provider (StartConnectorSignIn) instead of entering a key: hosted, the
+  // kinds Pipes signs in to that the stamp lists (GitHub, Linear, Slack,
+  // Notion, PostHog, Cal.com, Stripe, Google Workspace, Attio), for a member
+  // of the workspace's WorkOS organization.
+  signIn?: boolean;
 };
 /** helixwfev1ListConnectorKindsResponse */
 export type ListConnectorKindsResponse = { kinds?: ConnectorKind[] };
@@ -388,13 +660,41 @@ export type GranolaConnectorConfig = {
   // Transcripts set beside its Notes. Off by default.
   transcripts?: boolean;
 };
-/** v1SlackConnectorConfig: the bot token (xoxb-…) of an app in a Slack workspace. */
+/**
+ * v1SlackAppCredential: read through the workspace's install of Helix's
+ * Slack app (Settings › Slack). noticeVersion is the storage notice the
+ * owner or admin binding it accepted (SlackConnectorSetup.noticeVersion),
+ * required to bind; a response carries the one accepted. now, on an update
+ * of a connection switching from its token (slackStatus.switching): read
+ * through the app at once, before it has read the history. Creating, or
+ * switching to, one is FAILED_PRECONDITION by reason:
+ * FOUNDRY_SLACK_FEED_DISABLED, FOUNDRY_SLACK_APP_NOT_INSTALLED,
+ * FOUNDRY_SLACK_APP_SCOPES, FOUNDRY_SLACK_APP_ADMIN,
+ * FOUNDRY_SLACK_APP_BOT_UNKNOWN, FOUNDRY_SLACK_APP_IN_USE and
+ * FOUNDRY_SLACK_APP_ENTERPRISE (metadata connector_id: the connection in
+ * the way, when it is this workspace's), FOUNDRY_SLACK_APP_NOTICE.
+ */
+export type SlackAppCredential = { noticeVersion?: number; now?: boolean };
+/**
+ * v1SlackConnectorConfig: the channels a Slack app was added to, read with
+ * the bot token (xoxb-…) of the customer's own app, or through Helix's
+ * Slack app (helixApp; proto oneof credential). Neither on an update, or an
+ * empty botToken, keeps the current credential; a response sets helixApp
+ * for a connection through the app and an empty botToken for one with a
+ * token.
+ */
 export type SlackConnectorConfig = {
-  // Write-only.
-  botToken?: string;
-  // Days of channel history to keep, 1 to 365; 0 means 90.
+  // Days of channel history to keep: 1 to 365 with a token, 1 to 90
+  // through the app; 0 means 90.
   historyDays?: number;
-};
+} & (
+  | {
+      // Write-only.
+      botToken?: string;
+      helixApp?: never;
+    }
+  | { helixApp: SlackAppCredential; botToken?: never }
+);
 /** v1NotionConnectorConfig: an internal integration's secret (ntn_… or secret_…). */
 export type NotionConnectorConfig = {
   // Write-only.
@@ -412,6 +712,23 @@ export type GoogleWorkspaceConnectorConfig = {
   subject?: string;
   // Days of past calendar events to keep, 1 to 365; 0 means 90.
   eventDays?: number;
+};
+/** v1DatabuddyConnectorConfig: a Databuddy API key (dbdy_…) with the read:data scope. */
+export type DatabuddyConnectorConfig = {
+  // Write-only.
+  apiKey?: string;
+  // Website ids; empty reads every website the key reads.
+  websiteIds?: string[];
+  // Days of history to keep, 1 to 365; 0 means 90.
+  historyDays?: number;
+};
+/**
+ * v1AttioConnectorConfig: an Attio access token (64 characters); the
+ * connector reads everything its scopes allow.
+ */
+export type AttioConnectorConfig = {
+  // Write-only.
+  apiKey?: string;
 };
 /** v1DatabaseConnectorConfig: PostgreSQL and MySQL. */
 export type DatabaseConnectorConfig = {
@@ -507,6 +824,8 @@ export type ConnectorConfig =
   | { slack: SlackConnectorConfig }
   | { notion: NotionConnectorConfig }
   | { google: GoogleWorkspaceConnectorConfig }
+  | { databuddy: DatabuddyConnectorConfig }
+  | { attio: AttioConnectorConfig }
   | { postgres: DatabaseConnectorConfig }
   | { mysql: DatabaseConnectorConfig }
   | { s3: S3ConnectorConfig }
@@ -588,6 +907,44 @@ export type ConnectorSync = {
   nextAttemptAt?: string | null;
 };
 
+/** v1ConnectorAccountState */
+export type ConnectorAccountState =
+  | "CONNECTOR_ACCOUNT_STATE_UNSPECIFIED"
+  | "CONNECTOR_ACCOUNT_STATE_CONNECTED"
+  // It doesn't sync until an owner or admin signs it in again; its tables
+  // keep what the last sync read.
+  | "CONNECTOR_ACCOUNT_STATE_NEEDS_SIGN_IN";
+/** v1ConnectorAccountBroken: why an account needs signing in again. */
+export type ConnectorAccountBroken =
+  | "CONNECTOR_ACCOUNT_BROKEN_UNSPECIFIED"
+  // The member it reads as left the workspace.
+  | "CONNECTOR_ACCOUNT_BROKEN_MEMBER_LEFT"
+  // The provider rejected its access, or it was revoked there.
+  | "CONNECTOR_ACCOUNT_BROKEN_ACCESS_REVOKED"
+  // Its access lapsed and couldn't be renewed.
+  | "CONNECTOR_ACCOUNT_BROKEN_EXPIRED"
+  // The broker (hosted: WorkOS Pipes) no longer has the account.
+  | "CONNECTOR_ACCOUNT_BROKEN_ACCOUNT_MISSING";
+/**
+ * v1ConnectorAccount: the provider account a connector connected by
+ * signing in reads with, in place of a stored key. The credential stays
+ * with the broker; the connector asks it for a token each time it reads.
+ */
+export type ConnectorAccount = {
+  // Who the provider says signed in: a GitHub login; a Linear user and
+  // workspace.
+  label?: string;
+  state?: ConnectorAccountState;
+  // Unspecified while connected.
+  broken?: ConnectorAccountBroken;
+  brokenAt?: string | null;
+  // The member whose access it reads with, and their name: "a former
+  // member" once they have left the workspace.
+  userId?: string;
+  connectedBy?: string;
+  connectedAt?: string | null;
+};
+
 /** v1Connector */
 export type Connector = {
   id: string;
@@ -606,6 +963,64 @@ export type Connector = {
   // When it syncs by itself; unset for an API source, which syncs as its
   // pieces arrive.
   schedule?: ConnectorSchedule | null;
+  // Set when it was connected by signing in at its provider; its
+  // `secretHint` is then empty.
+  account?: ConnectorAccount | null;
+  // Set for a Slack connection through Helix's Slack app, or switching to it.
+  slackStatus?: ConnectorSlackStatus | null;
+};
+
+/** v1SlackFeedState: whether a Slack connection through Helix's Slack app can read. */
+export type SlackFeedState =
+  | "SLACK_FEED_STATE_UNSPECIFIED"
+  // It reads.
+  | "SLACK_FEED_STATE_LIVE"
+  // The install lacks permissions (missingScopes): an owner or admin adds
+  // the app again.
+  | "SLACK_FEED_STATE_NEEDS_REINSTALL"
+  // The app was removed from the Slack workspace: its data is frozen, and
+  // deleted at deletedAt unless the app is added again.
+  | "SLACK_FEED_STATE_INSTALL_GONE"
+  // The workspace's install is of another Slack workspace: edit the
+  // connection to read it, or delete it.
+  | "SLACK_FEED_STATE_TEAM_CHANGED";
+
+/**
+ * v1SlackBackfill: what Helix's Slack app has left to read of a
+ * connection's history, which Slack allows it a page a minute.
+ */
+export type SlackBackfill = {
+  channels?: number;
+  channelsDone?: number;
+  // Reserved; not set yet.
+  channelName?: string;
+  // int64: about how long it has left; "0" when it can't tell.
+  etaSeconds?: string;
+  // Slack asked it to wait until then; unset when it doesn't wait.
+  waitingUntil?: string | null;
+};
+
+/** v1ConnectorSlackStatus: how a Slack connection through Helix's Slack app reads its Slack workspace. */
+export type ConnectorSlackStatus = {
+  teamId?: string;
+  teamName?: string;
+  state?: SlackFeedState;
+  // The permissions the install lacks (NEEDS_REINSTALL).
+  missingScopes?: string[];
+  // Unset when nothing is left to read.
+  backfill?: SlackBackfill | null;
+  // Reserved; not set yet.
+  lastEventAt?: string | null;
+  // When Slack last dropped the team's events, past its 30,000 an hour;
+  // set only within the last 24 hours.
+  eventsLimitedAt?: string | null;
+  // Days published with messages possibly missing.
+  lossyDays?: number;
+  // Switching from its token: it syncs by its token until the app has read
+  // the history.
+  switching?: boolean;
+  // INSTALL_GONE: when the connection and its data are deleted.
+  deletedAt?: string | null;
 };
 
 /**
@@ -622,8 +1037,15 @@ export type ConnectorSchedule = {
   pausedReason?: string;
 };
 
-/** helixwfev1ListConnectorsResponse: GET .../foundry/connectors */
+/**
+ * helixwfev1ListConnectorsResponse: GET .../foundry/connectors. With
+ * `?needsSignIn=true` (ListConnectorsQuery), only the connectors whose
+ * account needs signing in again, without their tables or syncs: the cheap
+ * read the shell's notice of them makes.
+ */
 export type ListConnectorsResponse = { connectors?: Connector[] };
+/** ListConnectors' query parameters. */
+export type ListConnectorsQuery = { needsSignIn?: boolean };
 /**
  * helixwfev1ConnectorResponse: create, get and update. `discovery` is set
  * only when the call tested the credential.
@@ -717,6 +1139,102 @@ export type ListFoundryEventBatchesResponse = {
   capacity?: EventSourceCapacity | null;
 };
 
+// Connecting a source by signing in at its provider (hosted: through
+// WorkOS Pipes) instead of entering a key: routes under
+// /v1/workspaces/{workspaceId}/foundry/sign-ins. A user, or their agent,
+// starts a sign-in with the connector's settings; that user authorizes it in
+// their browser, which the provider sends back to the site's
+// /connect/callback, which finishes it: the connector is made (or signed in
+// again) and its first sync scheduled. Only its starter may authorize or
+// finish it. No provider text is returned: failures are codes.
+
+/** v1ConnectorSignInStatus */
+export type ConnectorSignInStatus =
+  | "CONNECTOR_SIGN_IN_STATUS_UNSPECIFIED"
+  // Started; its link not yet followed.
+  | "CONNECTOR_SIGN_IN_STATUS_PENDING"
+  // Sent to the provider to authorize.
+  | "CONNECTOR_SIGN_IN_STATUS_AUTHORIZING"
+  // Its callback arrived and is being finished.
+  | "CONNECTOR_SIGN_IN_STATUS_FINISHING"
+  | "CONNECTOR_SIGN_IN_STATUS_CONNECTED"
+  // The user declined at the provider. Authorizing again retries it.
+  | "CONNECTOR_SIGN_IN_STATUS_DECLINED"
+  // See `failure`. Authorizing again retries it.
+  | "CONNECTOR_SIGN_IN_STATUS_FAILED"
+  // 15 minutes passed since it started or was last authorized.
+  | "CONNECTOR_SIGN_IN_STATUS_EXPIRED";
+/** v1ConnectorSignInFailure: why a sign-in failed, for the site to word. */
+export type ConnectorSignInFailure =
+  | "CONNECTOR_SIGN_IN_FAILURE_UNSPECIFIED"
+  // The provider or the broker answered with an error.
+  | "CONNECTOR_SIGN_IN_FAILURE_PROVIDER_ERROR"
+  // The callback's code had lapsed or was already used.
+  | "CONNECTOR_SIGN_IN_FAILURE_CODE_EXPIRED"
+  // The account isn't this workspace's, or wasn't made by its starter.
+  | "CONNECTOR_SIGN_IN_FAILURE_NOT_THIS_WORKSPACE"
+  // The provider refused the token it issued.
+  | "CONNECTOR_SIGN_IN_FAILURE_TOKEN_REJECTED"
+  // The connector's settings were refused.
+  | "CONNECTOR_SIGN_IN_FAILURE_SETTINGS_INVALID"
+  // The broker couldn't be reached.
+  | "CONNECTOR_SIGN_IN_FAILURE_UNAVAILABLE";
+/** v1ConnectorSignIn */
+export type ConnectorSignIn = {
+  id: string;
+  kind?: string;
+  name?: string;
+  status?: ConnectorSignInStatus;
+  // Set with CONNECTOR_SIGN_IN_STATUS_FAILED.
+  failure?: ConnectorSignInFailure;
+  // The connector it made, or signs in again.
+  connectorId?: string;
+  // Set when the connector was made but can't read all it names, in
+  // Foundry's words: a repository the GitHub App can't see, say.
+  discoveryProblem?: string;
+  // Signing in again changed the provider account the connector reads with.
+  identityChanged?: boolean;
+  // The caller started it: only they can authorize and finish it.
+  mine?: boolean;
+  createdAt?: string | null;
+  expiresAt?: string | null;
+  // The connector's settings, chosen before signing in; never a credential.
+  config?: ConnectorConfig | null;
+};
+/**
+ * FoundryServiceStartConnectorSignInBody: POST .../foundry/sign-ins (owners
+ * and admins, for a kind with `signIn`). `config` holds the settings with
+ * every credential field empty; `connectorId` signs that connector in
+ * again instead of making one. The same `clientToken` returns the sign-in
+ * the first call started.
+ */
+export type StartConnectorSignInRequest = {
+  kind: string;
+  name?: string;
+  config?: ConnectorConfig;
+  connectorId?: string;
+  clientToken?: string;
+};
+/** v1ConnectorSignInResponse: start, get and finish. */
+export type ConnectorSignInResponse = { signIn: ConnectorSignIn };
+/**
+ * FoundryServiceAuthorizeConnectorSignInBody: POST .../sign-ins/{id}:authorize,
+ * by its starter, until it connects: again after a decline or a failure.
+ * `returnTo` is the site's callback, which the WFE must list.
+ */
+export type AuthorizeConnectorSignInRequest = { returnTo: string };
+/** v1AuthorizeConnectorSignInResponse: the provider's page to send the browser to. */
+export type AuthorizeConnectorSignInResponse = { url: string };
+/**
+ * FoundryServiceFinishConnectorSignInBody: POST .../sign-ins/{id}:finish,
+ * from the callback: its `connectCode`, or its `error` when it came back
+ * without one (access_denied: declined). A repeat returns the sign-in as it
+ * stands.
+ */
+export type FinishConnectorSignInRequest =
+  | { connectCode: string }
+  | { error: string };
+
 // ---------------------------------------------------------------- Ontology: versions and generations
 
 /** v1OntologySource */
@@ -776,6 +1294,10 @@ export type SetCurrentOntologyVersionRequest = {
   versionId: string;
   // The version the caller saw as current; empty for none.
   expectedCurrentVersionId?: string;
+  // A self-healing finding's fingerprint, from its card's Add this link:
+  // the current load then moves in place to the version, when the version
+  // only adds what none of its documents was asked (contract 4.33.0).
+  fillFinding?: string;
 };
 
 /** v1OntologyGenerationStatus */
@@ -784,7 +1306,76 @@ export type OntologyGenerationStatus =
   | "ONTOLOGY_GENERATION_STATUS_QUEUED"
   | "ONTOLOGY_GENERATION_STATUS_RUNNING"
   | "ONTOLOGY_GENERATION_STATUS_SUCCEEDED"
-  | "ONTOLOGY_GENERATION_STATUS_FAILED";
+  | "ONTOLOGY_GENERATION_STATUS_FAILED"
+  // The agent asked questions only a person can answer: the generation
+  // waits, still the ontology's one live generation, until they are
+  // answered (:answer), it is cancelled (:cancel), or answersDueAt passes
+  // and Helix answers each with the agent's default.
+  | "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT"
+  // Cancelled (:cancel) before it stored a draft.
+  | "ONTOLOGY_GENERATION_STATUS_CANCELLED";
+
+/** v1AgentQuestionOption: one answer a question offers. */
+export type AgentQuestionOption = {
+  label: string;
+  // One line on what choosing it means; may be empty.
+  description?: string;
+};
+
+/**
+ * v1AgentQuestion: a question an agent asks the person: the ontology agent
+ * of a generation that needs input, or the Assistant (FoundryAgentAsked).
+ * With no options it takes an answer in words; with options (2 to 20,
+ * labels unique) the person picks one, or one or more when `multiple`, and
+ * may always answer in their own words instead (one) or as well (multiple).
+ * Its header, text, options and recommended answer are the agent's words
+ * and may quote the data: plain text only, never markup.
+ */
+export type AgentQuestion = {
+  id: string;
+  // A few words naming it, for a progress strip; may be empty.
+  header?: string;
+  text?: string;
+  // Empty for an answer in words.
+  options?: AgentQuestionOption[];
+  // The person may pick several options; false without options.
+  multiple?: boolean;
+  // The answer the agent recommends, which a question left to it takes: an
+  // option's label (shown first, marked), or, without options, its words;
+  // empty for none.
+  recommended?: string;
+  // A blocking question needs an answer; another may be left to the agent.
+  blocking?: boolean;
+};
+
+/**
+ * v1AgentQuestionAnswer: the person's answer to an AgentQuestion: the
+ * labels of the options chosen and their own words, at least one of the
+ * two. To a question without options, text alone; to one of one option,
+ * one option or text, not both; to one of several, one or more options
+ * with text or without, or text alone. Text is 1 to 2000 characters once
+ * trimmed. Anything else is INVALID_ARGUMENT.
+ */
+export type AgentQuestionAnswer = {
+  questionId: string;
+  options?: string[];
+  text?: string;
+};
+
+/**
+ * v1OntologyGenerationQuestion: a question the ontology agent asked about
+ * its draft, the draft items it is about, and its answer once given, or
+ * that it was left to the agent.
+ */
+export type OntologyGenerationQuestion = AgentQuestion & {
+  // The draft items it is about ("type.Customer"); may be empty.
+  items?: string[];
+  // Unset while it waits, or when it was left to the agent.
+  answer?: AgentQuestionAnswer | null;
+  // Left to the agent (by the person, or the automatic answers once due),
+  // which took its recommended answer, or decided, as its own choice.
+  leftToAgent?: boolean;
+};
 
 /** v1OntologyGenerationTable: one synced table a generation drafts from. */
 export type OntologyGenerationTable = { connectorId?: string; table?: string };
@@ -834,6 +1425,20 @@ export type OntologyGeneration = {
   // Asked for with GenerateOntologyRequest's loadWhenReady: its draft is
   // made current and loaded once stored, if no version is current by then.
   loadWhenReady?: boolean;
+  // The questions the agent's last turn asked, in its order: those a
+  // needs_input generation waits on, then, once answered, with their
+  // answers. Empty when it asked nothing. A draft's own non-blocking
+  // questions are in its version's definition.
+  questions?: OntologyGenerationQuestion[];
+  // Which round of questions they are, from 1: an answer names it, since
+  // the agent may ask again (reusing ids) once answered.
+  questionRound?: number;
+  // When they were asked; unset without questions.
+  askedAt?: string | null;
+  // While needs_input: when Helix answers each with the agent's default
+  // and carries on (foundry.ontology.answer_days after askedAt, 7 days by
+  // default).
+  answersDueAt?: string | null;
 };
 
 /**
@@ -885,8 +1490,8 @@ export type FoundryEventSourcePick = {
  * Drafts from every synced table of the chosen connectors (all when empty,
  * none with `noConnectors`) and the chosen document sets: each set's table
  * files that have been read are tables of their own (files still being read
- * are left out), and its Markdown, MDX, text and PDFs whose text is read
- * may be routed. It needs one source of either kind: a synced table, a
+ * are left out), and its Markdown, MDX, text, WebVTT and PDFs whose text is
+ * read may be routed. It needs one source of either kind: a synced table, a
  * table file, or a set holding text (FAILED_PRECONDITION without one); tables and table files together count
  * toward the stamp's cap. A goal is at most 2000 characters; one live
  * generation per ontology (ALREADY_EXISTS).
@@ -922,6 +1527,27 @@ export type GenerateOntologyRequest = {
   // would, and email the requester when that load ends. The new-ontology
   // wizard's first ontology sets it. Not with `sample`.
   loadWhenReady?: boolean;
+};
+
+/**
+ * FoundryServiceAnswerOntologyGenerationBody: POST
+ * .../generations/{id}:answer answers the round of questions a needs_input
+ * generation waits on and queues it to carry on. Each answer names a
+ * question asked, at most once, as AgentQuestionAnswer says. With
+ * useDefaults, every question left out is left to the agent (leftToAgent),
+ * which takes its recommended answer, or decides, as its own choice;
+ * without, every blocking question must be answered, and one that isn't may
+ * be left open (INVALID_ARGUMENT otherwise, and for a round below 1). A
+ * generation not waiting, or waiting on another round than `round`, is
+ * FAILED_PRECONDITION. It needs what :generate needs (managing
+ * the ontology, an AI provider). POST .../generations/{id}:cancel (body
+ * `{}`) ends a queued, running or waiting generation as cancelled; one that
+ * ended is FAILED_PRECONDITION. Both answer OntologyGenerationResponse.
+ */
+export type AnswerOntologyGenerationRequest = {
+  answers: AgentQuestionAnswer[];
+  useDefaults?: boolean;
+  round: number;
 };
 
 /**
@@ -1012,15 +1638,22 @@ export type FoundryDefinition = {
 /** How an agent turn ended (ontology-agent TurnResult status). */
 export type AgentTurnStatus = "done" | "needs_input" | "budget_exhausted";
 
-/** A question the agent asked about its draft. */
-export type AgentQuestion = {
+/**
+ * A question the agent asked about its draft (turn_result's Question): no
+ * options for an answer in words, else 2 or more, one or (`multiple`)
+ * several chosen; `default` is the answer it recommends, an option's label
+ * or, without options, its words.
+ */
+export type AgentDraftQuestion = {
   id: string;
   // Draft items it is about: "type.Order", "mapping.orders"...
-  items?: string[];
+  items: string[];
   text: string;
-  options?: string[];
+  header?: string | null;
+  options?: { label: string; description?: string | null }[];
+  multiple?: boolean;
   default?: string | null;
-  blocking?: boolean;
+  blocking: boolean;
 };
 
 /** The engine's EvidenceCard (ontology-agent turn_result schema); source text is untrusted. */
@@ -1090,8 +1723,10 @@ export type AgentDraftView = {
     rev?: number;
     base_version?: string | null;
     items?: Record<string, AgentDraftItem>;
-    left_out?: { what: string; reason: string }[];
-    questions?: AgentQuestion[];
+    // `because` (contract 4.19.0): "not_assessed", {user_asked: {said}} or
+    // {documents_state: {route, item}}; readAgentBundle reads it.
+    left_out?: { what: string; reason: string; because?: unknown }[];
+    questions?: AgentDraftQuestion[];
   };
 };
 
@@ -1107,7 +1742,7 @@ export type AgentBundleDefinition = {
   ontology_toml?: string;
   mappings_toml?: string;
   draft?: AgentDraftView;
-  questions?: AgentQuestion[];
+  questions?: AgentDraftQuestion[];
   summary?: string | null;
   usage?: {
     input?: number;
@@ -1166,6 +1801,9 @@ export type FoundryOntology = {
   // Whether a changed table it reads loads its current version again by
   // itself (a load of origin refresh), at most once per the plan's interval.
   autoRefresh?: boolean;
+  // A caller who reads through source grants holds only some of what its
+  // current load holds, and reads that part.
+  partialAccess?: boolean;
   // With autoRefresh: when the refresh it owes may start, since a table its
   // current load reads changed or a connector's document it read was
   // replaced or removed; unset when it owes none.
@@ -1197,16 +1835,18 @@ export type ListOntologiesResponse = {
 
 // ---------------------------------------------------------------- Data: documents
 // Routes under /v1/workspaces/{workspaceId}/foundry/documents...: files of
-// the workspace (Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet and
-// PDF), each in one of its document sets (folders of the Data tree). Text
+// the workspace (Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, PDF
+// and WebVTT), each in one of its document sets (folders of the Data tree). Text
 // holds 1 byte to 1 MiB (foundry.documents.max_bytes), a table file or a PDF
 // 3 MiB (max_table_bytes, max_pdf_bytes). The bytes go straight to storage
 // through a presigned PUT, never through /papi. Statuses are lowercase
 // names. How ontologies read a document is its `read.kind`:
-// - text (Markdown, MDX, text): a load reads the documents of the sets its
-//   version's scope names (OntologyVersion.documentSetIds), for what its
-//   routes say they fill; MDX as Markdown, its code blanked to spaces of the
-//   same length, never compiled or run.
+// - text (Markdown, MDX, text, WebVTT): a load reads the documents of the
+//   sets its version's scope names (OntologyVersion.documentSetIds), for
+//   what its routes say they fill; MDX as Markdown, its code blanked to
+//   spaces of the same length, never compiled or run; a WebVTT transcript as
+//   its turns, a line each with its start, speaker and words
+//   (src/shared/transcript.ts).
 // - table (CSV, TSV, JSON, JSONL, Parquet): read once, when its upload
 //   completes, as a table of its own that a version's mappings name by the
 //   document's id. Never extracted, it joins no load's documents.
@@ -1232,7 +1872,7 @@ export type ListOntologiesResponse = {
 /**
  * v1WfeServiceCreateFoundryDocumentBody.mediaType, mapped from the file's
  * extension: .md and .markdown, .mdx, .txt, .json, .csv, .tsv, .jsonl and
- * .ndjson, .parquet, .pdf. A rename may change the extension; the type stays.
+ * .ndjson, .parquet, .pdf, .vtt. A rename may change the extension; the type stays.
  */
 export type DocumentMediaType =
   | "text/markdown"
@@ -1243,7 +1883,8 @@ export type DocumentMediaType =
   | "text/tab-separated-values"
   | "application/x-ndjson"
   | "application/vnd.apache.parquet"
-  | "application/pdf";
+  | "application/pdf"
+  | "text/vtt";
 
 /** v1FoundryDocument.status: the upload lifecycle. */
 export type DocumentStatus = "pending_upload" | "uploaded" | "deleted";
@@ -1267,6 +1908,10 @@ export type ExtractionError = {
   code?: "too_large" | "unsupported" | "model" | "store";
   // The next load tries again.
   retryable?: boolean;
+  // How the model failed it, when code is model: quota, rate_limited,
+  // unavailable, timeout, auth, ... (AgentModelFailure). Unset for every
+  // other code, and for a failure recorded before Foundry kept the class.
+  modelFailure?: string;
 };
 
 /** v1FoundryDocumentExtraction: what an ontology's current load read from it. */
@@ -1279,10 +1924,35 @@ export type DocumentExtraction = {
   entities?: number;
   mentions?: number;
   facts?: number;
+  // Values written: property values it stated that were written as evidence.
+  attributes?: number;
   reviews?: number;
   // int64: what reading it cost, in millionths of a dollar.
   usdMicros?: string;
   finishedAt?: string | null;
+  // Names linked by a person's choice for them in another document
+  // (contract 4.22.0: an alias carried from a settled resolve).
+  resolvedCarried?: number;
+  // What the load made of each name decision it met here: the document's
+  // own resolves, and the choices carried from other documents.
+  names?: DocumentNameOutcome[];
+};
+
+/**
+ * v1FoundryDocumentNameOutcome (contract 4.22.0): a name decision the load
+ * met in a document. `decision` "resolve" is the document's own choice,
+ * "alias" one carried from another document; `outcome` "written",
+ * "not_asked" (nothing in the load waited on it), "not_named" (the document
+ * doesn't name it) or "refused", with `reason` saying why. Each is an open
+ * set: a newer engine may send others.
+ */
+export type DocumentNameOutcome = {
+  decision?: string;
+  type?: string;
+  normName?: string;
+  decisionId?: string;
+  outcome?: string;
+  reason?: string;
 };
 
 /**
@@ -1511,8 +2181,9 @@ export type UpdateDocumentRequest = { name: string };
 
 /**
  * helixwfev1GetFoundryDocumentContentResponse: GET .../documents/{id}:content,
- * an uploaded text document's text (Markdown, MDX, text, JSON, CSV, TSV or
- * JSONL, at most its type's cap; bytes that are not UTF-8 read as U+FFFD),
+ * an uploaded text document's text (Markdown, MDX, text, JSON, CSV, TSV,
+ * JSONL or WebVTT, as uploaded, at most its type's cap; bytes that are not
+ * UTF-8 read as U+FFFD),
  * and a PDF's text once its read is READY, its pages separated by a form
  * feed (`\f`), at most 1 MiB. FAILED_PRECONDITION for a document that isn't
  * uploaded, a PDF whose read isn't READY ("the PDF's text is still being
@@ -1665,6 +2336,79 @@ export type PutDataLayoutRequest = {
   expectedRevision: string;
 };
 
+// ---------------------------------------------------------------- Ontology: company research
+// POST /v1/workspaces/{workspaceId}/foundry/company-research reads a
+// company's public site (its homepage and up to 3 pages of it about the
+// company, never a private address) and has the workspace's extract model
+// sum it up and ask at most 5 questions a site can't answer, each with a best
+// guess. POST .../company-research/{researchId}:draft-goal writes a
+// generation goal and an ontology name from that research, the answers and
+// the client's inventory of the chosen data. Both are synchronous (about 45 s
+// at most), for owners and admins, charged to the workspace's AI as any model
+// work: FOUNDRY_AI_NOT_CONFIGURED and FOUNDRY_PRO_REQUIRED as generating,
+// RESOURCE_EXHAUSTED past the hourly cap per user, FAILED_PRECONDITION reason
+// FOUNDRY_RESEARCH_BUDGET past the workspace's monthly spend, UNAVAILABLE
+// reason FOUNDRY_RESEARCH_FAILED when the model failed. A free-mail or
+// malformed domain is INVALID_ARGUMENT, in a sentence the page shows.
+
+/** v1FoundryResearchQuestion: one thing only the company can say. */
+export type FoundryResearchQuestion = {
+  // "q1".."q5".
+  id: string;
+  question?: string;
+  // What the site suggests: the answer field starts with it.
+  bestGuess?: string;
+  // Up to 4 short answers to pick from.
+  options?: string[];
+};
+
+/** v1FoundryCompanyResearch */
+export type FoundryCompanyResearch = {
+  id: string;
+  // The registrable domain read: "globex.com" for "https://www.globex.com/x".
+  domain?: string;
+  companyName?: string;
+  // At most 600 characters.
+  summary?: string;
+  // An ontology name, at most 60 characters: "Globex operations".
+  suggestedName?: string;
+  questions?: FoundryResearchQuestion[];
+  // The pages read, as URLs.
+  sources?: string[];
+  // False when no page could be read: the summary and guesses come from the
+  // domain alone.
+  fetched?: boolean;
+  createdAt?: string | null;
+};
+
+/** FoundryServiceResearchFoundryCompanyBody: POST .../company-research. */
+export type ResearchCompanyRequest = { domain: string };
+
+/** v1ResearchFoundryCompanyResponse */
+export type ResearchCompanyResponse = { research?: FoundryCompanyResearch };
+
+/** v1FoundryResearchAnswer */
+export type FoundryResearchAnswer = { questionId: string; answer: string };
+
+/**
+ * FoundryServiceDraftFoundryGoalBody: POST
+ * .../company-research/{researchId}:draft-goal. Each answer at most 500
+ * characters, naming a question of the research (else INVALID_ARGUMENT);
+ * `data` the chosen data in plain text, at most 12,000 characters; `summary`
+ * at most 600. An
+ * unknown research, or another workspace's, is NOT_FOUND.
+ */
+export type DraftGoalRequest = {
+  answers: FoundryResearchAnswer[];
+  data: string;
+  // What the company does, as the person corrected the research's summary:
+  // at most 600 characters. Left out (or blank), the research's is used.
+  summary?: string;
+};
+
+/** v1DraftFoundryGoalResponse: a goal of at most 2,000 characters and a name of at most 60. */
+export type DraftGoalResponse = { goal?: string; name?: string };
+
 // ---------------------------------------------------------------- Ontology: loads
 // Routes under .../ontologies/{ontologyId}/loads...: a load is one write of a
 // version into the ontology's database. Its id is the id of the job that
@@ -1708,7 +2452,9 @@ export type JobPhase =
  * the documents; an extract, queued by an upload or a change of current load,
  * only reads documents into its load; a delete removes a load.
  */
-export type JobKind = "load" | "extract" | "delete";
+// A resend applies a person's decisions to its load: approved claims'
+// documents, sent again from their saved extractions, and its chosen values.
+export type JobKind = "load" | "extract" | "delete" | "resend";
 
 /** v1FoundryGraphJob.progress */
 export type JobProgress = {
@@ -1758,6 +2504,68 @@ export type FoundryLoad = {
   ingestViolations?: string;
   // Its People enrichment step; unset when its version enriches no one.
   enrichment?: FoundryLoadEnrichment | null;
+  // What it made of its documents, by document set, in set id order. Only
+  // GetFoundryLoad fills it (not the list, nor the answer to a change of a
+  // load); unset for a load that holds no documents, for one made before
+  // Foundry recorded a load's documents, and for a grantee. A few seconds
+  // old at most while a job of the load runs.
+  documentSets?: FoundryLoadDocumentSet[];
+  // Its documents the model failed to read; unset when it failed none.
+  unread?: FoundryLoadUnread | null;
+};
+
+/**
+ * v1FoundryLoadUnread: a load's documents the model failed. None of their
+ * names or facts are in the load, so it is never complete with them: a
+ * ready or partial load reads "ready, N documents not read (reason)".
+ */
+export type FoundryLoadUnread = {
+  // How many: those the model failed, and once no job writes the load,
+  // those no job reached.
+  documents?: number;
+  // The model failure class most of them failed with; unset when unknown.
+  modelFailure?: string;
+  // A few words for why: "provider quota", "provider busy", ...
+  reason?: string;
+  // When Helix reads them again on its own; unset when the next job into
+  // the load or a new load reads them.
+  rereadAt?: string | null;
+};
+
+/**
+ * v1FoundryLoadDocumentSet: what a load made of one document set's
+ * documents (its uploaded text documents and PDFs that joined the load).
+ * `documents` is read + duplicate + failed + notRead + waiting.
+ */
+export type FoundryLoadDocumentSet = {
+  setId?: string;
+  // An extraction route of the load's version reads the set: what the
+  // version routes, not what came of it (`read` says that). Unset (false):
+  // the load stores its documents, which stay searchable, and no model
+  // reads them, so they add nothing to the graph.
+  routed?: boolean;
+  documents?: number;
+  // Those a model read for the names and facts they hold.
+  read?: number;
+  duplicate?: number;
+  failed?: number;
+  // Those no route of the load's version reads (out_of_scope).
+  notRead?: number;
+  // Those the load has not extracted yet.
+  waiting?: number;
+  // (int64) Its documents' fact writes: a fact counts once for each
+  // document that created it or added evidence to it.
+  facts?: string;
+  // (int64) Its documents' values written: property values each stated
+  // that were written as evidence, a value counting once for each document.
+  attributes?: string;
+  // (int64) The reviews its documents left when the load last wrote each,
+  // of every kind. Not the open reviews: one settled since stays counted
+  // until the load writes the decision, and a disputed value's once chosen.
+  reviews?: string;
+  // (int64) The names matched to no one record (none, several, or
+  // identifiers that disagree). Nearly every one left a review too.
+  unresolved?: string;
 };
 
 /**
@@ -1786,7 +2594,14 @@ export type ListLoadsResponse = { loads?: FoundryLoad[] };
  * one deleted (NOT_FOUND), one being deleted (FAILED_PRECONDITION), and more
  * reads at once than the workspace may run (RESOURCE_EXHAUSTED).
  */
-export type ReadFoundryGraphRequest = { readsJson: string };
+export type ReadFoundryGraphRequest = {
+  readsJson: string;
+  // The day to read as of, YYYY-MM-DD, not after today (UTC); missing for
+  // now (contract 4.28.0). Every read but view and evidence then fails
+  // `current_only`, and evidence leaves out quotes of documents dated after
+  // it and flags an undated document's quote `undated`.
+  validAt?: string;
+};
 
 /** helixwfev1ReadFoundryGraphResponse: the engine's ReadResult as JSON. */
 export type ReadFoundryGraphResponse = { resultJson?: string };
@@ -1821,6 +2636,8 @@ export type FoundryQuestion = {
   question?: string;
   // What "Ask about this" asked about: an EntityRef as JSON, empty for none.
   focusJson?: string;
+  // The day it is answered as of, YYYY-MM-DD; missing for when it was asked.
+  validAt?: string;
   status?: QuestionStatus;
   // The engine's AskResult JSON (snake_case): set once answered or
   // cannot_answer, and for a failed question whose agent sent one.
@@ -1880,6 +2697,12 @@ export type AskQuestionRequest = {
   question: string;
   focusJson?: string;
   clientToken: string;
+  // The day to answer as of, YYYY-MM-DD, not after today (UTC); missing
+  // for now. Entities are read as they were then and documents dated after
+  // it left out; reads that can only show the load now aren't offered.
+  // INVALID_ARGUMENT for a day that isn't one, is later, or isn't its thread's;
+  // FAILED_PRECONDITION for anyone who reads the load through grants.
+  validAt?: string;
 };
 
 /**
@@ -1942,6 +2765,24 @@ export type QueryWhere = {
 };
 
 /**
+ * A number computed from two props of one entity (contract 4.26.0): days
+ * from one date or datetime to another, a difference, or a ratio. An entity
+ * missing either prop (or dividing by zero) has none.
+ */
+export type QueryExpr =
+  | { days_between: [string, string] }
+  | { diff: [string, string] }
+  | { ratio: [string, string] };
+
+/**
+ * What a column, an order or an aggregate reads of each entity: one prop,
+ * or a number computed from two (`expr`); never both.
+ */
+export type QueryMeasure =
+  | { prop: string; expr?: never }
+  | { expr: QueryExpr; prop?: never };
+
+/**
  * A typed ontology query (extraction::query::typed): the `query` tool's
  * input as the model wrote it (defaults left out), a query read, and a
  * result's `queries` (every field written, entity ids resolved).
@@ -1951,6 +2792,9 @@ export type OntologyQuery = {
     type: string;
     where?: QueryWhere[];
     ids?: string[] | null;
+    // Keys' plain values (contract 4.27.0): the value alone for a key of one
+    // property, or an object of each key property's value.
+    keys?: (string | number | Record<string, string | number>)[] | null;
     text?: string | null;
   };
   steps?: {
@@ -1968,10 +2812,13 @@ export type OntologyQuery = {
   return:
     | {
         rows: {
-          // A prop (or `name`) of the entity at `at`; the entity if none.
-          columns: { at: number; prop?: string | null }[];
-          order_by?: { at: number; prop: string; desc?: boolean } | null;
+          // A prop (or `name`) of the entity at `at`, or a number computed
+          // from two of its props; the entity if neither.
+          columns: { at: number; prop?: string | null; expr?: QueryExpr }[];
+          order_by?: ({ at: number; desc?: boolean } & QueryMeasure) | null;
           limit?: number;
+          // Rows, in order, to pass over first; at most 10,000.
+          offset?: number;
         };
       }
     // The last position when `distinct_at` is null or left out.
@@ -1981,10 +2828,9 @@ export type OntologyQuery = {
         aggregate: {
           fn: "sum" | "avg" | "min" | "max";
           at: number;
-          prop: string;
           group_by?: { at: number; prop: string } | null;
           limit?: number;
-        };
+        } & QueryMeasure;
       };
 };
 
@@ -2034,7 +2880,17 @@ export type CitationTarget =
   | { result: { evidence_id: string } }
   // A past state the load recorded: its transaction (an opaque ULID), when
   // it committed (RFC 3339), and what it is a state of.
-  | { version: { tx: string; at: string; of: VersionOf } };
+  | {
+      version: {
+        tx: string;
+        at: string;
+        of: VersionOf;
+        // When the state held in the world (contract 4.7.0), distinct from
+        // at: from `from` until `to`. `day` is a source's day with no time
+        // of day, whose `from` is the next midnight UTC.
+        valid?: { from: string; to?: string; day?: string };
+      };
+    };
 
 /** A citation: its marker ("c1" for [c1]), the tool result it came from, and its target. */
 export type AskCitation = {
@@ -2068,12 +2924,24 @@ export type QueryOutput = (
       groups: { value: unknown; count: number }[];
       total_groups: number;
     }
-  // `value` is null for a mean, least or greatest of no values.
-  | { kind: "aggregate"; value: number | null; values: number }
+  // `value` is null for a mean, least or greatest of no values. `skipped`
+  // (contract 4.26.0) counts the entities a computed measure had no value
+  // for; left out when none were.
+  | {
+      kind: "aggregate";
+      value: number | null;
+      values: number;
+      skipped?: number;
+    }
   | {
       kind: "grouped_aggregate";
       // Greatest first, then by value, the entities without one last.
-      groups: { value: unknown; aggregate: number | null; values: number }[];
+      groups: {
+        value: unknown;
+        aggregate: number | null;
+        values: number;
+        skipped?: number;
+      }[];
       total_groups: number;
     }
 ) & { cut?: string | null };
@@ -2129,6 +2997,14 @@ export type AskUsage = {
   usd: number;
 };
 
+/** Contract 4.7.0's classification of why a question cannot be answered. */
+export type CannotAnswerKind =
+  | "uncovered"
+  | "after_as_of"
+  | "undeclared_relation"
+  | "undeclared_property"
+  | "absent";
+
 /**
  * The end of an Ask (ask_result.json), by `status`: an answer with its
  * citations; why the ontology can't answer and what it lacks (`gap`); a
@@ -2142,7 +3018,12 @@ export type AskResult = (
       answer: { blocks: AskBlock[]; visuals?: AskVisual[] };
       citations: AskCitation[];
     }
-  | { status: "cannot_answer"; reason: string; gap: string }
+  | {
+      status: "cannot_answer";
+      reason: string;
+      gap: string;
+      kind?: CannotAnswerKind;
+    }
   | { status: "budget_exhausted" }
   | { status: "failed"; reason: AskFailure }
 ) & {
@@ -2157,6 +3038,1411 @@ export type AskResult = (
   usage: AskUsage;
 };
 export type AskResultStatus = AskResult["status"];
+
+// ---------------------------------------------------------------- Agent
+// Routes under /v1/workspaces/{workspaceId}/foundry/agent/...: the
+// Assistant, a conversation with a model over Foundry's own tools that acts
+// as its person (backend/agent). Threads are private to their user: another
+// user's thread, turn or action answers NOT_FOUND. A person's message queues
+// a turn the foundry-agent-worker runs; its events are polled by `afterSeq`,
+// as a question's are. What would change the workspace the model only
+// prepares: an action its person runs (Execute, with the payload's hash they
+// were shown), dismisses, or refreshes once its confirmation expired. A run
+// action queues a continuation turn (kind action_result) the agent goes on
+// from. Grantees are denied every route; a caller that isn't a person signed
+// in is PERMISSION_DENIED. Refusals carry an ErrorInfo reason
+// (AGENT_REFUSALS); the user's hourly messages are RESOURCE_EXHAUSTED.
+
+/** v1FoundryAgentTurn.status. */
+export type FoundryAgentTurnStatus =
+  | "queued"
+  | "running"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+/** v1FoundryAgentAction.status, as read: a prepared action past its expiry reads expired, one executing for over 2 minutes unknown. */
+export type AgentActionStatus =
+  | "prepared"
+  | "executing"
+  | "succeeded"
+  | "failed"
+  | "unknown"
+  | "expired"
+  | "dismissed";
+
+/** v1FoundryAgentPageContext: what the person was looking at, ids only. */
+export type AgentPageContext = {
+  ontologyId?: string;
+  loadId?: string;
+  // The dashboard open, if any.
+  dashboardId?: string;
+  // The person is on the page that starts a new automation.
+  newAutomation?: boolean;
+  // The IANA time zone the person's browser names (America/New_York): the
+  // Assistant's default for a schedule. One the WFE can't read is dropped.
+  timeZone?: string;
+  // The review card open in the review walk (64 lowercase hex), of
+  // ontologyId's current load: Founder reads its review.
+  reviewCardId?: string;
+};
+
+/**
+ * Who runs a thread's turns: Foundry's own worker on the workspace's model
+ * (api), or a helper on a local install's owner's computer driving the
+ * Claude Code or Codex CLI they signed in to, on their subscription, at no
+ * cost to the workspace. A thread keeps the runtime it started with.
+ */
+export type AgentRuntime = "api" | "claude_code" | "codex";
+
+/**
+ * v1FoundryAgentSurface: where a turn's person reads it: Foundry's site
+ * (UNSPECIFIED, also when missing) or a Slack thread, through Helix
+ * Foundry's Slack app. A Slack-born thread is deleted 30 days after its
+ * last activity.
+ */
+export type FoundryAgentSurface =
+  | "FOUNDRY_AGENT_SURFACE_UNSPECIFIED"
+  | "FOUNDRY_AGENT_SURFACE_SLACK";
+
+/** v1FoundryAgentThread */
+export type FoundryAgentThread = {
+  id: string;
+  // The first message's start.
+  title?: string;
+  runtime?: AgentRuntime;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  // Where it was started: its first turn's surface.
+  surface?: FoundryAgentSurface;
+};
+
+/** v1FoundryAgentTurn */
+export type FoundryAgentTurn = {
+  id: string;
+  threadId?: string;
+  // automation: an automation's Assistant step, in its run's thread (a
+  // thread of the run's owner's, out of their list of threads); answers:
+  // the person's answers to the questions the turn before asked.
+  kind?: "message" | "action_result" | "answers" | "automation";
+  // The person's text; empty for any turn but a message.
+  text?: string;
+  // The action an action_result turn goes on from.
+  actionId?: string;
+  pageContext?: AgentPageContext | null;
+  status?: FoundryAgentTurnStatus;
+  error?: string;
+  // int64 millionths of a dollar.
+  usdMicros?: string;
+  steps?: number;
+  lastSeq?: number;
+  // A queued turn with attempts above 0 is retrying.
+  attempts?: number;
+  createdAt?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  // What the turn asked its person (helix_foundry_ask_person), which it
+  // ended waiting on; unset when it asked nothing. Answerable (send with
+  // answers) while it is the thread's newest turn and done.
+  asked?: FoundryAgentAsked | null;
+  // An answers turn's: the turn it answers, and the person's answers.
+  answers?: FoundryAgentAnswers | null;
+  // Where its person reads it; a continuation (an action's result, answers)
+  // keeps its turn's.
+  surface?: FoundryAgentSurface;
+};
+
+/**
+ * v1FoundryAgentAsked: what a turn asked its person: 1 to 4 questions of
+ * the Assistant's own (ids q1, q2, ...), or a generation's waiting round,
+ * relayed as its agent wrote it, under its own ids (`generation` set).
+ */
+export type FoundryAgentAsked = {
+  questions?: AgentQuestion[];
+  generation?: FoundryAgentAskedGeneration | null;
+};
+/**
+ * v1FoundryAgentAskedGeneration: the generation whose round of questions a
+ * turn relayed: sending the answers sends them to it, as the person, while
+ * it still waits on that round (else FOUNDRY_AGENT_QUESTIONS_CLOSED).
+ */
+export type FoundryAgentAskedGeneration = {
+  ontologyId?: string;
+  generationId?: string;
+  round?: number;
+};
+/**
+ * v1FoundryAgentAnswers: the person's answers to the questions `turnId`
+ * asked, one per question at most; a question left out (only one that isn't
+ * blocking) is left to the Assistant.
+ */
+export type FoundryAgentAnswers = {
+  turnId: string;
+  answers: AgentQuestionAnswer[];
+};
+
+/** v1FoundryAgentAction: what the agent prepared, which only its person runs. */
+export type FoundryAgentAction = {
+  id: string;
+  turnId?: string;
+  threadId?: string;
+  // As the MCP's prepare names them: create_load, ontology:<workspace>/<ontology>.
+  operation?: string;
+  target?: string;
+  // The canonical payload, and the hash Execute sends back.
+  payloadJson?: string;
+  payloadHash?: string;
+  // The names Foundry resolved: AgentActionDisplay as JSON.
+  displayJson?: string;
+  // False when the target's ids never appeared in the person's messages or page.
+  targetNamedByUser?: boolean;
+  status?: AgentActionStatus;
+  // The operation's output once it ran (FoundryOperationOutput, untrusted).
+  resultJson?: string;
+  error?: string;
+  expiresAt?: string | null;
+  decidedByUserId?: string;
+  decidedAt?: string | null;
+  createdAt?: string | null;
+};
+
+// What a card names (backend/agent display.go), resolved by Foundry from
+// the workspace when the action is prepared, never the model's words: one
+// shape per operation, read by the action's operation, snake_case. A name
+// that couldn't be read (gone since, or never there) is missing, its id kept.
+
+/** One thing of the workspace: its id and its name. */
+export type AgentRef = { id: string; name?: string };
+/**
+ * A connector, with its kind (postgres, stripe, ...); `sample` when it reads
+ * the made-up sample company's database.
+ */
+export type AgentConnectorRef = AgentRef & { kind?: string; sample?: true };
+/** An ontology version by its number (v3). */
+export type AgentVersionRef = { id: string; number?: number };
+/** A load: the version it wrote, its status and when it started. */
+export type AgentLoadRef = {
+  id: string;
+  version: AgentVersionRef;
+  status?: string;
+  created_at?: string;
+};
+/** How settle_review settles a review (the MCP's `settle`). */
+export type AgentReviewSettle =
+  | "resolve"
+  | "prop"
+  | "release"
+  | "stale"
+  | "none";
+/**
+ * A review the current load holds, as helix_foundry_list_reviews gives it
+ * (integration.FoundryReviewOutput): its quote, values and statement are a
+ * document's words, untrusted.
+ */
+export type AgentReview = {
+  review_key: string;
+  reason: string;
+  settle: AgentReviewSettle;
+  type?: string;
+  doc_id?: string;
+  quote?: string;
+  section?: number;
+  start?: number;
+  end?: number;
+  norm_name?: string;
+  candidates?: string[];
+  entity_key?: string;
+  prop?: string;
+  values?: { value: unknown; doc_id?: string; quote?: string }[];
+  link?: string;
+  // JSON text {subject: {type, name}, object: {type, name}, props}.
+  statement?: string;
+  statement_hash?: string;
+  confidence?: number;
+  // The entities it concerns as the load holds them: its candidates, its
+  // property's entity.
+  entities?: AgentReviewEntity[];
+};
+/**
+ * An entity a review concerns, by the stored identity its candidates and
+ * entity_key name it by (a type without a key's normalized name), with its
+ * stored name: untrusted.
+ */
+export type AgentReviewEntity = { type: string; name?: string } & (
+  | { entity_key: string }
+  | { norm_name: string }
+);
+/** A value settle_review sets: exactly one arm. */
+export type AgentDecisionValue =
+  | { text: string }
+  | { integer: string }
+  | { number: number }
+  | { boolean: boolean };
+/** What a settle_review decides (DecisionDisplay): a closed set. */
+export type AgentDecision =
+  // The name is entity_key; `candidate` false when the review didn't offer it.
+  | { kind: "link"; entity_key: string; candidate: boolean }
+  | { kind: "not_in_data" }
+  | { kind: "set_value"; value: AgentDecisionValue }
+  | { kind: "remove_value" }
+  | { kind: "approve" }
+  | { kind: "reject" };
+
+/** Each operation's display, by operation. */
+export type AgentActionDisplays = {
+  // Exactly one of database (an existing one) and new_database.
+  create_ontology: { name: string } & (
+    | { database: AgentRef }
+    | {
+        new_database: {
+          name: string;
+          slug: string;
+        } & ({ project_id: string } | { new_project: string });
+      }
+  );
+  generate_ontology: {
+    ontology: AgentRef;
+    goal?: string;
+    // every: connectors lists the workspace's, as they are now (API
+    // sources only when named in event_sources); none: documents alone.
+    connectors_read: "every" | "none" | "chosen";
+    connectors: AgentConnectorRef[];
+    document_sets: AgentRef[];
+    event_sources?: { connector: AgentConnectorRef; mode: string }[];
+    // "acme": the sample company's ready-made draft.
+    sample?: string;
+  };
+  // current: the version current now; missing when none is.
+  set_current_version: {
+    ontology: AgentRef;
+    version: AgentVersionRef;
+    current?: AgentVersionRef;
+  };
+  create_load: { ontology: AgentRef; version: AgentVersionRef };
+  set_current_load: {
+    ontology: AgentRef;
+    load: AgentLoadRef;
+    current?: AgentLoadRef;
+  };
+  revise_version: {
+    ontology: AgentRef;
+    version: AgentVersionRef;
+    edits: { kind: "put" | "remove"; item_id: string }[];
+    dry_run: boolean;
+  };
+  sync_connector: { connector: AgentConnectorRef };
+  add_sample_data: { ontology: AgentRef };
+  create_document_set: {
+    ontology: AgentRef;
+    name: string;
+    description?: string;
+  };
+  // set: as it is named now; a field left out stays, "" clears the description.
+  update_document_set: {
+    ontology: AgentRef;
+    set: AgentRef;
+    name?: string;
+    description?: string;
+  };
+  move_document: {
+    ontology: AgentRef;
+    document: AgentRef;
+    from: AgentRef;
+    to: AgentRef;
+  };
+  settle_review: {
+    ontology: AgentRef;
+    load_id: string;
+    review: AgentReview;
+    document?: AgentRef;
+    decision: AgentDecision;
+  };
+  // A local install's only. Where the workspace's new threads run after it
+  // (runtime) and before (current), and whether a helper that runs runtime
+  // is online (always, for api).
+  set_assistant_runtime: {
+    runtime: AgentRuntime;
+    current: AgentRuntime;
+    online: boolean;
+  };
+  // A local install's only: the helper, what it runs, whether it is online.
+  revoke_assistant_helper: {
+    host: AgentRef;
+    runtimes: AgentHelperRuntime[];
+    online: boolean;
+  };
+  // A dashboard's name and description as the Assistant wrote them.
+  create_dashboard: {
+    name: string;
+    description?: string;
+    spec: AgentSpecDisplay;
+  };
+  // What changes; a field missing stays as it is, "" clears the description.
+  update_dashboard: {
+    dashboard: AgentDashboardRef;
+    name?: string;
+    description?: string;
+    spec?: AgentSpecDisplay;
+  };
+  delete_dashboard: { dashboard: AgentDashboardRef };
+  // pinned: whether it pins the dashboard (else unpins it).
+  pin_dashboard: { dashboard: AgentDashboardRef; pinned: boolean };
+  // expires_in_days: when the link ends, in days from the publish (0 never);
+  // missing keeps a live link's own, and a new link never ends.
+  publish_dashboard: { dashboard: AgentDashboardRef; expires_in_days?: number };
+  unpublish_dashboard: { dashboard: AgentDashboardRef };
+  // Its name as the Assistant wrote it; its steps are the payload's spec.
+  create_workflow: { name: string };
+  // steps: whether the edit carries steps (the payload's spec), which the
+  // person's click approves; without, it approves nothing.
+  update_workflow: {
+    automation: AgentAutomationRef;
+    name?: string;
+    steps: boolean;
+  };
+  pause_workflow: { automation: AgentAutomationRef };
+  resume_workflow: { automation: AgentAutomationRef };
+  delete_workflow: { automation: AgentAutomationRef };
+  run_workflow: { automation: AgentAutomationRef };
+};
+/** An automation as it was when the action was prepared, with its status. */
+export type AgentAutomationRef = AgentRef & { status?: AutomationStatus };
+/** A dashboard as it was when the action was prepared. */
+export type AgentDashboardRef = AgentRef & { pinned?: true; published?: true };
+/**
+ * A spec's tiles as a card names them: each tile's title, the ontology
+ * whose load it reads, and its visual's kind (missing: as the result suits).
+ */
+export type AgentSpecDisplay = {
+  tiles: { title: string; ontology: AgentRef; visual?: string }[];
+};
+/** The operations the Assistant may prepare (backend agent.Operations). */
+export type AgentOperation = keyof AgentActionDisplays;
+
+// Where a local install's Assistant runs, and its helpers: GET and PATCH
+// .../agent/runtime, POST .../agent/host-pairings and
+// .../agent/hosts/{id}:revoke. The owner's only (PERMISSION_DENIED
+// otherwise); hosted Helix answers FAILED_PRECONDITION, reason
+// FOUNDRY_AGENT_HOSTS_LOCAL_ONLY.
+
+/** A runtime a helper runs: a CLI on its owner's subscription. */
+export type AgentHelperRuntime = Exclude<AgentRuntime, "api">;
+
+/**
+ * v1FoundryAgentHostAccount: what one of a helper's CLIs is signed in to,
+ * as the helper last found it.
+ */
+export type FoundryAgentHostAccount = {
+  runtime?: AgentHelperRuntime;
+  // signed_in; signed_out (its turns fail until the person signs in); or
+  // unknown (the CLI didn't start).
+  state?: "signed_in" | "signed_out" | "unknown";
+  // The plan as the CLI names it (pro, max, team, plus, ...), only when
+  // signed in on a subscription; missing for a CLI signed in some other way,
+  // whose turns don't bill a subscription.
+  subscription?: string;
+  // The CLI's version as it says it (Codex's).
+  version?: string;
+  // A Codex older than FoundryAgentRuntime.codexMinVersion (or of no version
+  // the helper could read): it runs no turn until updated.
+  outdated?: boolean;
+};
+
+/** v1FoundryAgentHost: a helper paired with the install (install-wide, not per workspace). */
+export type FoundryAgentHost = {
+  id: string;
+  // The machine's name, as the helper gave it.
+  name?: string;
+  // What it runs, as of its last call: an outdated Codex isn't listed (its
+  // account says outdated).
+  runtimes?: AgentHelperRuntime[];
+  // What their CLIs are signed in to, as of its last call; empty until its
+  // first call after pairing.
+  accounts?: FoundryAgentHostAccount[];
+  version?: string;
+  // darwin-arm64, linux-x64, ...
+  platform?: string;
+  createdAt?: string | null;
+  // Its last call; missing until its first after pairing, which starts
+  // nothing (it runs once its run or install does).
+  lastSeenAt?: string | null;
+  // Seen within 30 seconds.
+  online?: boolean;
+  revokedAt?: string | null;
+};
+/** v1FoundryAgentRuntime */
+export type FoundryAgentRuntime = {
+  // Where the workspace's new threads run.
+  runtime?: AgentRuntime;
+  // Not revoked, newest first.
+  hosts?: FoundryAgentHost[];
+  // The helper runtimes an online helper runs now, sorted.
+  online?: AgentHelperRuntime[];
+  // When the owner confirmed, once, what codex runs with: their own Codex
+  // setup (its MCP servers and plugins), its shell off and every command or
+  // file change declined, on their ChatGPT plan. Missing until then.
+  codexConfirmedAt?: string | null;
+  // The oldest Codex a helper runs it on (x.y.z).
+  codexMinVersion?: string;
+};
+/** GET and PATCH .../agent/runtime */
+export type FoundryAgentRuntimeResponse = { runtime?: FoundryAgentRuntime };
+/**
+ * PATCH .../agent/runtime: a helper need not be online to be chosen. codex
+ * needs confirmCodex once (it is kept), else FAILED_PRECONDITION, reason
+ * FOUNDRY_AGENT_CODEX_UNCONFIRMED.
+ */
+export type UpdateFoundryAgentRuntimeRequest = {
+  runtime: AgentRuntime;
+  confirmCodex?: boolean;
+};
+/** POST .../agent/host-pairings: a one-time code, ten minutes, shown once. */
+export type FoundryAgentHostPairingResponse = {
+  // hxp_ and 43 characters.
+  code?: string;
+  expiresAt?: string | null;
+  // npx -y @helixdb/foundry-agent-host@<version> pair <code>
+  command?: string;
+};
+/** POST .../agent/hosts/{id}:revoke */
+export type FoundryAgentHostResponse = { host?: FoundryAgentHost };
+
+/**
+ * POST .../agent/turns: a message (in a new thread when `threadId` is
+ * empty), or the person's answers to the questions their thread's newest
+ * turn asked: that turn must be done, having asked, with nothing after it
+ * (FAILED_PRECONDITION, FOUNDRY_AGENT_QUESTIONS_CLOSED, otherwise); the
+ * answers are checked as AgentQuestionAnswer says, every blocking question
+ * answered (INVALID_ARGUMENT otherwise).
+ */
+export type SendAgentMessageRequest = {
+  pageContext?: AgentPageContext;
+  // At most 64 characters: the same token returns the turn it queued.
+  clientToken: string;
+} & (
+  | {
+      // Empty: a new thread.
+      threadId?: string;
+      // At most 4,000 characters.
+      text: string;
+      answers?: never;
+    }
+  | { threadId: string; answers: FoundryAgentAnswers; text?: never }
+);
+/** v1FoundryAgentTurnResponse: POST turns and turns/{id}:cancel. */
+export type AgentTurnResponse = {
+  turn: FoundryAgentTurn;
+  thread: FoundryAgentThread;
+};
+/** GET .../agent/threads: the caller's, newest first, 50 a page. */
+export type ListAgentThreadsResponse = {
+  threads?: FoundryAgentThread[];
+  nextPageToken?: string;
+};
+/** GET .../agent/threads/{id}: its newest 100 turns, oldest first, and every action prepared in it. */
+export type AgentThreadResponse = {
+  thread: FoundryAgentThread;
+  turns?: FoundryAgentTurn[];
+  actions?: FoundryAgentAction[];
+};
+/** v1FoundryAgentEvent: one event a turn shows, as JSON (AgentEvent). */
+export type FoundryAgentEvent = {
+  seq: number;
+  eventJson: string;
+  createdAt?: string | null;
+};
+/**
+ * GET .../agent/turns/{id}/events?afterSeq=: once `status` is not queued or
+ * running and the events reach `lastSeq`, none follows.
+ */
+export type ListAgentTurnEventsResponse = {
+  events?: FoundryAgentEvent[];
+  status?: FoundryAgentTurnStatus;
+  lastSeq?: number;
+};
+/** POST .../agent/actions/{id}:execute */
+export type ExecuteAgentActionRequest = { payloadHash: string };
+/** v1FoundryAgentActionResponse: execute, refresh and dismiss. */
+export type AgentActionResponse = {
+  action: FoundryAgentAction;
+  // The turn the agent goes on from the action's result in; unset unless it ran.
+  continuation?: FoundryAgentTurn | null;
+};
+
+/** ErrorInfo reasons of the Assistant's FAILED_PRECONDITION refusals. */
+export const AGENT_REFUSALS = [
+  // foundry.agent.enabled is off.
+  "FOUNDRY_AGENT_DISABLED",
+  // The thread has a live turn, or an action of it is running.
+  "FOUNDRY_AGENT_THREAD_BUSY",
+  // The month's Assistant budget is spent.
+  "FOUNDRY_AGENT_BUDGET",
+  // 3 actions already wait in the thread.
+  "FOUNDRY_AGENT_TOO_MANY_ACTIONS",
+  // Execute or refresh of an action that isn't waiting.
+  "FOUNDRY_AGENT_ACTION_NOT_PREPARED",
+  // The payload shown isn't the one prepared.
+  "FOUNDRY_AGENT_ACTION_CHANGED",
+  // The confirmation expired: refresh it.
+  "FOUNDRY_AGENT_ACTION_EXPIRED",
+  // A thread a helper runs (claude_code, codex) while no helper that runs
+  // it has called in the last 30 seconds: nothing is queued.
+  "FOUNDRY_AGENT_HOST_OFFLINE",
+  // The runtime routes on a host without helpers (hosted Helix).
+  "FOUNDRY_AGENT_HOSTS_LOCAL_ONLY",
+  // codex, chosen before the owner confirmed what it runs with.
+  "FOUNDRY_AGENT_CODEX_UNCONFIRMED",
+  // Answers to questions no longer open: answered already, or the
+  // conversation went on.
+  "FOUNDRY_AGENT_QUESTIONS_CLOSED",
+] as const;
+export type AgentRefusalReason = (typeof AGENT_REFUSALS)[number];
+
+/**
+ * Why a turn ended (backend/agent StopReason): the model finished, it asked
+ * its person (their answers come as the next turn), a cap (steps, wall
+ * time, budget, its answer's length, its window), it declined, or it failed.
+ */
+export type AgentStopReason =
+  | "answered"
+  | "asked"
+  | "max_steps"
+  | "wall_time"
+  | "budget"
+  | "max_tokens"
+  | "refusal"
+  | "context"
+  | "failed";
+
+/**
+ * Why a call the model wrote never ran (agent.NotRunReason): a reply's
+ * calls past its first 8, a turn's asks past its 3, a call after the turn's
+ * time ran out, one the reply was writing at its length limit, one whose
+ * input isn't JSON, or one after the turn asked its person.
+ */
+export type AgentNotRunReason =
+  | "calls"
+  | "asks"
+  | "time"
+  | "length"
+  | "input"
+  | "asked";
+/**
+ * A turn's events (FoundryAgentEvent.eventJson), each with its `type`: a
+ * closed set the page parses without trust. Text is the model's, shown as
+ * plain text; a tool's output is untrusted data, at most 16 KiB.
+ */
+export type AgentEvent =
+  | { type: "started"; model: string; attempt: number }
+  // `step` counts a turn's model calls across its attempts, from 1. A
+  // step's text, final once its call ended: one or more, which supersede
+  // its deltas (the server drops them as it writes the text).
+  | { type: "text"; step: number; text: string }
+  // Text the step's call is writing, every 250 ms: appended in seq order.
+  // Deltas no text follows (the stream broke) end at the next other event.
+  | { type: "text_delta"; step: number; text: string }
+  | {
+      type: "tool_call";
+      tool_use_id: string;
+      name: string;
+      title: string;
+      input: unknown;
+    }
+  | {
+      type: "tool_result";
+      tool_use_id: string;
+      name: string;
+      is_error: boolean;
+      error?: string;
+      output?: unknown;
+      truncated?: boolean;
+      // Why the call never ran, which the page words (no `error`).
+      not_run?: AgentNotRunReason;
+      // The Analyst question a helix_foundry_ask or helix_foundry_get_question
+      // call returned, kept whatever the output's size (`truncated` too).
+      question?: {
+        ontology_id: string;
+        id: string;
+        load_id?: string;
+        thread_id?: string;
+        status?: string;
+      };
+    }
+  | {
+      type: "action_card";
+      action_id: string;
+      operation: string;
+      target: string;
+      payload: unknown;
+      payload_hash: string;
+      // AgentActionDisplays[operation], parsed by the page.
+      display: unknown;
+      target_named_by_user: boolean;
+      expires_at: string;
+      // It ran at once, without a click: a new dashboard the person's own
+      // message asked for, which the dock offers to undo.
+      auto?: boolean;
+    }
+  | {
+      // The first event of an action_result turn: how the person's click ended.
+      type: "action_result";
+      action_id: string;
+      operation: string;
+      status: AgentActionStatus;
+      result?: unknown;
+      error?: string;
+      // How an action that ran at once ended (its card's `auto`), in the
+      // turn that prepared it.
+      auto?: boolean;
+    }
+  | {
+      // The questions the turn asks its person (helix_foundry_ask_person),
+      // which it ends waiting on: the Assistant's own, or a generation's
+      // round, relayed as its agent wrote it (`generation` set).
+      type: "questions";
+      questions: AgentQuestion[];
+      generation?: {
+        ontology_id: string;
+        ontology_name: string;
+        generation_id: string;
+        generation_title?: string;
+        round: number;
+      };
+    }
+  | {
+      // The first event of an answers turn: the person's answers, as checked.
+      type: "answers";
+      turn_id: string;
+      answers: { question_id: string; options: string[]; text?: string }[];
+    }
+  | {
+      // An automation's step's report (its newest is the step's output):
+      // untrusted, the model's words; answer true for yes.
+      type: "automation_report";
+      summary: string;
+      answer?: boolean;
+      count?: number;
+    }
+  | {
+      type: "finished";
+      status: "done" | "failed";
+      reason: AgentStopReason;
+      error?: string;
+    };
+
+// ---------------------------------------------------------------- Dashboards
+// Routes under /v1/workspaces/{workspaceId}/foundry/dashboards...
+// (backend/api/dashboards.go, backend/dashboard): tiles of typed queries over
+// ontologies' loads, shown as tables and charts. A dashboard holds queries,
+// never data: the viewer reads each tile through the tile's load's :read
+// (POST .../ontologies/{ontologyId}/loads/{loadId}:read, a tile's
+// `{"query": …}` as one read; the tiles of one load in one call), so it shows
+// no one more than they may read. Every member lists and reads every
+// dashboard, so its page (/dashboards/{id}) is how it is shared inside the
+// workspace; a grantee of source grants only the pinned ones. A member
+// creates dashboards and edits and deletes their own while unpinned; owners
+// and admins edit and delete any, pin them in every member's sidebar, and,
+// hosted only, publish a snapshot at a public link for people outside the
+// workspace (canPublish; publishBlock says why not), which may expire and
+// which an owner may turn off for the whole workspace
+// (.../foundry/dashboard-settings). An edit and
+// a publish name the revision read (int64, as a string): another is
+// FAILED_PRECONDITION FOUNDRY_DASHBOARD_CHANGED. Refusals carry an ErrorInfo
+// reason (DASHBOARD_REFUSALS); a change the caller may not make is
+// PERMISSION_DENIED.
+
+/** The ErrorInfo reasons of the dashboards' FAILED_PRECONDITION refusals. */
+export const DASHBOARD_REFUSALS = [
+  // An edit or publish of a revision another write has passed: read it again.
+  "FOUNDRY_DASHBOARD_CHANGED",
+  // The workspace's 200 dashboards, or 20 pinned ones.
+  "FOUNDRY_DASHBOARD_LIMIT",
+  // A tile reads the current load of an ontology that has none.
+  "FOUNDRY_DASHBOARD_NOT_LOADED",
+  // Publishing: a tile that can't be read (the message names it and why),
+  // a dashboard with no tile, a snapshot past 512 KiB a tile or 2 MiB in all.
+  "FOUNDRY_DASHBOARD_TILE_FAILED",
+  "FOUNDRY_DASHBOARD_EMPTY",
+  "FOUNDRY_DASHBOARD_TOO_LARGE",
+  // Publishing or unpublishing as neither an owner nor an admin; publishing
+  // where the stamp or build has no public links, or in a workspace whose
+  // owner turned them off.
+  "FOUNDRY_DASHBOARD_PUBLIC_ADMIN_ONLY",
+  "FOUNDRY_DASHBOARD_PUBLIC_UNAVAILABLE",
+  "FOUNDRY_DASHBOARD_PUBLIC_OFF",
+  // Publishing an expired link again without choosing when the new one ends.
+  "FOUNDRY_DASHBOARD_LINK_EXPIRED",
+] as const;
+export type DashboardRefusal = (typeof DASHBOARD_REFUSALS)[number];
+
+/** A tile's load: whichever is current when it is read, or one pinned. */
+export type DashboardTileLoad =
+  | { kind: "current" }
+  | { kind: "pinned"; load_id: string };
+
+/**
+ * One tile of a spec (backend/dashboard): a typed query of one ontology's
+ * load and how to show it. The spec is the backend's JSON, in snake_case.
+ * id: 1 to 32 of a-z, 0-9, - and _, starting with a letter or digit, unique;
+ * title: 1 to 80 characters, no control characters; query: at most 3 KiB,
+ * the read contract's Query (at most 200 rows, 100 groups); visual.kind left
+ * out: as the output's shape suits, as an Analyst visual's.
+ */
+export type DashboardTile = {
+  id: string;
+  title: string;
+  ontology_id: string;
+  load: DashboardTileLoad;
+  query: OntologyQuery;
+  visual: { kind?: VisualKind };
+};
+
+/** A dashboard's spec: at most 20 tiles, each in exactly one row of 1 to 3. */
+export type DashboardSpec = {
+  v: 1;
+  tiles: DashboardTile[];
+  layout: { rows: string[][] };
+};
+
+/** v1FoundryDashboardShareStatus: whether a public link shows its snapshot now; only LIVE does. */
+export type DashboardShareStatus =
+  | "FOUNDRY_DASHBOARD_SHARE_STATUS_UNSPECIFIED"
+  | "FOUNDRY_DASHBOARD_SHARE_STATUS_LIVE"
+  // Past its expiresAt: publishing again makes a new link.
+  | "FOUNDRY_DASHBOARD_SHARE_STATUS_EXPIRED"
+  // An owner turned public links off for the workspace: back when turned on.
+  | "FOUNDRY_DASHBOARD_SHARE_STATUS_WORKSPACE_OFF"
+  // The stamp has public links off.
+  | "FOUNDRY_DASHBOARD_SHARE_STATUS_UNAVAILABLE";
+
+/** v1FoundryDashboardPublishBlock: why the caller may not publish; UNSPECIFIED when they may. */
+export type DashboardPublishBlock =
+  | "FOUNDRY_DASHBOARD_PUBLISH_BLOCK_UNSPECIFIED"
+  | "FOUNDRY_DASHBOARD_PUBLISH_BLOCK_ADMIN_ONLY"
+  | "FOUNDRY_DASHBOARD_PUBLISH_BLOCK_WORKSPACE_OFF"
+  | "FOUNDRY_DASHBOARD_PUBLISH_BLOCK_UNAVAILABLE";
+
+/** v1FoundryDashboardLinkExpiry: when a publish ends its link; UNSPECIFIED keeps a live link's own. */
+export type DashboardLinkExpiry =
+  | "FOUNDRY_DASHBOARD_LINK_EXPIRY_UNSPECIFIED"
+  | "FOUNDRY_DASHBOARD_LINK_EXPIRY_NEVER"
+  | "FOUNDRY_DASHBOARD_LINK_EXPIRY_DAYS_7"
+  | "FOUNDRY_DASHBOARD_LINK_EXPIRY_DAYS_30"
+  | "FOUNDRY_DASHBOARD_LINK_EXPIRY_DAYS_90";
+
+/** v1FoundryDashboardShare: a dashboard's public snapshot. */
+export type FoundryDashboardShare = {
+  // The link's token, for owners and admins only, and not once it expired:
+  // the page is /share/<token>.
+  token?: string;
+  // int64: the revision it shows, older than the dashboard's after an edit.
+  specRevision?: string;
+  publishedAt?: string | null;
+  firstPublishedAt?: string | null;
+  publishedByUserId?: string;
+  // When the link stops showing the snapshot; missing: never.
+  expiresAt?: string | null;
+  status?: DashboardShareStatus;
+};
+
+/** v1FoundryDashboard */
+export type FoundryDashboard = {
+  id: string;
+  name?: string;
+  description?: string;
+  // DashboardSpec as JSON; empty in a list.
+  specJson?: string;
+  // int64, from 1: what an edit or a publish names.
+  revision?: string;
+  createdByUserId?: string;
+  updatedByUserId?: string;
+  pinned?: boolean;
+  pinnedAt?: string | null;
+  pinnedByUserId?: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  share?: FoundryDashboardShare | null;
+  // What the caller may do: change its name, description and tiles; pin or
+  // unpin it; publish and republish it (false wherever public links are off);
+  // delete it (an owner or admin only while it is published); unpublish it
+  // (an owner or admin while it is published, links on or off).
+  canEdit?: boolean;
+  canPin?: boolean;
+  canPublish?: boolean;
+  canDelete?: boolean;
+  canUnpublish?: boolean;
+  // Why the caller may not publish it; missing or UNSPECIFIED when they may.
+  publishBlock?: DashboardPublishBlock;
+};
+
+/** GET .../dashboards: every one (at most 200), pinned first, without specs. */
+export type ListDashboardsResponse = {
+  dashboards?: FoundryDashboard[];
+  canCreate?: boolean;
+};
+/** v1FoundryDashboardResponse: every dashboard route but list, delete and preview. */
+export type DashboardResponse = { dashboard: FoundryDashboard };
+/** POST .../dashboards: unpinned; the same clientToken returns the one made. */
+export type CreateDashboardRequest = {
+  // 1 to 120 characters.
+  name: string;
+  // At most 1,000 characters.
+  description?: string;
+  // DashboardSpec as JSON; empty for no tiles yet.
+  specJson?: string;
+  // 1 to 64 characters.
+  clientToken: string;
+};
+/** PATCH .../dashboards/{id}: each field set is changed, at least one. */
+export type UpdateDashboardRequest = {
+  expectedRevision: string;
+  name?: string;
+  description?: string;
+  specJson?: string;
+};
+/**
+ * POST .../dashboards/{id}:pin, owners and admins: at the revision read
+ * (another is FOUNDRY_DASHBOARD_CHANGED), so what is pinned is what was seen.
+ */
+export type PinDashboardRequest = { pinned: boolean; expectedRevision: string };
+/**
+ * POST .../dashboards/{id}:add-question-visual: an answered question's query
+ * result (evidenceId, such as e2) as a tile of its own row, last, with its
+ * visual's kind and title (else the question's words). pinLoad reads the
+ * question's load rather than the current one.
+ */
+export type AddDashboardQuestionVisualRequest = {
+  expectedRevision: string;
+  ontologyId: string;
+  questionId: string;
+  evidenceId: string;
+  pinLoad?: boolean;
+};
+/** POST .../dashboards:preview-tile: a tile checked and read once, as the caller. */
+export type PreviewDashboardTileRequest = { tileJson: string };
+export type PreviewDashboardTileResponse = {
+  // The tile as a spec keeps it.
+  tileJson?: string;
+  // The load it read: the current one, or the one it pins.
+  loadId?: string;
+  // {"ok": QueryOutput} or {"error": why it has none}, as :read gives it.
+  outcomeJson?: string;
+  asOf?: string;
+};
+/** POST .../dashboards/{id}:publish, owners and admins, hosted only, while the workspace has public links on. */
+export type PublishDashboardRequest = {
+  expectedRevision: string;
+  // When the link ends, from now; missing keeps a live link's own (a first
+  // one never ends; one that expired is refused FOUNDRY_DASHBOARD_LINK_EXPIRED).
+  expiry?: DashboardLinkExpiry;
+};
+
+/** v1FoundryDashboardSettings: a workspace's dashboard settings. */
+export type FoundryDashboardSettings = {
+  // Whether its dashboards may be published at public links: on until an
+  // owner turns them off; off, no link of the workspace shows.
+  publicLinks?: boolean;
+  // Whether the stamp offers public links at all.
+  available?: boolean;
+  // Owners only.
+  canChange?: boolean;
+  updatedByUserId?: string;
+  updatedAt?: string | null;
+};
+/** GET and PATCH .../foundry/dashboard-settings. */
+export type FoundryDashboardSettingsResponse = {
+  settings?: FoundryDashboardSettings;
+};
+/** PATCH .../foundry/dashboard-settings, owners only. */
+export type UpdateDashboardSettingsRequest = { publicLinks: boolean };
+
+/**
+ * A published dashboard as its public link shows it, from the
+ * foundry-events door's GET /v1/shared-dashboards/{token} (NEXT_PUBLIC_HELIX_EVENTS_URL),
+ * with no session: no workspace's, ontology's, load's or person's id. Each
+ * tile's output is its query's answer as :read gave its publisher, strings
+ * cut to 1,000 characters, a row's entities as {type, name} only (no id),
+ * and each row's edges empty; its query only its shape (the type at each
+ * position, each step's link and what it returns), never a value it tested
+ * (start.ids, start.text, where, filters).
+ */
+export type DashboardSnapshot = {
+  v: 1;
+  name: string;
+  description: string;
+  published_at: string;
+  layout: { rows: string[][] };
+  tiles: {
+    id: string;
+    title: string;
+    visual: { kind?: VisualKind };
+    query: {
+      start: { type: string };
+      steps: { via: string; dir: "out" | "in"; to: string }[];
+      return: OntologyQuery["return"];
+    };
+    as_of: string;
+    output: QueryOutput;
+  }[];
+};
+
+// ---------------------------------------------------------------- Automations
+// Routes under /v1/workspaces/{workspaceId}/foundry/automations...
+// (backend/api/automations.go, backend/automation): a person's graph of
+// steps Foundry runs as them, its owner, when its trigger fires. Every member
+// lists and reads every automation and creates their own; only its owner
+// edits, approves, resumes and runs one; its owner or an owner or admin
+// pauses, deletes and cancels a run. It runs only once its owner approved its
+// spec here (:approve, never through an agent): new, and after every spec
+// edit, it is needs_approval. An edit or an approval names the revision read
+// (int64, as a string): another is FAILED_PRECONDITION
+// FOUNDRY_AUTOMATION_CHANGED. Refusals carry an ErrorInfo reason
+// (AUTOMATION_REFUSALS); one the caller may not make is PERMISSION_DENIED,
+// and past the workspace's runs of the day RESOURCE_EXHAUSTED. "Workflows"
+// are another thing: an outside agent's recorded runs.
+
+/** The ErrorInfo reasons of the automations' FAILED_PRECONDITION refusals. */
+export const AUTOMATION_REFUSALS = [
+  // Automations are off on this stamp or build.
+  "FOUNDRY_AUTOMATIONS_DISABLED",
+  // An edit or approval of a revision another write has passed: read it again.
+  "FOUNDRY_AUTOMATION_CHANGED",
+  // The workspace's 50 automations.
+  "FOUNDRY_AUTOMATION_LIMIT",
+  // Resume or Run now while its spec waits for its owner's approval.
+  "FOUNDRY_AUTOMATION_UNAPPROVED",
+  // Run now while a run of it is live.
+  "FOUNDRY_AUTOMATION_BUSY",
+  // Pause while it waits for approval: it isn't running.
+  "FOUNDRY_AUTOMATION_NOT_ACTIVE",
+  // Cancel of a run that already ended.
+  "FOUNDRY_AUTOMATION_RUN_ENDED",
+] as const;
+export type AutomationRefusal = (typeof AUTOMATION_REFUSALS)[number];
+
+/**
+ * An automation's trigger (backend/automation, snake_case): a schedule in an
+ * IANA zone (every hour at minute 0 to 59, every day at "HH:MM", every week
+ * on a day at "HH:MM"), work that ended on one target, or by hand only.
+ */
+export type AutomationTrigger =
+  | { kind: "schedule"; every: "hour"; minute: number; time_zone: string }
+  | { kind: "schedule"; every: "day"; at: string; time_zone: string }
+  | {
+      kind: "schedule";
+      every: "week";
+      weekday:
+        | "monday"
+        | "tuesday"
+        | "wednesday"
+        | "thursday"
+        | "friday"
+        | "saturday"
+        | "sunday";
+      at: string;
+      time_zone: string;
+    }
+  | {
+      kind: "sync_finished";
+      connector_id: string;
+      outcome: "succeeded" | "failed" | "any";
+    }
+  | { kind: "load_ready"; ontology_id: string }
+  | { kind: "document_arrived"; set_id: string }
+  | {
+      kind: "generation_finished";
+      ontology_id: string;
+      outcome: "succeeded" | "failed" | "any";
+    }
+  // The ontology's current load has at least at_least (1 to 10,000) review
+  // cards open, once its reviews are sorted; again for a new load, or after
+  // the count fell below and rose past it.
+  | { kind: "reviews_waiting"; ontology_id: string; at_least: number }
+  | { kind: "manual" };
+
+/**
+ * An action, as an action step runs it and an Assistant step's allow
+ * approves it: one operation on one fixed target. create_load loads the
+ * ontology's current version; publish_dashboard refreshes its snapshot.
+ */
+export type AutomationAction =
+  | { operation: "sync_connector"; connector_id: string }
+  | { operation: "create_load"; ontology_id: string }
+  | { operation: "publish_dashboard"; dashboard_id: string };
+
+/** A node's kind and config. */
+export type AutomationNodeConfig =
+  | { kind: "trigger"; config: AutomationTrigger }
+  // instruction: 1 to 2,000 characters; allow: at most 10, each once.
+  | {
+      kind: "assistant";
+      config: { instruction: string; allow?: AutomationAction[] };
+    }
+  | { kind: "action"; config: AutomationAction }
+  // answer: the Assistant step before it said yes or no; count: its count,
+  // or a document_arrived, sync_finished or reviews_waiting trigger's.
+  | {
+      kind: "condition";
+      config:
+        | { check: "answer"; equals: "yes" | "no" }
+        | {
+            check: "count";
+            op: "at_least" | "at_most" | "equals";
+            value: number;
+          };
+    }
+  // message: at most 500 characters.
+  | { kind: "notify"; config: { message: string } };
+
+/** One node of a spec: id 1 to 32 of a-z, 0-9, - and _, unique; position is the canvas's only. */
+export type AutomationNode = AutomationNodeConfig & {
+  id: string;
+  position: { x: number; y: number };
+};
+
+/** An edge; branch exactly on an edge out of a condition, each at most once. */
+export type AutomationEdge = {
+  from: string;
+  to: string;
+  branch?: "true" | "false";
+};
+
+/**
+ * An automation's spec: exactly one trigger with no edge in, every node
+ * reached from it with no cycle, at most 50 nodes and 100 edges; a condition
+ * has exactly one edge in.
+ */
+export type AutomationSpec = {
+  v: 1;
+  nodes: AutomationNode[];
+  edges: AutomationEdge[];
+};
+
+export type AutomationStatus = "needs_approval" | "active" | "paused";
+export type AutomationPausedReason =
+  | "person"
+  | "failures"
+  | "owner_lost_access";
+export type AutomationRunStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "skipped";
+export type AutomationNodeStatus =
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "blocked";
+
+/** What a step gave (outputJson): untrusted text from the workspace. */
+export type AutomationNodeOutput = {
+  summary?: string;
+  // An Assistant step's yes (true) or no.
+  answer?: boolean;
+  count?: number;
+  // The branch a condition took.
+  branch?: boolean;
+  // An action's result, as the MCP's tools return it.
+  result?: unknown;
+  // Actions an Assistant step left for the owner, as cards in the run's thread.
+  pending?: number;
+};
+
+/** What fired a run (triggerEventJson). */
+export type AutomationTriggerEvent = {
+  kind: AutomationTrigger["kind"];
+  at: string;
+  sync_id?: string;
+  load_id?: string;
+  generation_id?: string;
+  document_ids?: string[];
+  outcome?: string;
+  // How many ended or arrived; reviews_waiting: the cards to review.
+  count?: number;
+  rows?: number;
+  by_user_id?: string;
+  // The automations whose runs started the work that fired it, and those that
+  // set them off; how many automation runs led to that work.
+  caused_by_automations?: string[];
+  chain_depth?: number;
+};
+
+/** v1FoundryAutomationRunNode: a step that started. */
+export type FoundryAutomationRunNode = {
+  nodeId: string;
+  status?: AutomationNodeStatus;
+  // outputJson and error: for its automation's owner, and owners and admins,
+  // alone; another member sees how far the run went.
+  outputJson?: string;
+  error?: string;
+  // An Assistant step's turn, in the run's thread (threadId): its owner's alone.
+  turnId?: string;
+  // int64.
+  usdMicros?: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+};
+
+/** v1FoundryAutomationRun */
+export type FoundryAutomationRun = {
+  id: string;
+  automationId?: string;
+  status?: AutomationRunStatus;
+  // Why it failed, was cancelled or skipped, or why a queued one retries:
+  // for its owner, and owners and admins, alone.
+  error?: string;
+  triggerEventJson?: string;
+  // int64.
+  specRevision?: string;
+  // AutomationSpec as JSON, on a run got alone; none on a skipped run.
+  specJson?: string;
+  // The owner's Assistant thread its Assistant steps ran in: theirs alone.
+  threadId?: string;
+  // int64.
+  usdMicros?: string;
+  attempts?: number;
+  createdAt?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  // Its steps that started, on a run got alone.
+  nodes?: FoundryAutomationRunNode[];
+  canCancel?: boolean;
+  // The ontologies it used, by name, each with the workflow run that
+  // records it and its verdict: on a run got alone.
+  ontologies?: FoundryAutomationRunOntology[];
+};
+
+/**
+ * v1FoundryAutomationRunOntology: an ontology one run of an automation used,
+ * and how much it helped: the run of the automation's workflow of it.
+ */
+export type FoundryAutomationRunOntology = {
+  ontologyId: string;
+  ontologyName?: string;
+  workflowId: string;
+  workflowRunId: string;
+  // open while the automation's run is live, then finished.
+  status?: string;
+  // queued, running, done, failed or skipped; missing before it is queued,
+  // and for a run finished unassessed (cancelled).
+  assessmentStatus?: string;
+  // Once done: essential, helpful, marginal, unused or misleading.
+  verdict?: string;
+  // Finished without a read or question of the ontology: not assessed, so
+  // no assessmentStatus or verdict.
+  neverCalled?: boolean;
+};
+
+/**
+ * v1FoundryAutomationOntology: an ontology an automation's runs use, the
+ * workflow Foundry records them in (made at the first run that uses it, or
+ * when its owner approves steps that name it), with its runs and verdicts,
+ * or why Foundry records none (`untracked`).
+ */
+export type FoundryAutomationOntology = {
+  ontologyId: string;
+  ontologyName?: string;
+  // Missing when untracked.
+  workflowId?: string;
+  // int64 as strings.
+  runs?: string;
+  finishedRuns?: string;
+  // Of finishedRuns, those with no read or question of it: not assessed.
+  neverCalledRuns?: string;
+  lastRunAt?: string | null;
+  verdicts?: FoundryWorkflowVerdictCount[];
+  // What the ontology lacked, as the newest assessed run named it, at most
+  // 5: on an automation got alone. Untrusted text.
+  gaps?: string[];
+  // workflows_full: the ontology holds 100 workflows, so Foundry couldn't
+  // make the automation's.
+  untracked?: "workflows_full";
+  untrackedAt?: string | null;
+};
+
+/** v1FoundryAutomation */
+export type FoundryAutomation = {
+  id: string;
+  name?: string;
+  description?: string;
+  // AutomationSpec as JSON; empty in a list.
+  specJson?: string;
+  // int64, from 1: what an edit or an approval names.
+  revision?: string;
+  // int64.
+  specRevision?: string;
+  ownerUserId?: string;
+  status?: AutomationStatus;
+  pausedReason?: AutomationPausedReason;
+  pausedByUserId?: string;
+  pausedAt?: string | null;
+  // int64; missing or "0": never approved.
+  approvedSpecRevision?: string;
+  approvedAt?: string | null;
+  triggerKind?: AutomationTrigger["kind"];
+  triggerTarget?: string;
+  // An active schedule's next time.
+  nextRunAt?: string | null;
+  failures?: number;
+  backoffUntil?: string | null;
+  lastRun?: FoundryAutomationRun | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  canEdit?: boolean;
+  canApprove?: boolean;
+  canPause?: boolean;
+  canResume?: boolean;
+  canRun?: boolean;
+  canDelete?: boolean;
+  // When its newest failed run started: a list's only.
+  lastFailedAt?: string | null;
+  // Its runs of the days a list asked for (statsDays).
+  stats?: AutomationRunCounts | null;
+  // The ontologies its runs use, and how much each helped them.
+  ontologies?: FoundryAutomationOntology[];
+};
+
+/**
+ * v1FoundryAutomationRunCounts: runs started within some days, every one
+ * (live, cancelled and skipped too), those that succeeded and failed, what
+ * they spent (int64), and the actions their Assistant steps prepared that
+ * still wait for the owner (counted for its owner, and owners and admins,
+ * only; 0 for another member).
+ */
+export type AutomationRunCounts = {
+  runs?: number;
+  succeeded?: number;
+  failed?: number;
+  usdMicros?: string;
+  waiting?: number;
+};
+/** v1FoundryAutomationRunDay: a day's runs in the list's time zone; other neither succeeded nor failed. */
+export type AutomationRunDay = {
+  // YYYY-MM-DD.
+  date?: string;
+  succeeded?: number;
+  failed?: number;
+  other?: number;
+};
+/** v1FoundryAutomationRunSummary: the workspace's runs of the last days, each day listed, oldest first. */
+export type AutomationRunSummary = {
+  days?: number;
+  totals?: AutomationRunCounts;
+  byDay?: AutomationRunDay[];
+};
+
+/**
+ * GET .../automations[?statsDays=&timeZone=]: every one (at most 50), each
+ * with its newest run and newest failure, without specs. statsDays (1 to
+ * 30) counts each one's runs of that many days, today the last, by the days
+ * of timeZone (IANA; UTC when empty), and sums them in summary.
+ */
+export type ListAutomationsResponse = {
+  automations?: FoundryAutomation[];
+  canCreate?: boolean;
+  // Whether a notify step emails here (false on a local build).
+  email?: boolean;
+  summary?: AutomationRunSummary | null;
+};
+/** v1FoundryAutomationResponse: get, create, update, approve, pause and resume. */
+export type AutomationResponse = { automation: FoundryAutomation };
+/** POST .../automations: needs_approval; the same clientToken returns the one made. */
+export type CreateAutomationRequest = {
+  // 1 to 120 characters.
+  name: string;
+  // At most 1,000 characters.
+  description?: string;
+  // AutomationSpec as JSON.
+  specJson: string;
+  // 1 to 64 characters.
+  clientToken: string;
+};
+/** PATCH .../automations/{id}: each field set is changed, at least one. */
+export type UpdateAutomationRequest = {
+  expectedRevision: string;
+  name?: string;
+  description?: string;
+  specJson?: string;
+};
+/** POST .../automations/{id}:approve: its owner's click on the revision read. */
+export type ApproveAutomationRequest = { expectedRevision: string };
+/** POST .../automations/{id}:run: the same clientToken returns the run it queued. */
+export type RunAutomationRequest = { clientToken: string };
+/** GET .../automations/{automationId}/runs: newest first, 50 a page. */
+export type ListAutomationRunsResponse = {
+  runs?: FoundryAutomationRun[];
+  nextPageToken?: string;
+};
+/** v1FoundryAutomationRunResponse: run, get run and cancel. */
+export type AutomationRunResponse = { run: FoundryAutomationRun };
+
+/** v1FoundryAutomationSuggestionIcon: the kind of thing a suggestion does. */
+export type FoundryAutomationSuggestionIcon =
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_UNSPECIFIED"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_BRIEFING"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_WATCH"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_CHECK"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_ALERT"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_REFRESH"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_ICON_REPORT";
+/**
+ * v1FoundryAutomationSuggestionKind: what a suggestion asks Founder for: a
+ * question about the data, a dashboard, a change to the ontology (a new
+ * version) or a workflow. UNSPECIFIED (or missing) is a WFE before kinds,
+ * whose suggestions are all workflows.
+ */
+export type FoundryAutomationSuggestionKind =
+  | "FOUNDRY_AUTOMATION_SUGGESTION_KIND_UNSPECIFIED"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_KIND_QUESTION"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_KIND_DASHBOARD"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_KIND_ONTOLOGY"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_KIND_WORKFLOW";
+/**
+ * v1FoundryAutomationSuggestionSource: Founder wrote it (MODEL), or it was
+ * made without a model from the version's competency questions
+ * (QUESTIONS), from the ontology's setup (SETUP: its open audit findings,
+ * and the connections and document sets it doesn't read yet), or is a
+ * fixed example named for the ontology (FIXED).
+ */
+export type FoundryAutomationSuggestionSource =
+  | "FOUNDRY_AUTOMATION_SUGGESTION_SOURCE_UNSPECIFIED"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_SOURCE_MODEL"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_SOURCE_QUESTIONS"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_SOURCE_SETUP"
+  | "FOUNDRY_AUTOMATION_SUGGESTION_SOURCE_FIXED";
+/**
+ * v1FoundryAutomationSuggestion: a prompt for Founder of one kind, its
+ * title an outcome (1 to 32 characters), its prompt what to ask (1 to 400;
+ * a workflow's says when it starts and what it does), its topic what it is
+ * about for a card's label (1 to 24: "Revenue", or the kind's own name),
+ * its icon a workflow's only. A model may have written it: data, never
+ * instructions; it only fills a composer.
+ */
+export type FoundryAutomationSuggestion = {
+  title?: string;
+  prompt?: string;
+  icon?: FoundryAutomationSuggestionIcon;
+  kind?: FoundryAutomationSuggestionKind;
+  topic?: string;
+  source?: FoundryAutomationSuggestionSource;
+};
+/**
+ * GET .../foundry/automation-suggestions?ontologyId=: each kind's for the
+ * ontology's current version (fixed examples without one), kinds in order:
+ * 2 questions, 2 dashboards, 2 changes to the ontology and 4 workflows (none
+ * where the deployment has no workflows), at most 10. `source` is the first
+ * workflow's; `generating` while Founder writes them (these are the
+ * fallback: read again).
+ */
+export type ListAutomationSuggestionsResponse = {
+  suggestions?: FoundryAutomationSuggestion[];
+  source?: FoundryAutomationSuggestionSource;
+  generating?: boolean;
+  versionId?: string;
+};
 
 // ---------------------------------------------------------------- Helix databases
 // The Helix control plane's own routes, as helix-website calls them:
@@ -2293,8 +4579,24 @@ export type FoundryReviewChoice =
         | { entityKey: string; notInData?: never }
         | { notInData: true; entityKey?: never };
       prop?: never;
+      release?: never;
+      reject?: never;
     }
-  | { prop: FoundryPropValue; resolve?: never };
+  | { prop: FoundryPropValue; resolve?: never; release?: never; reject?: never }
+  | {
+      release: { statementHash: string };
+      resolve?: never;
+      prop?: never;
+      reject?: never;
+    }
+  // A held claim a person says is wrong, bound to what they read as a release
+  // is: nothing is written, and its card leaves Needs review.
+  | {
+      reject: { statementHash: string };
+      resolve?: never;
+      prop?: never;
+      release?: never;
+    };
 export type ReviewDecision =
   | {
       kind: "resolve";
@@ -2309,14 +4611,160 @@ export type ReviewDecision =
       entityKey: string;
       prop: string;
       value: FoundryPropValue;
+    }
+  // A person's word on one review of a document holding a claim back: by its
+  // claim's key and its quote's place. Its `type` is always empty: the engine
+  // reads what it states from the document.
+  | {
+      kind: "release";
+      type: "";
+      docId: string;
+      claimKey: string;
+      claimSection: number;
+      claimStart: number;
+      claimEnd: number;
+      // What the person read, hashed (reviews/model.ts statementHash).
+      statementHash: string;
+    }
+  // A person's word that one review's held claim is wrong, named as a release
+  // names its review. No load is told: pages leave the claim's card out
+  // (reviews/model.ts unrejected) until the decision is removed.
+  | {
+      kind: "reject";
+      type: "";
+      docId: string;
+      claimKey: string;
+      claimSection: number;
+      claimStart: number;
+      claimEnd: number;
+      statementHash: string;
+    }
+  // An approval taken back from the current load after it may have written
+  // it (contract 4.16.0): the release as it was sent, under its id. It is no
+  // saved decision: the list shows it, with what became of it (`applied`),
+  // while that load is current, and it can't be removed.
+  | {
+      kind: "withdraw";
+      type: "";
+      docId: string;
+      claimKey: string;
+      claimSection: number;
+      claimStart: number;
+      claimEnd: number;
+      statementHash: string;
     };
+/**
+ * What became of a release, a resolve (contract 4.22.0: its word on its own
+ * document; `refused` with `not_replayed` for a load read before names could
+ * be settled in place, which the next load applies) or a prop decision in
+ * the ontology's current load:
+ * `pending` while a job has yet to apply it, `written` once a release's claim
+ * is a fact, `refused` when it stays held (`reason` says why, in the engine's
+ * word or the backend's, and may be one this site doesn't know), `missed`
+ * when that load holds no review at its place, `applied` once the load was
+ * sent a prop decision's value and the job that sent it succeeded (the
+ * engine says nothing more of a value: a document dated after the decision
+ * still beats it), `unconfirmed` when the job that applies it failed before
+ * saying what became of it (it may or may not be written or sent, and no job
+ * is coming; approving it again finishes it while its review is still in the
+ * load, and if the claim was written there is no review left to approve,
+ * only the fact; choosing a value again finishes a value, as the end of the
+ * ontology's next job does), and empty when the load read it as it was
+ * created and no job has said what became of it. A withdraw is `pending`
+ * until the engine takes the approval back, then `withdrawn` (the claim is
+ * held again, or, held for a conflict with a document since removed, stays
+ * written as its document's own statement), `not_written` (the load held
+ * nothing the approval wrote), `refused` (what it wrote stays: `differs`,
+ * `too_large`, or a backend reason), or `unconfirmed`: no word came, with
+ * `job_failed` (the ontology's next job sends it again), `document_failed`
+ * (the next approval or take-back in its document does) or `not_replayed`
+ * (its document's saved reading can't be reused: no word can come while the
+ * load is current, and the next load won't write the approval).
+ */
+export type DecisionApplied = {
+  status?:
+    | "pending"
+    | "written"
+    | "refused"
+    | "missed"
+    | "applied"
+    | "unconfirmed"
+    | "withdrawn"
+    | "not_written"
+    | "";
+  reason?: string;
+  at?: string | null;
+  // Of a release: removing it takes it back from the current load, which may
+  // have written it (the backend's one rule); otherwise removing only drops it.
+  takesBack?: boolean;
+};
 export type FoundryReviewDecision = ReviewDecision & {
   id: string;
   decidedByUserId?: string;
   decidedAt?: string | null;
+  // Unset for a decision the current load's list doesn't hold.
+  applied?: DecisionApplied | null;
+  // How the review queue showed the card it was made on; unset (or empty)
+  // for a decision made anywhere else.
+  drawn?: ReviewDrawn | "";
 };
-export type SettleReviewRequest = { decision: FoundryReviewChoice };
+/**
+ * How the review queue showed a card: in its order of the facts each
+ * decision writes, or drawn at random from a score band, which measures
+ * precision.
+ */
+export type ReviewDrawn = "ranked" | "random";
+export type SettleReviewRequest = {
+  decision: FoundryReviewChoice;
+  // A held claim's decision drawn at random is kept as a label of the claim
+  // too, with the score it was read at.
+  drawn?: ReviewDrawn;
+};
 export type ReviewDecisionResponse = { decision: FoundryReviewDecision };
+// POST .../ontologies/{ontologyId}/reviews:batchSettle: up to 100 reviews of
+// the current load (`loadId`) settled in one transaction, each as :settle
+// settles one, ranked. Invalid fields, two items deciding one thing, another
+// current load or a graph that can't be read refuse the whole batch; any
+// other refusal is its item's. With `expectOpen`, an item whose card another
+// person decided is refused (DECIDED), never replacing their decision.
+export type FoundryReviewSettleItem = {
+  reviewId: string;
+  decision: FoundryReviewChoice;
+};
+export type BatchSettleReviewsRequest = {
+  loadId: string;
+  items: FoundryReviewSettleItem[];
+  expectOpen?: boolean;
+};
+/**
+ * Why an item was refused: the load or the review reads differently now
+ * (STALE: read the cards again), another person decided it (DECIDED), the
+ * ontology holds the most value decisions a load takes (FULL), the choice
+ * can't settle the review (INVALID), or the load holds no such review
+ * (NOT_FOUND: read the cards again).
+ */
+export type ReviewSettleRefusalReason =
+  | "STALE"
+  | "DECIDED"
+  | "FULL"
+  | "INVALID"
+  | "NOT_FOUND";
+export type FoundryReviewSettleRefusal = {
+  reason?: `FOUNDRY_REVIEW_SETTLE_REFUSAL_REASON_${ReviewSettleRefusalReason | "UNSPECIFIED"}`;
+  // A sentence for people; never parsed.
+  message?: string;
+  // DECIDED only: the decision that decided it.
+  decided?: FoundryReviewDecision;
+};
+// One an item, in the items' order: the decision saved, or why not.
+export type FoundryReviewSettleResult = {
+  reviewId: string;
+  decision?: FoundryReviewDecision;
+  refused?: FoundryReviewSettleRefusal;
+};
+export type BatchSettleReviewsResponse = {
+  results?: FoundryReviewSettleResult[];
+};
 // Making a version current drops the decisions it doesn't take, but keeps a
 // resolve of a type it keeps whose entityKey its key no longer reads: the
 // next load reviews that name again, and settling it replaces the decision.
@@ -2325,6 +4773,557 @@ export type ListReviewDecisionsResponse = {
   nextPageToken?: string;
 };
 export type DeleteReviewDecisionResponse = Record<string, never>;
+// POST and GET .../ontologies/{ontologyId}/review-labels: a person's word on
+// a claim at its place, kept to measure precision and read into nothing
+// else. A held claim's (claimKey and statementHash) is kept as its decision
+// of the queue's random slice is saved; an accepted fact's quote (factKey)
+// is labelled here. A re-check is a second person's word on a decision of a
+// held claim or on someone else's label of a fact: `against` is the verdict
+// it checks. One label per person and claim: saying it again replaces it.
+export type ReviewVerdict = "right" | "wrong";
+export type FoundryReviewLabel = {
+  id: string;
+  drawn: "random" | "recheck";
+  docId: string;
+  claimSection?: number;
+  claimStart?: number;
+  claimEnd?: number;
+  claimKey?: string;
+  statementHash?: string;
+  factKey?: string;
+  link?: string;
+  // The verifier's score as the claim was read; unset when it had none.
+  confidence?: number;
+  verdict: ReviewVerdict;
+  decisionId?: string;
+  against?: ReviewVerdict;
+  loadId?: string;
+  decidedByUserId?: string;
+  decidedAt?: string | null;
+};
+/** An accepted fact's quote in the current load, as its evidence holds it. */
+export type LabelFact = {
+  docId: string;
+  section: number;
+  start: number;
+  end: number;
+  factKey: string;
+};
+// A claim drawn at random (a fact's quote, or a held claim of the current
+// load by its review), or a second person's re-check of a decision on a
+// held claim or of another's label drawn at random.
+export type SettleReviewLabelRequest = { verdict: ReviewVerdict } & (
+  | { fact: LabelFact; drawn: "random" }
+  | { reviewId: string; drawn: "random" }
+  | { decisionId: string; drawn: "recheck" }
+  | { labelId: string; drawn: "recheck" }
+);
+export type ReviewLabelResponse = { label: FoundryReviewLabel };
+export type ListReviewLabelsResponse = {
+  labels?: FoundryReviewLabel[];
+  nextPageToken?: string;
+};
+
+// ---------------------------------------------------------------- Ontology: review cards
+// The review walk's cards, kept by the graph worker's index of each live
+// load (backend/reviewcards): one card a decision, its reviews read from the
+// load by key. A card is open while no decision decides it and no spot
+// check drew it.
+
+/** GET .../foundry/review-summary: each current load's open cards to decide. */
+export type FoundryReviewSummary = {
+  ontologyId: string;
+  loadId: string;
+  // Open cards to decide, at most 10,000; `more` says there are more.
+  open?: number;
+  more?: boolean;
+  // The index is still being built: `open` may be too low.
+  indexing?: boolean;
+};
+// A restricted member gets none.
+export type GetFoundryReviewSummaryResponse = {
+  ontologies?: FoundryReviewSummary[];
+};
+export type FoundryReviewLane =
+  | "FOUNDRY_REVIEW_LANE_UNSPECIFIED"
+  | "FOUNDRY_REVIEW_LANE_DECIDE"
+  | "FOUNDRY_REVIEW_LANE_FYI";
+export type FoundryReviewCardKind =
+  | "FOUNDRY_REVIEW_CARD_KIND_NAME"
+  | "FOUNDRY_REVIEW_CARD_KIND_CLAIM"
+  | "FOUNDRY_REVIEW_CARD_KIND_VALUE";
+/** A held claim, approved or rejected on its own. */
+export type FoundryReviewClaimCard = {
+  reviewKey: string;
+  // 0.9, 0.8, 0.7, 0.6, low or none.
+  band: string;
+  // The saved decisions at its place, none of which decides it.
+  decisions?: FoundryReviewDecision[];
+};
+/** A name of a document: every review of it shares one resolve decision. */
+export type FoundryReviewNameCard = {
+  // The review its choice settles.
+  reviewKey: string;
+  // The settling review first, then up to 199 more in document order.
+  reviewKeys?: string[];
+  // Every review of the name in the document.
+  reviewCount?: number;
+  // Accepted claims it blocks.
+  blocked?: number;
+  // Open held claims that wait on it.
+  held?: FoundryReviewClaimCard[];
+  type: string;
+  normName: string;
+};
+export type FoundryReviewValueCard = { reviewKey: string };
+export type FoundryReviewCard = {
+  // The SHA-256 of its decision's identity, in hexadecimal.
+  cardId: string;
+  lane?: FoundryReviewLane;
+  docId: string;
+  // The facts its decisions write.
+  facts?: number;
+  // Founder's model's suggestion, on a name or value card the rules leave
+  // undecided; shown only while the card offers what it was offered.
+  modelAdvice?: FoundryReviewModelAdvice;
+} & (
+  | { name: FoundryReviewNameCard; claim?: never; value?: never }
+  | { claim: FoundryReviewClaimCard; name?: never; value?: never }
+  | { value: FoundryReviewValueCard; name?: never; claim?: never }
+);
+/** The resolve decisions of one name across the ontology's documents. */
+export type FoundryReviewNameDecisions = {
+  type: string;
+  normName: string;
+  total?: number;
+  // How many different choices (an entity each, or not in the data).
+  choices?: number;
+  // The newest, at most 20, with what became of each in the current load.
+  newest?: FoundryReviewDecision[];
+};
+export type FoundryReviewPrecision = {
+  bands?: { band: string; right?: number; total?: number }[];
+  rechecksAgreed?: number;
+  rechecksTotal?: number;
+};
+// GET .../ontologies/{ontologyId}/review-cards: 50 open cards a page in the
+// walk's order; FAILED_PRECONDITION without a current load, or for a token
+// of another load.
+export type ListFoundryReviewCardsResponse = {
+  loadId: string;
+  // More cards may come, and the walk isn't done when it runs out.
+  indexing?: boolean;
+  cards?: FoundryReviewCard[];
+  names?: FoundryReviewNameDecisions[];
+  // The first page only.
+  precision?: FoundryReviewPrecision;
+  nextPageToken?: string;
+};
+/**
+ * v1FoundryReviewModelAdvice: Founder's model's pick of one of a card's
+ * choices, with a plain-text rationale (at most 300 characters, sanitized)
+ * and the quotes it cites. Unmeasured and never batched; `offered` are the
+ * card's choices when it was written.
+ */
+export type FoundryReviewModelAdvice = {
+  choice?: FoundryReviewChoice;
+  rationale?: string;
+  cites?: FoundryReviewCite[];
+  offered?: FoundryReviewChoice[];
+};
+/** v1FoundryReviewCite: a place in a document a suggestion cites. */
+export type FoundryReviewCite = { docId?: string; span?: FoundryReviewSpan };
+/** A place in a document: int64s, as strings. */
+export type FoundryReviewSpan = {
+  section?: string;
+  start?: string;
+  end?: string;
+};
+/** A spot check of a load, at its place: a held claim or a fact's quote. */
+export type FoundryReviewDraw = {
+  seq: string;
+  band: string;
+  docId: string;
+  span?: FoundryReviewSpan;
+  link?: string;
+  confidence?: number;
+  // Someone labelled its place at random, in any load.
+  done?: boolean;
+} & (
+  | {
+      held: {
+        claimKey: string;
+        statementHash: string;
+        // Empty once its card is gone (its approval written).
+        reviewKey?: string;
+      };
+      quote?: never;
+    }
+  | { quote: { factKey: string }; held?: never }
+);
+export type FoundryReviewRecheck =
+  | { decision: FoundryReviewDecision; label?: never }
+  | { label: FoundryReviewLabel; decision?: never };
+// GET .../review-spot-checks (read only) and POST .../review-spot-checks:draw
+// ({loadId}, the current load's; tops the draws up to five undone).
+export type FoundryReviewSpotChecksResponse = {
+  loadId: string;
+  draws?: FoundryReviewDraw[];
+  // Someone else's decisions and labels the caller may re-check.
+  rechecks?: FoundryReviewRecheck[];
+  // The decisions and labels at the drawn places, any load's labels.
+  decisions?: FoundryReviewDecision[];
+  labels?: FoundryReviewLabel[];
+};
+export type DrawFoundryReviewSpotChecksRequest = { loadId: string };
+
+// ---------------------------------------------------------------- Ontology: suggestions
+// GET .../ontologies/{ontologyId}/heal-findings and POST
+// .../heal-findings/{fingerprint}:dismiss: what audits of the ontology's
+// current load found its ontology and mappings lack (self-healing), as the
+// backend's foundry-heal-worker stored them. The list is the top 20 open
+// ones by support; a dismissal holds until an audit finds twice the support,
+// or a spelling it wasn't dismissed with.
+
+/**
+ * v1FoundryHealFinding. `findingJson` is the ontology agent's Finding
+ * (audit_result.json `$defs/Finding`), its backing summed over the load:
+ * parse it without trust (areas/suggestions/model.ts). `kind` and `status`
+ * are the engine's and the backend's words; a later contract adds kinds.
+ */
+export type FoundryHealFinding = {
+  fingerprint: string;
+  // unmatched, unresolved, clash, row_errors, source_drift, or a later kind.
+  kind: string;
+  // open, dismissed or superseded.
+  status: string;
+  // int64 as strings: reviews (a row finding's rows), and documents.
+  support?: string;
+  sources?: string;
+  loadId?: string;
+  baseVersionId?: string;
+  findingJson: string;
+  dismissedByUserId?: string;
+  supportAtDismissal?: string;
+  // Where its Add this link stands in the current load; unset for a finding
+  // that names no relationship to add.
+  state?: FoundryHealFindingState;
+};
+/** v1FoundryHealVersion: a version, by id and number (int64 as a string). */
+export type FoundryHealVersion = { versionId?: string; version?: string };
+/** v1FoundryFoldWhy: what needs a new load, as the engine or Foundry says it. */
+export type FoundryFoldWhy = { kind?: string; item?: string };
+/**
+ * v1FoundryHealFill: the fill of the documents behind a finding's reviews
+ * with the link the load gained (int64s as strings, dollars as numbers).
+ */
+export type FoundryHealFill = FoundryHealVersion & {
+  linksAdded?: string[];
+  docsOwed?: string;
+  docsDone?: string;
+  docsLeft?: string;
+  reviewsResolved?: string;
+  factsAdded?: string;
+  spentUsd?: number;
+  capUsd?: number;
+  // When a paused fill resumes.
+  pausedUntil?: string;
+  // stopped's reason: cap_reached, model_unavailable, dismissed or
+  // load_replaced.
+  stopReason?: string;
+  // Of docsDone, those refused, which kept their reviews.
+  docsRefused?: string;
+};
+/**
+ * v1FoundryHealFindingState: one of open (nothing done), covered (a version
+ * adds the link and isn't current), moving (the current load moves to it),
+ * moved (it did, gaining linksAdded), needsLoad (it can't, for why), and
+ * the fill after a move: applying, fixed and stopped.
+ */
+export type FoundryHealFindingState = {
+  open?: Record<string, never>;
+  covered?: FoundryHealVersion;
+  moving?: FoundryHealVersion;
+  // fillPending: self-healing fills the reviewed documents next.
+  moved?: FoundryHealVersion & { linksAdded?: string[]; fillPending?: boolean };
+  needsLoad?: FoundryHealVersion & { why?: FoundryFoldWhy[] };
+  applying?: FoundryHealFill;
+  fixed?: FoundryHealFill;
+  stopped?: FoundryHealFill;
+};
+/** v1FoundryHealRun: one audit of a load. */
+export type FoundryHealRun = {
+  id: string;
+  loadId?: string;
+  // running, complete, incomplete (even a page of one document ran out of
+  // time, the run did, or a graph job changed the load: nothing was stored,
+  // and a later run audits again) or failed.
+  status: string;
+  pages?: number;
+  cuts?: number;
+  startedAt?: string;
+  finishedAt?: string;
+  // Whether it audited the load's rows: a complete run does when the load's
+  // report holds them.
+  rowsMeasured?: boolean;
+};
+export type ListHealFindingsResponse = {
+  findings?: FoundryHealFinding[];
+  lastRun?: FoundryHealRun;
+  // The newest complete audit, of whichever load.
+  lastCompleteRun?: FoundryHealRun;
+  // Whether this Foundry audits loads (foundry.heal.enabled); false or unset,
+  // no audit runs.
+  enabled?: boolean;
+};
+export type HealFindingResponse = { finding: FoundryHealFinding };
+
+// ---------------------------------------------------------------- Ontology: workflows
+// .../ontologies/{ontologyId}/workflows: an agent's task over the ontology.
+// Each run of one (started by the agent's MCP or HTTP calls, never by the
+// site) records the agent's request (input), every read, question, send and
+// upload it makes with the run's id, and its answer (output). The site
+// creates, lists and deletes workflows and reads their runs.
+
+/** v1FoundryWorkflow. */
+export type FoundryWorkflow = {
+  id: string;
+  ontologyId?: string;
+  name: string;
+  description?: string;
+  createdByUserId?: string;
+  createdAt?: string;
+  // int64 as strings: its runs kept (the newest 1,000), and of those the
+  // finished ones.
+  runs?: string;
+  finishedRuns?: string;
+  // When its newest run started; absent before any.
+  lastRunAt?: string;
+  // Its runs' assessments that are done, by verdict; a verdict no run has
+  // is absent.
+  verdicts?: FoundryWorkflowVerdictCount[];
+  // The automation whose runs it records, for a workflow Foundry made (one
+  // of each ontology an automation uses): only Foundry starts and finishes
+  // its runs, and it is deleted only once the automation is. Missing for a
+  // person's workflow.
+  automation?: FoundryWorkflowAutomation | null;
+};
+/** v1FoundryWorkflowAutomation: the automation a workflow Foundry made records the runs of. */
+export type FoundryWorkflowAutomation = {
+  automationId: string;
+  // Its name, as the workflow keeps it.
+  name?: string;
+  // Deleted since: the workflow keeps its runs as history.
+  deleted?: boolean;
+};
+/** v1FoundryWorkflowVerdictCount. */
+export type FoundryWorkflowVerdictCount = {
+  verdict: string;
+  // int64 as a string.
+  runs?: string;
+};
+/**
+ * v1FoundryWorkflowAssessment: a finished run's assessment by the ontology
+ * agent's Assess (contract 4.15.0). `assessmentJson` is the engine's
+ * Assessment (assess_result.json `$defs/Assessment`): parse it without trust
+ * (areas/workflows/model.ts).
+ */
+export type FoundryWorkflowAssessment = {
+  // queued, running, done, failed or skipped (the month's budget spent, or
+  // a run queued before ones without a call went unassessed).
+  status: string;
+  // Once done: essential, helpful, marginal, unused or misleading.
+  verdict?: string;
+  assessmentJson?: string;
+  // The calls whose results were left out to fit the model.
+  leftOut?: number[];
+  // Failed, skipped, or queued for a retry: why, for a person.
+  error?: string;
+  // int64 as a string, in millionths of a US dollar.
+  usdMicros?: string;
+  queuedAt?: string;
+  finishedAt?: string;
+};
+/** v1FoundryWorkflowRunCounts: what a run recorded, at most 1,000 calls. */
+export type FoundryWorkflowRunCounts = {
+  accesses?: number;
+  reads?: number;
+  questions?: number;
+  sends?: number;
+  uploads?: number;
+  // The pieces its sends carried.
+  pieces?: number;
+  // Reads stored without their result (over 256 KiB, or past the run's
+  // 4 MiB).
+  resultsOmitted?: number;
+};
+/** v1FoundryWorkflowRun. */
+export type FoundryWorkflowRun = {
+  id: string;
+  workflowId?: string;
+  // open (it records calls made with its id) or finished.
+  status: string;
+  // The request: empty until sent. The answer: empty while open.
+  input?: string;
+  output?: string;
+  startedByUserId?: string;
+  startedByServiceCredentialId?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  counts?: FoundryWorkflowRunCounts;
+  // Once it finished, where assessments are on.
+  assessment?: FoundryWorkflowAssessment;
+  // The automation's run it records, for a run Foundry started (its
+  // workflow's `automation` names the automation; started by its owner).
+  automationRunId?: string;
+};
+/** v1FoundryWorkflowRead: a read of a load and what it returned. */
+export type FoundryWorkflowRead = {
+  loadId?: string;
+  // The reads asked (read_request.json `reads` items), as sent.
+  readsJson?: string;
+  // The result returned (read_result.json); empty when left out.
+  resultJson?: string;
+  resultOmitted?: boolean;
+};
+/** v1FoundryWorkflowQuestion: its answer and steps are the question's. */
+export type FoundryWorkflowQuestion = { loadId?: string; questionId?: string };
+/** v1FoundryWorkflowSend: a send to an API source. */
+export type FoundryWorkflowSend = {
+  connectorId?: string;
+  // int64 as a string: the send's number in its source.
+  seq?: string;
+  pieceIds?: string[];
+};
+/** v1FoundryWorkflowUpload: a document whose upload completed. */
+export type FoundryWorkflowUpload = { documentId?: string; setId?: string };
+/**
+ * v1FoundryWorkflowInsightTotals: what a window's runs came to. `helped`
+ * counts essential and helpful verdicts, `used` runs with a call to the
+ * ontology; claims are done assessments'. Counts are int32 (numbers);
+ * `assessmentUsdMicros` is int64 (a string).
+ */
+export type FoundryWorkflowInsightTotals = {
+  runs?: number;
+  open?: number;
+  finished?: number;
+  assessed?: number;
+  helped?: number;
+  used?: number;
+  verdicts?: FoundryWorkflowVerdictCount[];
+  claimsSupported?: number;
+  claimsUnsupported?: number;
+  claimsContradicted?: number;
+  reads?: number;
+  questions?: number;
+  sends?: number;
+  uploads?: number;
+  assessmentUsdMicros?: string;
+  gapKinds?: { kind?: string; runs?: number }[];
+  // Finished runs that made no call to the ontology: counted here alone,
+  // not in assessed, helped, verdicts, claims or gapKinds.
+  neverCalled?: number;
+};
+/** v1FoundryWorkflowInsightDay: one UTC day, YYYY-MM-DD. */
+export type FoundryWorkflowInsightDay = {
+  date?: string;
+  totals?: FoundryWorkflowInsightTotals;
+};
+/**
+ * v1FoundryWorkflowInsightFunnel: each step the runs of the one before that
+ * went on: started, finished, used (called the ontology), assessed, helped.
+ */
+export type FoundryWorkflowInsightFunnel = {
+  started?: number;
+  finished?: number;
+  used?: number;
+  assessed?: number;
+  helped?: number;
+};
+/** v1FoundryWorkflowInsightIssue: a recurring gap (with its kind) or suggestion. */
+export type FoundryWorkflowInsightIssue = {
+  kind?: string;
+  text?: string;
+  runs?: number;
+  lastRunId?: string;
+  lastWorkflowId?: string;
+  lastAt?: string;
+  workflowIds?: string[];
+};
+/** v1FoundryWorkflowInsightSegment: one who started runs, or one workflow. */
+export type FoundryWorkflowInsightSegment = {
+  principal?: FoundryPrincipal;
+  workflowId?: string;
+  totals?: FoundryWorkflowInsightTotals;
+  dailyRuns?: number[];
+  lastRunAt?: string;
+  topGap?: string;
+  // Of who started runs: the automation Foundry started them for (its owner
+  // is `principal`), counted apart from what its owner started themselves;
+  // `workflowId` is its workflow, which filters to them.
+  automation?: FoundryWorkflowAutomation | null;
+};
+/**
+ * v1FoundryWorkflowInsights: GET .../ontologies/{ontologyId}/workflows:insights
+ * ?days=&workflowId=&startedBy.kind=&startedBy.id=. The window's runs by the
+ * day they started (`from`, YYYY-MM-DD, and `days`), the window before it,
+ * the funnel, recurring gaps and suggestions, and the same by who started
+ * them and by workflow (the latter only without `workflowId`).
+ */
+export type FoundryWorkflowInsights = {
+  from?: string;
+  days?: number;
+  totals?: FoundryWorkflowInsightTotals;
+  previous?: FoundryWorkflowInsightTotals;
+  series?: FoundryWorkflowInsightDay[];
+  funnel?: FoundryWorkflowInsightFunnel;
+  gaps?: FoundryWorkflowInsightIssue[];
+  suggestions?: FoundryWorkflowInsightIssue[];
+  agents?: FoundryWorkflowInsightSegment[];
+  workflows?: FoundryWorkflowInsightSegment[];
+  truncated?: boolean;
+};
+
+/**
+ * v1FoundryWorkflowAccess: one call a run recorded, by its place in the run;
+ * exactly one of read, question, send and upload (the proto's oneof).
+ */
+export type FoundryWorkflowAccess = {
+  seq: number;
+  at?: string;
+  read?: FoundryWorkflowRead;
+  question?: FoundryWorkflowQuestion;
+  send?: FoundryWorkflowSend;
+  upload?: FoundryWorkflowUpload;
+};
+export type CreateFoundryWorkflowRequest = {
+  name: string;
+  description?: string;
+  clientToken?: string;
+};
+export type FoundryWorkflowResponse = { workflow: FoundryWorkflow };
+export type ListFoundryWorkflowsResponse = {
+  workflows?: FoundryWorkflow[];
+  nextPageToken?: string;
+};
+export type StartFoundryWorkflowRunRequest = {
+  input?: string;
+  clientToken?: string;
+};
+export type FinishFoundryWorkflowRunRequest = {
+  input?: string;
+  output: string;
+};
+export type FoundryWorkflowRunResponse = { run: FoundryWorkflowRun };
+export type ListFoundryWorkflowRunsResponse = {
+  runs?: FoundryWorkflowRun[];
+  nextPageToken?: string;
+};
+export type ListFoundryWorkflowRunAccessesResponse = {
+  accesses?: FoundryWorkflowAccess[];
+  // Whether accesses follow the last one returned (after_seq pages them).
+  more?: boolean;
+};
 
 // ---------------------------------------------------------------- People enrichment
 // GET and PATCH /v1/workspaces/{workspaceId}/foundry/enrichment and POST
@@ -2510,7 +5509,8 @@ export type FoundryAiKind =
   | "FOUNDRY_AI_KIND_AZURE_OPENAI"
   | "FOUNDRY_AI_KIND_BEDROCK"
   | "FOUNDRY_AI_KIND_OLLAMA"
-  | "FOUNDRY_AI_KIND_OPENAI_COMPATIBLE";
+  | "FOUNDRY_AI_KIND_OPENAI_COMPATIBLE"
+  | "FOUNDRY_AI_KIND_COHERE";
 /** The kinds a provider can be: every FoundryAiKind but UNSPECIFIED. */
 export type FoundryAiProviderKind = Exclude<
   FoundryAiKind,
@@ -2534,6 +5534,8 @@ export type FoundryAiProvider = {
   azureOpenai?: { endpoint?: string };
   // An AWS region, like us-east-1.
   bedrock?: { region?: string; fips?: boolean };
+  // Cohere's API, through its OpenAI-compatible Chat Completions.
+  cohere?: Record<string, never>;
   // The context window models load with; "0" or unset is 65536.
   ollama?: { baseUrl?: string; contextTokens?: string };
   // baseUrl includes its /v1. maxCallsInFlight is a uint32, so a JSON number
@@ -2627,7 +5629,24 @@ export type FoundryAiConfig = {
   createdByName?: string;
   // The provider as failure copy names it: "Claude", or a custom server's host.
   label?: string;
+  // Whether the Assistant can run on it (its ask model's tool check, run once
+  // the test passed while the Assistant is on). A failed check never fails
+  // the setting; the Assistant refuses its turns, saying why.
+  assistantCheck?: FoundryAiAssistantCheck;
 };
+
+/** v1FoundryAIAssistantCheck: what the Assistant's tool check of a setting found. */
+export type FoundryAiAssistantCheck =
+  // Not checked: the Assistant is off, the check couldn't run, or the test
+  // hasn't passed. The Assistant runs on it.
+  | "FOUNDRY_AI_ASSISTANT_CHECK_UNSPECIFIED"
+  | "FOUNDRY_AI_ASSISTANT_CHECK_PASSED"
+  // The provider refused the key on the Assistant's calls.
+  | "FOUNDRY_AI_ASSISTANT_CHECK_AUTH"
+  // The provider refused the request: a model it lacks there, or tools.
+  | "FOUNDRY_AI_ASSISTANT_CHECK_REFUSED"
+  // The model answered without calling the tool.
+  | "FOUNDRY_AI_ASSISTANT_CHECK_NO_TOOL_CALL";
 
 /** v1FoundryAIDefault: the deployment's provider. */
 export type FoundryAiDefault = {
@@ -2773,3 +5792,781 @@ export type AgentProviderKind =
   | "bedrock"
   | "ollama"
   | "openai_compatible";
+
+// ---------------------------------------------------------------- Access
+// Routes under /v1/workspaces/{workspaceId}/foundry/access... (Foundry's
+// source grants) and /v1/workspaces/{workspaceId}/service-credentials (the
+// WFE's agents' keys). Owners and admins grant a principal (a member, a team
+// or an agent's key) sources: a connector (its tables now and later, and the
+// document sets it owns), one table, a document set, or People enrichment. A
+// grantee reads the part of an ontology's current load its sources hold (all
+// of it while every source that load holds is granted to it), and changes
+// nothing: a restricted member (on every
+// Foundry call while their role is member), a member without database query
+// access on Ask's and the graph's reads, or an agent's key with grants.
+// A workspace that grants nothing behaves as before. A member given sources,
+// or on a team given any, is restricted to them, and stays so once they're
+// taken away, until someone lifts it.
+
+/** v1FoundryPrincipalKind */
+export type FoundryPrincipalKind =
+  | "KIND_UNSPECIFIED"
+  | "KIND_USER"
+  | "KIND_SERVICE_CREDENTIAL"
+  | "KIND_TEAM";
+
+/** v1FoundryPrincipal: who a grant is for. `id` is a user's, a key's or a team's. */
+export type FoundryPrincipal = { kind?: FoundryPrincipalKind; id?: string };
+
+/** v1FoundryAccessTargetKind */
+export type FoundryAccessTargetKind =
+  | "KIND_UNSPECIFIED"
+  | "KIND_CONNECTOR"
+  | "KIND_TABLE"
+  | "KIND_DOCUMENT_SET"
+  | "KIND_ENRICHMENT"
+  | "KIND_WORKSPACE";
+
+/**
+ * v1FoundryAccessTarget: what one grant gives. A connector names
+ * `connectorId`, a table `connectorId` and `table`, a set `documentSetId`,
+ * and People enrichment and everything in the workspace (every connector,
+ * table and document set, now and later, each as far as its source shares;
+ * never People enrichment) nothing.
+ */
+export type FoundryAccessTarget = {
+  kind?: FoundryAccessTargetKind;
+  connectorId?: string;
+  table?: string;
+  documentSetId?: string;
+};
+
+/** v1FoundryAccessGrant */
+export type FoundryAccessGrant = {
+  id?: string;
+  principal?: FoundryPrincipal;
+  target?: FoundryAccessTarget;
+  createdByUserId?: string;
+  createdAt?: string;
+};
+
+/** FoundryLoadAccessInputsTable */
+export type FoundryLoadAccessTable = { connectorId?: string; table?: string };
+/**
+ * FoundryLoadAccessInputsDocumentSet: a set the load's documents, table
+ * files or review decisions' documents are in now, with the connector that
+ * owns it, if one does. An empty `documentSetId` is a document in no set,
+ * which nothing covers.
+ */
+export type FoundryLoadAccessSet = {
+  documentSetId?: string;
+  connectorId?: string;
+};
+
+/**
+ * v1FoundryLoadAccessInputs: what a load holds, as far as grants go.
+ * `uncoverable`: it was made before grants, or applies a review decision
+ * whose documents weren't recorded; loading again makes it shareable.
+ */
+export type FoundryLoadAccessInputs = {
+  tables?: FoundryLoadAccessTable[];
+  documentSets?: FoundryLoadAccessSet[];
+  enrichment?: boolean;
+  uncoverable?: boolean;
+};
+
+/**
+ * v1FoundryOntologyAccess: a live ontology's current load as grants see it,
+ * and the principals whose own grants cover it (a team's members read it
+ * through the team; they aren't listed).
+ */
+export type FoundryOntologyAccess = {
+  ontologyId?: string;
+  loadId?: string;
+  inputs?: FoundryLoadAccessInputs;
+  readers?: FoundryPrincipal[];
+  // Those whose own grants hold only some of it, who read that part.
+  partialReaders?: FoundryPrincipal[];
+};
+
+/**
+ * v1FoundryTeam: members hold the team's grants. Names are unique, 1 to 120
+ * characters. `directory` is set on a team synced from a directory group:
+ * its name and members are the group's, and only its grants change here.
+ */
+export type FoundryTeam = {
+  id?: string;
+  name?: string;
+  memberUserIds?: string[];
+  createdByUserId?: string;
+  createdAt?: string;
+  directory?: FoundryTeamDirectory;
+};
+
+/**
+ * v1FoundryTeamDirectory: the directory group a synced team follows.
+ * `provider` names the directory as people know it ("Okta"); `leftOutUserIds`
+ * are the group's members the team leaves out while it holds grants (plain
+ * members with raw access, whom its grants can't confine).
+ */
+export type FoundryTeamDirectory = {
+  directoryId?: string;
+  groupId?: string;
+  provider?: string;
+  leftOutUserIds?: string[];
+};
+
+/**
+ * v1ListFoundryAccessResponse: GET .../foundry/access, owners and admins.
+ * Grants oldest first; ontologies those with a current load; teams by name.
+ */
+export type ListFoundryAccessResponse = {
+  grants?: FoundryAccessGrant[];
+  ontologies?: FoundryOntologyAccess[];
+  teams?: FoundryTeam[];
+  restrictedUserIds?: string[];
+  // The principals whose Usage permission is off; every other one has it
+  // on. A member is refused it while they or any of their teams has it off.
+  workflowsOff?: FoundryPrincipal[];
+};
+
+/**
+ * FoundryServiceSetFoundryAccessGrantsBody: PUT .../foundry/access/grants
+ * replaces the principal's grants (none takes them all away); a connector or
+ * set not in the workspace is NOT_FOUND. `workflows` sets its Usage
+ * permission (left out, it stays as it is: on unless turned off): the
+ * use cases of the ontologies it reads, its own runs, and every run of one it
+ * reads all of. Answers the principal's grants and permission now.
+ */
+export type SetFoundryAccessGrantsRequest = {
+  principal: FoundryPrincipal;
+  targets: FoundryAccessTarget[];
+  workflows?: boolean;
+};
+/** v1SetFoundryAccessGrantsResponse */
+export type SetFoundryAccessGrantsResponse = {
+  grants?: FoundryAccessGrant[];
+  workflows?: boolean;
+};
+
+/**
+ * v1FoundryAccessChange: one change the site warns about, exactly one of a
+ * load of a version (or making it current), deleting a connector, or moving
+ * a document to another set.
+ */
+export type FoundryAccessChange =
+  | { loadVersion: { ontologyId: string; versionId: string } }
+  | { deleteConnector: string }
+  | { moveDocument: { documentId: string; documentSetId: string } };
+
+/** FoundryServicePreviewFoundryAccessChangeBody: POST .../foundry/access:preview */
+export type PreviewFoundryAccessChangeRequest = { change: FoundryAccessChange };
+/** v1FoundryAccessLoss: a principal that would stop reading an ontology through grants. */
+export type FoundryAccessLoss = {
+  principal?: FoundryPrincipal;
+  ontologyId?: string;
+  // It would still read the part its grants hold.
+  keepsPart?: boolean;
+};
+/** v1PreviewFoundryAccessChangeResponse */
+export type PreviewFoundryAccessChangeResponse = {
+  losses?: FoundryAccessLoss[];
+};
+
+/**
+ * v1GetMyFoundryAccessResponse: GET .../foundry/access/me, any member.
+ * `grantee`: this caller reads only through grants (a restricted member);
+ * `ontologyIds`: the live ontologies whose current loads its grants hold any
+ * of, `partialOntologyIds` those of them it holds only some of; `workflows`:
+ * it may use those ontologies' use cases (always, for a caller that isn't a
+ * grantee), seeing only the runs it started of one it holds only some of.
+ * `readsWorkspace`: a Slack shared bot whose scope is the workspace, never
+ * a person.
+ */
+export type GetMyFoundryAccessResponse = {
+  grantee?: boolean;
+  hasGrants?: boolean;
+  ontologyIds?: string[];
+  partialOntologyIds?: string[];
+  workflows?: boolean;
+  readsWorkspace?: boolean;
+  /**
+   * A grantee's: the channels its sources share with it now, sorted, and a
+   * source's directory of people (Slack's users) as the item `*directory`
+   * while it has a non-guest account for them.
+   */
+  sourceItems?: FoundrySourceItem[];
+};
+
+/** v1FoundrySourceItem: one item of a connection's source (a Slack channel). */
+export type FoundrySourceItem = { connectorId?: string; itemKey?: string };
+
+/** v1FoundrySourceAudienceProblem: why the latest read failed, and when. */
+export type FoundrySourceAudienceProblem = { message?: string; at?: string };
+
+/**
+ * v1FoundrySourceAudience: who one connection's source shares its items
+ * with (a Slack connection's channels), as its last sync read it. A grantee
+ * reads only the items shared with their verified email: their documents,
+ * and the rows of its tables that are of them. `stale`: never read, or last
+ * read more than 7 days ago (a day, once a read since failed), so its
+ * documents and tables go to full readers only. `problem`:
+ * why the latest read failed, while none has worked since. `everyoneItems`
+ * are shared with everyone the source has an account for but guests (public
+ * channels), `membersItems` only with the people they list (private
+ * channels). `grantees` counts the people it narrows (restricted members and
+ * the members of teams with grants); `unmatchedUserIds` are those it has no
+ * account for by their email (they read none of its items) and
+ * `guestUserIds` those it knows as guests.
+ */
+export type FoundrySourceAudience = {
+  connectorId?: string;
+  kind?: string;
+  readAt?: string;
+  stale?: boolean;
+  problem?: FoundrySourceAudienceProblem;
+  everyoneItems?: number;
+  membersItems?: number;
+  grantees?: number;
+  unmatchedUserIds?: string[];
+  guestUserIds?: string[];
+};
+
+/**
+ * v1ListFoundrySourceAudiencesResponse: GET .../foundry/access/sources,
+ * owners and admins. Each live connection whose kind follows its source's
+ * permissions, oldest first, read or not.
+ */
+export type ListFoundrySourceAudiencesResponse = {
+  sources?: FoundrySourceAudience[];
+};
+
+/**
+ * FoundryServiceSetFoundryMemberRestrictedBody: PUT
+ * .../foundry/access/members/{userId}. Only a plain member without project
+ * write or query access can be restricted (FAILED_PRECONDITION otherwise).
+ */
+export type SetFoundryMemberRestrictedRequest = { restricted: boolean };
+/** v1SetFoundryMemberRestrictedResponse */
+export type SetFoundryMemberRestrictedResponse = { restricted?: boolean };
+
+/**
+ * FoundryServiceCreateFoundryTeamBody and FoundryServiceUpdateFoundryTeamBody:
+ * POST .../foundry/access/teams, PUT .../teams/{teamId} (renames and
+ * replaces its members). A taken name is ALREADY_EXISTS; at most 100 teams
+ * and 1,000 members a team.
+ */
+export type FoundryTeamRequest = { name: string; memberUserIds: string[] };
+/** v1FoundryTeamResponse */
+export type FoundryTeamResponse = { team?: FoundryTeam };
+
+/** v1ServiceCredentialPermission: a key's project grant. */
+export type ServiceCredentialPermission =
+  | "SERVICE_CREDENTIAL_PERMISSION_UNSPECIFIED"
+  | "SERVICE_CREDENTIAL_PERMISSION_PROJECT_READ"
+  | "SERVICE_CREDENTIAL_PERMISSION_PROJECT_WRITE"
+  | "SERVICE_CREDENTIAL_PERMISSION_DATABASE_QUERY_READ"
+  | "SERVICE_CREDENTIAL_PERMISSION_DATABASE_QUERY_WRITE";
+
+/** v1ServiceCredentialGrant: what a key may do in one project. */
+export type ServiceCredentialGrant = {
+  projectId?: string;
+  permissions?: ServiceCredentialPermission[];
+};
+
+/**
+ * v1ServiceCredential: a workspace's key, an agent's. Its token is shown
+ * once, when it is made; `tokenPrefix` names it after. `legacyReportOwner`
+ * is left out: Foundry lists workspace keys only.
+ */
+export type ServiceCredential = {
+  id: string;
+  name?: string;
+  tokenPrefix?: string;
+  workspaceOwner?: { workspaceId?: string };
+  grants?: ServiceCredentialGrant[];
+  createdBy?: string;
+  expiresAt?: string | null;
+  revokedAt?: string | null;
+  lastUsedAt?: string | null;
+  timestamps?: Timestamps;
+};
+
+/** helixwfev1ListServiceCredentialsResponse: GET /v1/workspaces/{workspaceId}/service-credentials */
+export type ListServiceCredentialsResponse = {
+  credentials?: ServiceCredential[];
+};
+
+/**
+ * v1WfeServiceCreateServiceCredentialBody: POST
+ * /v1/workspaces/{workspaceId}/service-credentials. Foundry makes keys with
+ * no project grants: they reach Foundry only through source grants.
+ */
+export type CreateServiceCredentialRequest = {
+  name: string;
+  grants?: ServiceCredentialGrant[];
+};
+/** helixwfev1CreateServiceCredentialResponse: `token` is shown once. */
+export type CreateServiceCredentialResponse = {
+  credential?: ServiceCredential;
+  token?: string;
+};
+
+// ---------------------------------------------------------------- Slack
+// Routes under /v1/workspaces/{workspaceId}/foundry/slack... and POST
+// /v1/foundry/slack:finish-install (the state names the workspace): Helix's
+// own Slack app, Helix Foundry, which answers people in one Slack workspace
+// as Founder, each linked Slack user as their own Foundry user. Owners and
+// admins add it by Slack's OAuth (start, then finish once Slack returns to
+// /slack/installed) and disconnect it; each person links their Slack account
+// from the one-time link the app sends them in Slack (/slack/link, its token
+// in the fragment). Hosted only: a local install refuses every route. Where
+// foundry.slack is off, every route is FAILED_PRECONDITION, reason
+// FOUNDRY_SLACK_DISABLED; other refusals carry the reasons below.
+
+/** v1FoundrySlackInstall: a Slack workspace's install of the app. */
+export type FoundrySlackInstall = {
+  // The Slack workspace (team) and, inside an Enterprise Grid org, the org.
+  teamId?: string;
+  teamName?: string;
+  enterpriseId?: string;
+  // The app's bot user there, which people message.
+  botUserId?: string;
+  // Who installed it, last: the Foundry user and their name.
+  installedByUserId?: string;
+  installedByName?: string;
+  // When it was first installed, and last installed again.
+  createdAt?: string;
+  updatedAt?: string;
+  // The permissions it lacks that what Helix offers here needs (a Slack
+  // connection through the app, follow-ups without a mention): adding the
+  // app again (start-install) asks for them. Empty while those are off.
+  missingScopes?: string[];
+  // A Slack workspace admin or owner installed it: a connection reads
+  // through it only then.
+  installerAdmin?: boolean;
+  // When Slack last dropped the team's events, past its 30,000 an hour;
+  // set only within the last 24 hours.
+  eventsLimitedAt?: string;
+  // Whom its bot acts as; the shared bot is set in BOT mode only.
+  identityMode?: FoundrySlackIdentityMode;
+  bot?: FoundrySlackBot | null;
+};
+
+/**
+ * v1FoundrySlackIdentityMode: whom an install's bot acts as. PER_PERSON:
+ * each linked Slack user as their own Foundry user. BOT: one shared bot,
+ * which anyone in the Slack workspace may ask, reading what its scope says;
+ * owners and admins run what it proposes as themselves.
+ */
+export type FoundrySlackIdentityMode =
+  | "FOUNDRY_SLACK_IDENTITY_MODE_UNSPECIFIED"
+  | "FOUNDRY_SLACK_IDENTITY_MODE_PER_PERSON"
+  | "FOUNDRY_SLACK_IDENTITY_MODE_BOT";
+
+/**
+ * v1FoundrySlackBot: an install's shared bot, the workspace service
+ * credential it acts as. scope: what it reads, WORKSPACE (everything an
+ * unrestricted member reads; a new bot's) or SOURCES (only what Settings ›
+ * Access gives it, as principal service_credential:<credentialId>).
+ * credentialName is empty when Helix can't read it. broken: the key was
+ * revoked, deleted, expired or given database permissions, and the bot's
+ * turns fail until bot mode is turned off and on again.
+ */
+export type FoundrySlackBot = {
+  credentialId?: string;
+  credentialName?: string;
+  broken?: boolean;
+  scope?: FoundrySlackBotScope;
+};
+
+/** v1FoundrySlackBotScope: what an install's shared bot reads. */
+export type FoundrySlackBotScope =
+  | "FOUNDRY_SLACK_BOT_SCOPE_UNSPECIFIED"
+  | "FOUNDRY_SLACK_BOT_SCOPE_WORKSPACE"
+  | "FOUNDRY_SLACK_BOT_SCOPE_SOURCES";
+
+/**
+ * v1FoundrySlackLink: a Slack user who acts as a Foundry user: the bot
+ * answers them, in Slack, as that user.
+ */
+export type FoundrySlackLink = {
+  slackUserId?: string;
+  userId?: string;
+  // The Foundry user's name, as Foundry shows it.
+  userName?: string;
+  createdAt?: string;
+  // FULL on Helix, and for a local install's owner (the app's installer);
+  // READ for a Slack user the owner allowed to read and ask as them.
+  access?: FoundrySlackLinkAccess;
+};
+
+/**
+ * v1FoundrySlackLinkAccess: what a linked Slack user may do. FULL: act as
+ * their Foundry user. READ: read and ask as a local install's owner,
+ * changing nothing. NONE: only SetFoundrySlackAccess's, removing them.
+ */
+export type FoundrySlackLinkAccess =
+  | "FOUNDRY_SLACK_LINK_ACCESS_UNSPECIFIED"
+  | "FOUNDRY_SLACK_LINK_ACCESS_FULL"
+  | "FOUNDRY_SLACK_LINK_ACCESS_READ"
+  | "FOUNDRY_SLACK_LINK_ACCESS_NONE";
+
+/** v1FoundrySlackAccessRequest: a Slack user who asked to use a local install. */
+export type FoundrySlackAccessRequest = {
+  slackUserId?: string;
+  // Their name in Slack.
+  slackName?: string;
+  createdAt?: string;
+};
+
+/** v1FoundrySlack: a workspace's Slack. */
+export type FoundrySlack = {
+  workspaceId?: string;
+  // The workspace may add the app: Helix offers it to every workspace, or
+  // this one is on the list Helix offers it to until Slack's Marketplace
+  // review (foundry.slack.install_allowlist).
+  installAllowed?: boolean;
+  // The caller is an owner or admin: they add and disconnect the app and
+  // see who is linked.
+  canManage?: boolean;
+  // The workspace's install, and the caller's own Slack account in it;
+  // unset while there is none.
+  install?: FoundrySlackInstall | null;
+  myLink?: FoundrySlackLink | null;
+};
+
+/**
+ * v1FoundrySlackResponse: GET .../foundry/slack, and the answer of
+ * :finish-install, :disconnect and PATCH .../foundry/slack.
+ */
+export type FoundrySlackResponse = {
+  slack?: FoundrySlack;
+  // :finish-install's: the site path the install was started from
+  // (StartFoundrySlackInstallRequest.returnPath); empty for Settings › Slack.
+  returnPath?: string;
+  // :finish-install's, for an install a linked local install started: its
+  // own Settings › Slack, an http://localhost or 127.0.0.1 URL, where the
+  // site sends the browser instead.
+  returnTo?: string;
+};
+
+/**
+ * v1StartFoundrySlackInstallRequest: the body of :start-install. returnPath
+ * is where the site goes once the install is finished: /settings/slack (or
+ * empty), /data?add=slack or /data/connections/{id}; any other is
+ * INVALID_ARGUMENT.
+ */
+export type StartFoundrySlackInstallRequest = { returnPath?: string };
+
+/**
+ * v1StartFoundrySlackInstallResponse: POST .../foundry/slack:start-install
+ * (body StartFoundrySlackInstallRequest), owners and admins: Slack's page
+ * that asks to add the app, returning to the site's /slack/installed with a
+ * code and the state, which is bound to the caller, the workspace and the
+ * return path for ten minutes, once. An install lacking permissions
+ * (missingScopes) is added again, asking for them. FAILED_PRECONDITION:
+ * FOUNDRY_SLACK_NOT_OFFERED (not on the install list),
+ * FOUNDRY_SLACK_INSTALLED (it has an install lacking nothing),
+ * FOUNDRY_AGENT_DISABLED (Founder is off).
+ */
+export type StartFoundrySlackInstallResponse = { authorizeUrl?: string };
+
+/**
+ * v1FinishFoundrySlackInstallRequest: POST /v1/foundry/slack:finish-install,
+ * what Slack returned: the state with a code, or with Slack's error code
+ * (the person cancelled), which spends the state and is refused
+ * FOUNDRY_SLACK_CANCELLED. The state must be the caller's, unexpired and
+ * unspent (FOUNDRY_SLACK_INSTALL_EXPIRED), and the caller still an owner or
+ * admin. FAILED_PRECONDITION: FOUNDRY_SLACK_ENTERPRISE_INSTALL,
+ * FOUNDRY_SLACK_SCOPES, FOUNDRY_SLACK_REFUSED, FOUNDRY_SLACK_TEAM_TAKEN,
+ * FOUNDRY_SLACK_DISCONNECTING, FOUNDRY_SLACK_INSTALLED. Every refusal past
+ * the state of an install a linked local install started carries that
+ * install's Settings › Slack as its ErrorInfo's metadata `return_to` (one
+ * of no reason of its own: FOUNDRY_SLACK_INSTALL_FAILED). The same Slack
+ * workspace again is a reinstall, which keeps its links.
+ */
+export type FinishFoundrySlackInstallRequest =
+  | { code: string; state: string }
+  | { error: string; state: string };
+
+/**
+ * FoundryServiceUpdateFoundrySlackBody: PATCH .../foundry/slack, owners and
+ * admins (answers FoundrySlackResponse). BOT makes the shared bot's key,
+ * reading botScope (WORKSPACE when left out), and sets a bot's botScope;
+ * PER_PERSON revokes it and deletes the bot's threads, and takes no
+ * botScope; the mode the install has changes nothing. NOT_FOUND without an
+ * install; FAILED_PRECONDITION FOUNDRY_SLACK_BOT_HOSTED_ONLY where the host
+ * makes no bot keys.
+ */
+export type UpdateFoundrySlackRequest = {
+  identityMode: Exclude<
+    FoundrySlackIdentityMode,
+    "FOUNDRY_SLACK_IDENTITY_MODE_UNSPECIFIED"
+  >;
+  botScope?: Exclude<
+    FoundrySlackBotScope,
+    "FOUNDRY_SLACK_BOT_SCOPE_UNSPECIFIED"
+  >;
+};
+
+/**
+ * v1ListFoundrySlackLinksResponse: GET .../foundry/slack/links, owners and
+ * admins; oldest first. requests: a local install's Slack users who asked
+ * to use it.
+ */
+export type ListFoundrySlackLinksResponse = {
+  links?: FoundrySlackLink[];
+  requests?: FoundrySlackAccessRequest[];
+};
+
+/**
+ * FoundryServicePreviewFoundrySlackLinkBody and
+ * FoundryServiceCreateFoundrySlackLinkBody: POST
+ * .../foundry/slack/links:preview and POST .../foundry/slack/links, the
+ * token the app's link carries in its fragment (#t=). A token not live in
+ * the workspace's install is FAILED_PRECONDITION FOUNDRY_SLACK_LINK_EXPIRED.
+ */
+export type FoundrySlackLinkTokenRequest = { token: string };
+
+/**
+ * v1FoundrySlackLinkRefusal: why a Slack user can't be linked to the
+ * caller. UNSPECIFIED: they can be. EMAIL_MISMATCH: their Slack email isn't
+ * the caller's, or Slack hides it. EMAIL_UNCONFIRMED: Slack hasn't confirmed
+ * it. NOT_A_MEMBER: a guest, a bot, a deactivated account, or someone of
+ * another organisation or workspace.
+ */
+export type FoundrySlackLinkRefusal =
+  | "FOUNDRY_SLACK_LINK_REFUSAL_UNSPECIFIED"
+  | "FOUNDRY_SLACK_LINK_REFUSAL_EMAIL_MISMATCH"
+  | "FOUNDRY_SLACK_LINK_REFUSAL_EMAIL_UNCONFIRMED"
+  | "FOUNDRY_SLACK_LINK_REFUSAL_NOT_A_MEMBER";
+
+/**
+ * v1PreviewFoundrySlackLinkResponse: what linking the token's Slack user to
+ * the caller would do, before it is spent.
+ */
+export type PreviewFoundrySlackLinkResponse = {
+  // The installed Slack workspace.
+  teamName?: string;
+  // The Slack user: their name and handle, and their email with all but
+  // its first character and its domain hidden ("a•••@acme.com").
+  slackUserId?: string;
+  slackName?: string;
+  slackHandle?: string;
+  slackEmailMasked?: string;
+  // They may be linked to the caller; else `refusal` says why.
+  matchesYou?: boolean;
+  refusal?: FoundrySlackLinkRefusal;
+};
+
+/**
+ * v1FoundrySlackLinkResponse: POST .../foundry/slack/links. It replaces the
+ * Slack user's earlier link, and the caller's; a refused one is
+ * FAILED_PRECONDITION FOUNDRY_SLACK_LINK_REFUSED, the refusal's name in its
+ * metadata (`refusal`). DELETE .../foundry/slack/links/{slackUserId}
+ * unlinks the caller's own, or, for an owner or admin, anyone's.
+ */
+export type FoundrySlackLinkResponse = { link?: FoundrySlackLink };
+
+// ---------------------------------------------------------------- Slack relay
+// Helix's Slack relay (foundry.slack.relay): a local Foundry install linked
+// to a Helix workspace, through which Slack reaches it. Helix's side
+// (owners and admins; a local install refuses it): POST
+// .../foundry/relay-links:authorize, GET .../foundry/relay-links and POST
+// .../foundry/relay-links/{linkId}:revoke; where the relay is off,
+// FAILED_PRECONDITION FOUNDRY_RELAY_DISABLED. The local install's side (its
+// owner; Helix refuses it, FOUNDRY_RELAY_LOCAL_ONLY): GET, PATCH
+// .../foundry/relay, POST .../foundry/relay:start-link, :complete-link and
+// :unlink, and PUT .../foundry/slack/links/{slackUserId}/access (Helix:
+// FOUNDRY_SLACK_LOCAL_ONLY).
+
+/**
+ * FoundryServiceAuthorizeFoundryRelayLinkBody: POST
+ * .../foundry/relay-links:authorize, from Helix's /relay/link page. state is
+ * the install's own (16 to 256 URL-safe characters), codeChallenge its PKCE
+ * S256 challenge, redirectUri its Settings › Slack
+ * (http://localhost[:port]/settings/slack or http://127.0.0.1[:port]/...),
+ * name its name (1 to 128 bytes). FAILED_PRECONDITION
+ * FOUNDRY_SLACK_NOT_OFFERED off the install list.
+ */
+export type AuthorizeFoundryRelayLinkRequest = {
+  state: string;
+  codeChallenge: string;
+  redirectUri: string;
+  name: string;
+};
+
+/**
+ * v1AuthorizeFoundryRelayLinkResponse: redirectUri with the one-time code
+ * (ten minutes) and the state, where the site sends the browser.
+ */
+export type AuthorizeFoundryRelayLinkResponse = { redirectUrl?: string };
+
+/** v1FoundryRelayLinkInstall: a Slack workspace a linked install serves. */
+export type FoundryRelayLinkInstall = {
+  teamId?: string;
+  teamName?: string;
+  createdAt?: string;
+};
+
+/**
+ * v1FoundryRelayLink: a local install linked to the workspace, with today's
+ * counts (UTC; int64 strings): Slack's requests held for it, its calls to
+ * Slack made and refused, and channel messages held.
+ */
+export type FoundryRelayLink = {
+  id?: string;
+  name?: string;
+  createdByUserId?: string;
+  createdByName?: string;
+  createdAt?: string;
+  // Its last claim or call, written at most once a minute.
+  lastSeenAt?: string;
+  installs?: FoundryRelayLinkInstall[];
+  deliveriesToday?: string;
+  callsToday?: string;
+  refusedToday?: string;
+  feedRowsToday?: string;
+};
+
+/** v1ListFoundryRelayLinksResponse: GET .../foundry/relay-links, newest first. */
+export type ListFoundryRelayLinksResponse = { links?: FoundryRelayLink[] };
+
+/**
+ * v1FoundryRelay: a local install's link to Helix; the rest is unset while
+ * not linked. slackApprovals: its owner's Slack account may approve changes
+ * through Slack (off: the relay only reads and asks).
+ */
+export type FoundryRelay = {
+  linked?: boolean;
+  hostedOrigin?: string;
+  accountEmail?: string;
+  linkedAt?: string;
+  // When Helix last answered its claim.
+  lastOkAt?: string;
+  slackApprovals?: boolean;
+};
+
+/**
+ * v1FoundryRelayResponse: GET and PATCH .../foundry/relay, and the answer of
+ * :complete-link and :unlink.
+ */
+export type FoundryRelayResponse = { relay?: FoundryRelay };
+
+/** v1StartFoundryRelayLinkResponse: POST .../foundry/relay:start-link: Helix's /relay/link page. */
+export type StartFoundryRelayLinkResponse = { authorizeUrl?: string };
+
+/**
+ * FoundryServiceCompleteFoundryRelayLinkBody: what Helix handed back to
+ * Settings › Slack. FAILED_PRECONDITION FOUNDRY_RELAY_LINK_EXPIRED for a
+ * state unknown, spent or expired.
+ */
+export type CompleteFoundryRelayLinkRequest = { code: string; state: string };
+
+/** FoundryServiceUpdateFoundryRelayBody: PATCH .../foundry/relay. NOT_FOUND while unlinked. */
+export type UpdateFoundryRelayRequest = { slackApprovals: boolean };
+
+/**
+ * FoundryServiceSetFoundrySlackAccessBody: PUT
+ * .../foundry/slack/links/{slackUserId}/access, a local install's owner.
+ * READ lets a Slack user who asked read and ask as the owner; NONE removes
+ * them or drops their request. The owner's own link is
+ * FAILED_PRECONDITION FOUNDRY_SLACK_OWNER_LINK; a Slack user who never asked
+ * is NOT_FOUND.
+ */
+export type SetFoundrySlackAccessRequest = {
+  access: Extract<
+    FoundrySlackLinkAccess,
+    "FOUNDRY_SLACK_LINK_ACCESS_READ" | "FOUNDRY_SLACK_LINK_ACCESS_NONE"
+  >;
+};
+
+/** v1FoundrySlackAccessResponse: the Slack user's link once READ; unset once NONE. */
+export type FoundrySlackAccessResponse = { link?: FoundrySlackLink | null };
+
+// ---------------------------------------------------------------- Workspace: connected apps
+// Partner apps (the WFE's partner_apps.go): other companies' integrations
+// Helix registered, which read a workspace's Foundry through the HTTP API on
+// the MCP host with OAuth tokens. GET /v1/partner-apps/authorization reads
+// one app's request on the site's /oauth/authorize (any signed-in user);
+// owners and admins approve it (POST
+// /v1/workspaces/{workspaceId}/partner-apps/authorization:approve), and list
+// and revoke a workspace's installs (GET and DELETE
+// .../partner-apps/installs). An install's sources are its credential's
+// Foundry source grants (Access, above), changed through the access routes.
+// Where Helix offers no connected apps, FAILED_PRECONDITION "Connected apps
+// aren't offered here".
+
+/** v1PublicPartnerApp: what a customer sees of a registered app. */
+export type PublicPartnerApp = {
+  clientId: string;
+  name: string;
+  publisher: string;
+  homepageUrl?: string;
+  verified?: boolean;
+};
+
+/**
+ * v1GetPartnerAppAuthorizationResponse: GET /v1/partner-apps/authorization
+ * ?clientId=&redirectUri=&scope=&state=. `scopes` is what the app asks for,
+ * in canonical order (foundry.read, foundry.ask); `redirectOrigin` the
+ * redirect URI's scheme and host; `denyUrl` the redirect URI with
+ * error=access_denied, the state and iss, where Cancel goes (denying records
+ * nothing). INVALID_ARGUMENT "This app isn't registered with Helix" for an
+ * unknown or disabled app, "redirect_uri is not registered for this app",
+ * "scope …" or "state is too long".
+ */
+export type GetPartnerAppAuthorizationResponse = {
+  app?: PublicPartnerApp;
+  scopes?: string[];
+  redirectOrigin?: string;
+  denyUrl?: string;
+};
+
+/**
+ * typesv1FoundrySourceTarget: one source an install reads, as Foundry's
+ * FoundryAccessTarget names it (the same JSON).
+ */
+export type FoundrySourceTarget = FoundryAccessTarget;
+
+/**
+ * WfeServiceApprovePartnerAppAuthorizationBody: POST
+ * .../partner-apps/authorization:approve, owners and admins on the Foundry
+ * site. `scopes` is what the person allowed, a non-empty subset of the
+ * app's; `targets` 1 to 1000 sources (everything in the workspace,
+ * KIND_WORKSPACE, counts as one). It stores a one-time code (5 minutes)
+ * the app trades for tokens; NOT_FOUND "One of the sources you chose was
+ * deleted".
+ */
+export type ApprovePartnerAppAuthorizationRequest = {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+  scopes: string[];
+  targets: FoundrySourceTarget[];
+};
+
+/** v1ApprovePartnerAppAuthorizationResponse: the redirect URI with ?code=hlxpa_…&state=…&iss=…. */
+export type ApprovePartnerAppAuthorizationResponse = { redirectUrl?: string };
+
+/**
+ * v1PartnerAppInstallView: one app's live access to the workspace: a
+ * service credential nobody holds the token of, reading only its source
+ * grants. `appDisabled` while Helix suspended the app.
+ */
+export type PartnerAppInstall = {
+  id: string;
+  app?: PublicPartnerApp;
+  credentialId: string;
+  scopes?: string[];
+  approvedByUserId?: string;
+  createdAt?: string;
+  approvedAt?: string;
+  lastUsedAt?: string | null;
+  appDisabled?: boolean;
+};
+
+/** v1ListPartnerAppInstallsResponse: GET .../partner-apps/installs, the most recently used first. */
+export type ListPartnerAppInstallsResponse = { installs?: PartnerAppInstall[] };

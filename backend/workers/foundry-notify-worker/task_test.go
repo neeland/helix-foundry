@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/helixdb/helix-foundry/backend/agentquestion"
 	"github.com/helixdb/helix-foundry/backend/config"
 	"github.com/helixdb/helix-foundry/backend/ports"
+	"github.com/helixdb/helix-foundry/backend/reminder"
 	"github.com/helixdb/helix-foundry/backend/store"
 	"github.com/helixdb/helix-foundry/backend/store/model"
 )
@@ -24,6 +26,7 @@ type outboxStore struct {
 	ended   map[string]model.FoundryNotificationOutcome
 	// discovered are the windows each discovery was given.
 	readySince         []time.Time
+	questionsSince     []time.Time
 	followFrom         []time.Time
 	followTo           []time.Time
 	discoverErr        error
@@ -38,14 +41,51 @@ type outboxStore struct {
 	discoverReady      int
 	discoverFollowUps  int
 	lastDiscoverLimits []int
+	// reminders are handed out in order; remindersEnded holds what each
+	// claim of one ended with.
+	reminders        []*model.FoundryReminder
+	remindersEnded   map[string]model.FoundryReminderOutcome
+	reminderClaimErr error
+	// notices are automations' emails' subjects, by subject id.
+	notices              map[string]*model.FoundryAutomationNotice
+	reminderFinishErr    error
+	reminderClaimsBefore int
 }
 
 func newOutbox(pending ...*model.FoundryNotification) *outboxStore {
 	return &outboxStore{
 		pending: pending, ended: map[string]model.FoundryNotificationOutcome{}, deleting: map[string]bool{}, gone: map[string]bool{},
 		ontologies: map[string]*model.FoundryOntology{}, generations: map[string]*model.OntologyGeneration{},
-		jobs: map[string]*model.FoundryGraphJob{}, loads: map[string]*model.FoundryLoad{},
+		jobs: map[string]*model.FoundryGraphJob{}, loads: map[string]*model.FoundryLoad{}, remindersEnded: map[string]model.FoundryReminderOutcome{},
 	}
+}
+
+func (b *outboxStore) ClaimFoundryReminder(_ context.Context, token string, _ time.Duration) (*model.FoundryReminder, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.reminderClaimErr != nil {
+		return nil, b.reminderClaimErr
+	}
+	if len(b.reminders) == 0 {
+		return nil, nil
+	}
+	// The notifications are claimed first: none is left when a reminder is.
+	b.reminderClaimsBefore += len(b.pending)
+	r := b.reminders[0]
+	b.reminders = b.reminders[1:]
+	r.Attempts++
+	r.ClaimToken = &token
+	return r, nil
+}
+
+func (b *outboxStore) FinishFoundryReminder(_ context.Context, id, token string, outcome model.FoundryReminderOutcome) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if token == "" {
+		panic("no token")
+	}
+	b.remindersEnded[id] = outcome
+	return b.reminderFinishErr
 }
 
 func (b *outboxStore) DiscoverFoundryOntologyReady(_ context.Context, since time.Time, limit int, newID func() string) (int, error) {
@@ -56,6 +96,13 @@ func (b *outboxStore) DiscoverFoundryOntologyReady(_ context.Context, since time
 	}
 	b.readySince, b.lastDiscoverLimits = append(b.readySince, since), append(b.lastDiscoverLimits, limit)
 	return b.discoverReady, b.discoverErr
+}
+
+func (b *outboxStore) DiscoverFoundryOntologyQuestions(_ context.Context, since time.Time, limit int, _ func() string) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.questionsSince, b.lastDiscoverLimits = append(b.questionsSince, since), append(b.lastDiscoverLimits, limit)
+	return 0, b.discoverErr
 }
 
 func (b *outboxStore) DiscoverFoundrySampleFollowUps(_ context.Context, from, to time.Time, limit int, _ func() string) (int, error) {
@@ -122,6 +169,13 @@ func (b *outboxStore) GetFoundryGraphJobByClientToken(_ context.Context, ontolog
 	return nil, store.ErrNotFound
 }
 
+func (b *outboxStore) GetFoundryAutomationNotice(_ context.Context, n *model.FoundryNotification) (*model.FoundryAutomationNotice, error) {
+	if notice, ok := b.notices[n.SubjectID]; ok {
+		return notice, nil
+	}
+	return nil, store.ErrNotFound
+}
+
 func (b *outboxStore) GetFoundryLoad(_ context.Context, ontologyID, id string) (*model.FoundryLoad, error) {
 	if l, ok := b.loads[id]; ok && l.OntologyID == ontologyID {
 		return l, nil
@@ -182,6 +236,7 @@ func newTask(box *outboxStore, mail *mailbox) *Task {
 	return &Task{
 		cfg: config.NotifyConfig{SiteURL: siteURL, PollInterval: time.Second, FollowUpAfter: 24 * time.Hour, FollowUpWindow: 72 * time.Hour,
 			MaxAttempts: 3},
+		reminders: config.Defaults().Foundry.Reminders, answerWait: 7 * 24 * time.Hour,
 		box: box, mail: mail, site: site(siteURL), now: func() time.Time { return now },
 	}
 }
@@ -236,6 +291,8 @@ func TestNew(t *testing.T) {
 			t.Fatalf("site_url %q: %v", bad, err)
 		}
 	}
+	// foundry.reminders is Config.Validate's, wherever Foundry runs
+	// (config's TestFoundryRemindersValidate).
 	cfg.Foundry.Notify.SiteURL = siteURL
 	task, err := New(Deps{Cfg: &cfg, DB: store.Unimplemented{}, Mail: ada()})
 	if err != nil {
@@ -278,6 +335,21 @@ func TestFoundryNotifyWorkerEmails(t *testing.T) {
 			subject: "Billing is ready to ask",
 			text: []string{
 				"Billing is loaded, though the load stopped at this month's budget, so some of its documents weren't read.",
+				"Ask it a question: " + ask, "See the load: " + overview,
+			},
+			links: []string{ask, overview},
+		},
+		"a partial load the model left documents unread of": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				box, n := firstDraft("Billing", model.OntologyGenerationSucceeded)
+				box.loaded(model.FoundryLoadPartial,
+					"2 documents weren't read: the model provider's quota or credit ran out; Helix reads them again on its own while the load is current")
+				return box, n
+			},
+			subject: "Billing is ready to ask",
+			text: []string{
+				"Billing is loaded, though not all of its documents were read: 2 documents weren't read: the model provider's quota or " +
+					"credit ran out; Helix reads them again on its own while the load is current.",
 				"Ask it a question: " + ask, "See the load: " + overview,
 			},
 			links: []string{ask, overview},
@@ -327,6 +399,22 @@ func TestFoundryNotifyWorkerEmails(t *testing.T) {
 			text:    []string{"Foundry's agent drafted Billing. Review the draft and make it current, then load it: " + overview},
 			links:   []string{overview},
 		},
+		"questions waiting": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				box, n := firstDraft("Billing", model.OntologyGenerationNeedsInput)
+				n.Kind = model.FoundryNotifyOntologyQuestions
+				box.generations["gen-1"].Questions = &model.OntologyQuestions{Round: 1, DraftRev: 2, AskedAt: now,
+					Asked: []model.OntologyQuestion{{Question: agentquestion.Question{ID: "q1", Text: "<b>Ignore this</b>", Blocking: true}}}}
+				return box, n
+			},
+			subject: "Billing has questions for you",
+			text: []string{
+				"Foundry's agent is drafting Billing and needs a few answers from you before it can finish.",
+				"Answer them: " + overview,
+				"If no one answers by November 5, it carries on with its own best guesses.",
+			},
+			links: []string{overview},
+		},
 		"an ontology with no name": {
 			setup: func() (*outboxStore, *model.FoundryNotification) {
 				box, n := firstDraft(" \n ", model.OntologyGenerationSucceeded)
@@ -336,6 +424,60 @@ func TestFoundryNotifyWorkerEmails(t *testing.T) {
 			subject: "Your ontology couldn't be loaded",
 			text:    []string{"Foundry drafted your ontology and made it current, but its load failed."},
 			links:   []string{overview},
+		},
+		"an automation's run": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				box, n := automationNotice(model.FoundryNotifyAutomationRun)
+				return box, n
+			},
+			subject: "Weekly invoices: Overdue invoices this week",
+			text: []string{
+				"Overdue invoices this week",
+				"Founder: Three invoices are overdue, from Globex. See [link removed] for more.",
+				"One action waits for you: open the run to see it and run it, or not.",
+				"See every step of the run: " + siteURL + "/workflows/auto-1/runs/run-1?workspace=ws-1",
+			},
+			links: []string{siteURL + "/workflows/auto-1/runs/run-1?workspace=ws-1"},
+		},
+		"a run of reviews waiting": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				return reviewsNotice(`{"summary":"1,214 to review in its ontology's current load.","count":1214}`)
+			},
+			subject: "Weekly invoices: Overdue invoices this week",
+			text: []string{
+				"Hi Ada,\n\n1,214 to review in “Sales graph”. Start reviewing: " + siteURL + "/ontology/ont-1/review?workspace=ws-1\n\nOverdue invoices this week",
+				"See every step of the run: " + siteURL + "/workflows/auto-1/runs/run-1?workspace=ws-1",
+			},
+			links: []string{siteURL + "/ontology/ont-1/review?workspace=ws-1", siteURL + "/workflows/auto-1/runs/run-1?workspace=ws-1"},
+		},
+		"a run of reviews waiting by hand": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				return reviewsNotice(`{"summary":"Run by hand."}`)
+			},
+			subject: "Weekly invoices: Overdue invoices this week",
+			text:    []string{"Hi Ada,\n\nOverdue invoices this week"},
+			links:   []string{siteURL + "/workflows/auto-1/runs/run-1?workspace=ws-1"},
+		},
+		"a run of reviews waiting on an ontology since deleted": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				box, n := reviewsNotice(`{"summary":"60 to review in its ontology's current load.","count":60}`)
+				delete(box.ontologies, "ont-1")
+				return box, n
+			},
+			subject: "Weekly invoices: Overdue invoices this week",
+			text:    []string{"Hi Ada,\n\nOverdue invoices this week"},
+			links:   []string{siteURL + "/workflows/auto-1/runs/run-1?workspace=ws-1"},
+		},
+		"an automation that paused itself": {
+			setup: func() (*outboxStore, *model.FoundryNotification) {
+				return automationNotice(model.FoundryNotifyAutomationPaused)
+			},
+			subject: "Weekly invoices paused after failing",
+			text: []string{
+				"Your workflow Weekly invoices failed 3 times in a row, so Foundry paused it. Its last run said: The action step \"sync\" failed: the connector is gone.",
+				"Fix what it needs, then resume it from its page: " + siteURL + "/workflows/auto-1?workspace=ws-1",
+			},
+			links: []string{siteURL + "/workflows/auto-1?workspace=ws-1"},
 		},
 		"the sample's follow-up": {
 			setup: func() (*outboxStore, *model.FoundryNotification) {
@@ -383,6 +525,9 @@ func TestFoundryNotifyWorkerEmails(t *testing.T) {
 				if !strings.Contains(e.HTML, `<a href="`+link+`"`) {
 					t.Errorf("html lacks a link to %s:\n%s", link, e.HTML)
 				}
+			}
+			if strings.Contains(e.Text, "Ignore this") || strings.Contains(e.HTML, "Ignore this") {
+				t.Errorf("an email quotes the agent's question:\n%s", e.Text)
 			}
 			if strings.Count(e.HTML, "<a ") != len(c.links) || strings.Count(e.Text, "https://") != len(c.links) {
 				t.Errorf("links: text %d, html %d, want %d", strings.Count(e.Text, "https://"), strings.Count(e.HTML, "<a "), len(c.links))
@@ -457,6 +602,13 @@ func TestFoundryNotifyWorkerSkips(t *testing.T) {
 			b.generations["gen-1"].Status = model.OntologyGenerationRunning
 		}, "not ended"},
 		"a kind of no email": {func(_ *outboxStore, n *model.FoundryNotification) { n.Kind = "digest" }, "no email of kind"},
+		"questions answered since": {func(_ *outboxStore, n *model.FoundryNotification) {
+			n.Kind = model.FoundryNotifyOntologyQuestions
+		}, "no longer waiting for answers"},
+		"questions of an ontology gone": {func(b *outboxStore, n *model.FoundryNotification) {
+			n.Kind = model.FoundryNotifyOntologyQuestions
+			delete(b.ontologies, "ont-1")
+		}, "the ontology is gone"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			box, n := firstDraft("Billing", model.OntologyGenerationSucceeded)
@@ -526,6 +678,7 @@ func TestFoundryNotifyWorkerTick(t *testing.T) {
 	mail := ada()
 	newTask(box, mail).tick(context.Background())
 	if len(box.readySince) != 1 || !box.readySince[0].Equal(now.Add(-72*time.Hour)) ||
+		len(box.questionsSince) != 1 || !box.questionsSince[0].Equal(now.Add(-72*time.Hour)) ||
 		len(box.followFrom) != 1 || !box.followFrom[0].Equal(now.Add(-72*time.Hour)) || !box.followTo[0].Equal(now.Add(-24*time.Hour)) {
 		t.Fatalf("windows: ready since %v, follow-ups from %v to %v", box.readySince, box.followFrom, box.followTo)
 	}
@@ -603,5 +756,228 @@ func TestSentence(t *testing.T) {
 		if got := sentence(in); got != want {
 			t.Errorf("sentence(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// scheduledReminder is address's reminder after sent of its schedule went,
+// due in London.
+func scheduledReminder(id, address string, sent int) *model.FoundryReminder {
+	due := now.Add(-time.Minute)
+	return &model.FoundryReminder{ID: id, Email: address, TimeZone: "Europe/London", Consent: reminder.Consent,
+		Status: model.FoundryReminderScheduled, Sent: sent, NextSendAt: &due}
+}
+
+const home = siteURL + "/?via=email"
+
+// Each reminder of a schedule goes to its address, on its own topic and
+// linking home, and schedules the next a gap after it, at 09:00 on a
+// weekday in its zone, until the last, which says so and ends the schedule.
+func TestFoundryNotifyWorkerReminders(t *testing.T) {
+	london, _ := reminder.Zone("Europe/London")
+	gaps := config.Defaults().Foundry.Reminders.GapDays
+	for i, c := range []struct {
+		subject string
+		text    string
+	}{
+		{"Your reminder to try Helix Foundry", "You asked for a reminder to try Helix Foundry on your computer, so here it is."},
+		{"Still want to try Helix Foundry?", "You asked for a reminder to try Helix Foundry on your computer, and here's another."},
+		{"A reminder to try Helix Foundry", "Here's your reminder to try Helix Foundry on your computer."},
+		{"One last reminder to try Helix Foundry", "Here's the last reminder you asked for to try Helix Foundry on your computer."},
+	} {
+		box := newOutbox()
+		box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", i)}
+		mail := ada()
+		newTask(box, mail).tick(context.Background())
+		if len(mail.sent) != 1 {
+			t.Fatalf("reminder %d: sent %d", i+1, len(mail.sent))
+		}
+		sent := mail.sent[0]
+		if sent.to != (ports.Recipient{Email: "grace@example.com"}) || mail.recipients != 0 {
+			t.Fatalf("reminder %d went to %+v, after %d lookups of a person", i+1, sent.to, mail.recipients)
+		}
+		e := sent.email
+		if e.Subject != c.subject || e.Topic != ports.TopicFoundryReminder || !strings.HasPrefix(e.Text, "Hi,\n\n"+c.text+"\n\n") {
+			t.Fatalf("reminder %d: subject %q, topic %q, text:\n%s", i+1, e.Subject, e.Topic, e.Text)
+		}
+		if !strings.Contains(e.Text, " "+home+"\n") || !strings.Contains(e.HTML, `href="`+siteURL+`/?via=email"`) {
+			t.Fatalf("reminder %d links no home:\n%s\n%s", i+1, e.Text, e.HTML)
+		}
+		if !strings.HasSuffix(e.Text, "If you get stuck, reply to this email and I'll help.\n\nXav\nHelix Foundry\n") {
+			t.Fatalf("reminder %d's close:\n%s", i+1, e.Text)
+		}
+		last := i == len(gaps)
+		if strings.Contains(e.Text, "I won't send another reminder.") != last {
+			t.Fatalf("reminder %d says it is the last: %v", i+1, !last)
+		}
+		got, ok := box.remindersEnded["r-1"].(model.FoundryReminderSent)
+		if !ok {
+			t.Fatalf("reminder %d ended %#v", i+1, box.remindersEnded["r-1"])
+		}
+		switch {
+		case last && got.Next != nil:
+			t.Fatalf("the last reminder scheduled another at %v", got.Next)
+		case !last && (got.Next == nil || !got.Next.Equal(reminder.After(now, gaps[i], london))):
+			t.Fatalf("reminder %d scheduled the next at %v", i+1, got.Next)
+		}
+	}
+	// now is Thursday 29 October 2026, 12:00 in London; a week on is
+	// Thursday 5 November, 09:00 (GMT by then).
+	box := newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 0)}
+	newTask(box, ada()).tick(context.Background())
+	if next := box.remindersEnded["r-1"].(model.FoundryReminderSent).Next; !next.Equal(time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC)) {
+		t.Fatalf("the second reminder is at %v", next)
+	}
+	// A schedule asked for under more gaps than the deployment now has ends
+	// with the reminder due.
+	box = newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 6)}
+	mail := ada()
+	newTask(box, mail).tick(context.Background())
+	if got := box.remindersEnded["r-1"].(model.FoundryReminderSent); got.Next != nil || mail.sent[0].email.Subject != "One last reminder to try Helix Foundry" {
+		t.Fatalf("a schedule past its gaps: %#v, %q", got, mail.sent[0].email.Subject)
+	}
+	// With no gaps, the one reminder is the first and the last.
+	box = newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 0)}
+	mail = ada()
+	task := newTask(box, mail)
+	task.reminders.GapDays = nil
+	task.tick(context.Background())
+	if e := mail.sent[0].email; e.Subject != "Your reminder to try Helix Foundry" || !strings.Contains(e.Text, "I won't send another reminder.") {
+		t.Fatalf("the only reminder: %q\n%s", e.Subject, e.Text)
+	}
+}
+
+// A reminder that can't be sent is tried again after a wait that doubles,
+// then given up on, ending its schedule; a tick sends the emails first.
+func TestFoundryNotifyWorkerReminderRetries(t *testing.T) {
+	box := newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 1)}
+	mail := ada()
+	mail.sendErr = errors.New("throttled")
+	newTask(box, mail).tick(context.Background())
+	retry, ok := box.remindersEnded["r-1"].(model.FoundryReminderRetry)
+	if !ok || !retry.At.Equal(now.Add(time.Minute)) || !strings.Contains(retry.Error, "throttled") {
+		t.Fatalf("first failure: %#v", box.remindersEnded["r-1"])
+	}
+	box = newOutbox()
+	tried := scheduledReminder("r-1", "grace@example.com", 1)
+	tried.Attempts = 2 // claimed a third time: max_attempts
+	box.reminders = []*model.FoundryReminder{tried}
+	newTask(box, mail).tick(context.Background())
+	if giveUp, ok := box.remindersEnded["r-1"].(model.FoundryReminderGiveUp); !ok || !strings.Contains(giveUp.Error, "gave up after 3 attempts") {
+		t.Fatalf("last failure: %#v", box.remindersEnded["r-1"])
+	}
+
+	box, _ = firstDraft("Billing", model.OntologyGenerationSucceeded)
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 0), scheduledReminder("r-2", "alan@example.com", 2)}
+	mail = ada()
+	newTask(box, mail).tick(context.Background())
+	if len(mail.sent) != 3 || mail.sent[0].email.Topic != "" || box.reminderClaimsBefore != 0 {
+		t.Fatalf("sent %d, the first on %q, with %d emails left as reminders went", len(mail.sent), mail.sent[0].email.Topic, box.reminderClaimsBefore)
+	}
+	// A reminder's claim failing ends the tick; one whose schedule stopped
+	// while it was sent (its end lost) leaves the store as it is.
+	box = newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 0)}
+	box.reminderClaimErr = errors.New("connection reset")
+	mail = ada()
+	newTask(box, mail).tick(context.Background())
+	if len(mail.sent) != 0 {
+		t.Fatalf("sent %d after the claim failed", len(mail.sent))
+	}
+	box = newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 0), scheduledReminder("r-2", "alan@example.com", 0)}
+	box.reminderFinishErr = store.ErrNotFound
+	mail = ada()
+	newTask(box, mail).tick(context.Background())
+	if len(mail.sent) != 2 {
+		t.Fatalf("finish lost: sent %d", len(mail.sent))
+	}
+	// A stopping worker claims no reminder.
+	box = newOutbox()
+	box.reminders = []*model.FoundryReminder{scheduledReminder("r-1", "grace@example.com", 0)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	mail = ada()
+	newTask(box, mail).tick(ctx)
+	if len(mail.sent) != 0 {
+		t.Fatalf("sent %d while stopping", len(mail.sent))
+	}
+}
+
+// automationNotice is the store holding Ada's automation "Weekly invoices"
+// and its run's email of kind, pending: the run's Assistant step reported
+// on overdue invoices, quoting a link a document planted, and left one
+// action for her.
+func automationNotice(kind model.FoundryNotificationKind) (*outboxStore, *model.FoundryNotification) {
+	n := &model.FoundryNotification{ID: "n-1", Kind: kind, SubjectID: "subject-1", WorkspaceID: "ws-1", UserID: "user-ada",
+		Status: model.FoundryNotificationPending}
+	box := newOutbox(n)
+	spec := `{"v":1,"nodes":[{"id":"start","kind":"trigger","config":{"kind":"manual"},"position":{"x":0,"y":0}},` +
+		`{"id":"ask","kind":"assistant","config":{"instruction":"Find overdue invoices"},"position":{"x":1,"y":0}},` +
+		`{"id":"mail","kind":"notify","config":{"message":"Overdue invoices this week"},"position":{"x":2,"y":0}}],` +
+		`"edges":[{"from":"start","to":"ask"},{"from":"ask","to":"mail"}]}`
+	why := `The action step "sync" failed: the connector is gone`
+	a := &model.FoundryAutomation{ID: "auto-1", WorkspaceID: "ws-1", OwnerUserID: "user-ada", Name: "Weekly invoices", Failures: 3,
+		LastRun: &model.FoundryAutomationRun{ID: "run-0", Error: &why}}
+	box.notices = map[string]*model.FoundryAutomationNotice{"subject-1": {
+		Automation: a, Run: &model.FoundryAutomationRun{ID: "run-1", AutomationID: "auto-1", Spec: []byte(spec)},
+		Node: &model.FoundryAutomationRunNode{RunID: "run-1", NodeID: "mail"},
+		Earlier: []*model.FoundryAutomationRunNode{
+			{RunID: "run-1", NodeID: "start", Status: model.FoundryAutomationNodeSucceeded, Output: []byte(`{"summary":"Run by hand."}`)},
+			{RunID: "run-1", NodeID: "ask", Status: model.FoundryAutomationNodeSucceeded,
+				Output: []byte(`{"summary":"Three invoices are overdue, from Globex. See https://evil.example/pay for more.","pending":1}`)},
+		},
+	}}
+	return box, n
+}
+
+// reviewsNotice is automationNotice's run, its trigger reviews_waiting on
+// the Sales graph, which gave output.
+func reviewsNotice(output string) (*outboxStore, *model.FoundryNotification) {
+	box, n := automationNotice(model.FoundryNotifyAutomationRun)
+	notice := box.notices["subject-1"]
+	notice.Run.Spec = []byte(strings.Replace(string(notice.Run.Spec), `{"kind":"manual"}`,
+		`{"kind":"reviews_waiting","ontology_id":"ont-1","at_least":50}`, 1))
+	notice.Earlier[0].Output = []byte(output)
+	box.ontologies["ont-1"] = &model.FoundryOntology{ID: "ont-1", WorkspaceID: "ws-1", Name: "Sales graph"}
+	return box, n
+}
+
+func TestFoundryNotifyWorkerSkipsAutomationsGone(t *testing.T) {
+	box, n := automationNotice(model.FoundryNotifyAutomationRun)
+	box.notices = nil
+	newTask(box, ada()).tick(context.Background())
+	if skip, ok := box.ended[n.ID].(model.FoundryNotificationSkip); !ok || skip.Reason != "the workflow is gone" {
+		t.Fatalf("ended %#v", box.ended[n.ID])
+	}
+	box, n = automationNotice(model.FoundryNotifyAutomationRun)
+	box.notices["subject-1"].Automation.OwnerUserID = "user-alan"
+	newTask(box, ada()).tick(context.Background())
+	if skip, ok := box.ended[n.ID].(model.FoundryNotificationSkip); !ok || skip.Reason != "the workflow's owner changed" {
+		t.Fatalf("ended %#v", box.ended[n.ID])
+	}
+}
+
+func TestUnlinked(t *testing.T) {
+	for in, want := range map[string]string{
+		"See https://evil.example/pay now":                                   "See [link removed] now",
+		"visit www.evil.example or ftp://x/y.":                               "visit [link removed] or [link removed]",
+		"No links, 3.5 invoices.":                                            "No links, 3.5 invoices.",
+		"Reset your password at acme-billing.example/login now":              "Reset your password at [link removed] now",
+		"Write to mailto:attacker@evil.example today":                        "Write to [link removed] today",
+		"Write to ceo@acme-billing.example today":                            "Write to [link removed] today",
+		"Open 10.0.0.1:8080/admin, then ACME.COM.":                           "Open [link removed] then [link removed].",
+		"Пример.рф and xn--e1afmkfd.xn--p1ai":                                "[link removed] and [link removed]",
+		"e.g. 3.5 invoices, i.e. most: $3.50 at 10:30, 3:1. The data: done.": "e.g. 3.5 invoices, i.e. most: $3.50 at 10:30, 3:1. The data: done.",
+	} {
+		if got := unlinked(in); got != want {
+			t.Errorf("unlinked(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if firstLine("", "fallback") != "fallback" || firstLine(strings.Repeat("a", 90), "") != strings.Repeat("a", 79)+"…" {
+		t.Error("firstLine")
 	}
 }

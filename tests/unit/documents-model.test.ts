@@ -15,7 +15,6 @@ import {
   defaultSetId,
   delimitedPreview,
   documentBadge,
-  documentDot,
   documentNameProblem,
   documentViewer,
   extractionBadge,
@@ -38,7 +37,6 @@ import {
   renderedLabel,
   sectionPages,
   ontologyReadText,
-  ontologySetFolders,
   readersText,
   readOutcome,
   readsText,
@@ -46,8 +44,12 @@ import {
   MAX_SET_NAME,
   setLabel,
   setNameProblem,
+  evidenceShapeText,
   failureText,
   fileProblem,
+  heldUnnamed,
+  nameDecisionText,
+  nameOutcomeText,
   formatBytes,
   formatUsd,
   hex,
@@ -116,11 +118,12 @@ describe("uploads", () => {
     // One format a media type, and one an extension.
     const types = DOCUMENT_FORMATS.map((f) => f.mediaType),
       extensions = DOCUMENT_FORMATS.flatMap((f) => f.extensions);
-    expect(new Set(types).size).toBe(9);
+    expect(new Set(types).size).toBe(10);
     expect(new Set(extensions).size).toBe(extensions.length);
     expect(FORMAT_NAMES).toBe(
-      "Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, or PDF",
+      "Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, PDF, or WebVTT",
     );
+    expect(type("Weekly sync.VTT")).toBe("text/vtt");
   });
 
   it("takes text up to 1 MiB and table files and PDFs up to 3 MiB", () => {
@@ -133,12 +136,15 @@ describe("uploads", () => {
       "Text files hold at most 1.0 MiB. Split it into smaller documents.",
     );
     expect(fileProblem({ name: "a.pdf", size: 3_145_728 })).toBeUndefined();
+    expect(fileProblem({ name: "call.vtt", size: 1_048_577 })).toBe(
+      "WebVTT files hold at most 1.0 MiB. Split it into smaller documents.",
+    );
     expect(fileProblem({ name: "a.parquet", size: 3_145_729 })).toBe(
       "Parquet files hold at most 3.0 MiB. Split it into smaller files.",
     );
     expect(fileProblem({ name: "a.csv", size: 0 })).toBe("The file is empty.");
     expect(fileProblem({ name: "deck.docx", size: 10 })).toBe(
-      "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, or PDF files can be uploaded.",
+      "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, PDF, or WebVTT files can be uploaded.",
     );
   });
 
@@ -157,6 +163,7 @@ describe("uploads", () => {
       "application/x-ndjson": { kind: "table", source: "jsonl" },
       "application/vnd.apache.parquet": { kind: "table", source: "parquet" },
       "application/pdf": { kind: "pdf" },
+      "text/vtt": { kind: "transcript" },
     });
     // A type the page doesn't know, or none, is text with a download.
     expect(documentViewer("image/png")).toEqual({ kind: "unknown" });
@@ -190,6 +197,7 @@ describe("uploads", () => {
       ["JSONL", "Table"],
       ["Parquet", undefined],
       ["PDF", undefined],
+      ["WebVTT", "Transcript"],
     ]);
     expect(renderedLabel({ kind: "unknown" })).toBeUndefined();
   });
@@ -197,7 +205,7 @@ describe("uploads", () => {
   it("says how ontologies read each format", () => {
     expect(
       DOCUMENT_FORMATS.filter((f) => f.kind === "text").map((f) => f.mediaType),
-    ).toEqual(["text/markdown", "text/mdx", "text/plain"]);
+    ).toEqual(["text/markdown", "text/mdx", "text/plain", "text/vtt"]);
     expect(
       DOCUMENT_FORMATS.filter((f) => f.kind === "table").map((f) => f.name),
     ).toEqual(["JSON", "CSV", "TSV", "JSONL", "Parquet"]);
@@ -468,111 +476,6 @@ describe("document states", () => {
     });
   });
 
-  it("dots each document in an ontology's explorer, in four colours", () => {
-    const dot = (d: Partial<FoundryDocument>) => documentDot(doc(d));
-    // Orange, red and green: what the current load found.
-    expect(dot({ extraction: { status: "extracted", reviews: 2 } })).toEqual({
-      status: "review",
-      label: "Needs review · 2",
-    });
-    expect(
-      dot({ extraction: { status: "failed", error: { code: "model" } } }),
-    ).toEqual({ status: "failed", label: "Couldn’t be read" });
-    expect(dot({ extraction: { status: "extracted", reviews: 0 } })).toEqual({
-      status: "succeeded",
-      label: "Read",
-    });
-    expect(dot({ extraction: { status: "extracted" } })).toEqual({
-      status: "succeeded",
-      label: "Read",
-    });
-    // Grey: waiting.
-    expect(dot({})).toEqual({ status: "queued", label: "Waiting" });
-    expect(dot({ status: "pending_upload" })).toEqual({
-      status: "queued",
-      label: "Uploading",
-    });
-    // Grey: not read, whatever the reason.
-    expect(dot({ status: "deleted" })).toEqual({
-      status: "canceled",
-      label: "Deleted",
-    });
-    expect(dot({ extraction: { status: "duplicate" } })).toEqual({
-      status: "canceled",
-      label: "Duplicate",
-    });
-    expect(dot({ extraction: { status: "out_of_scope" } })).toEqual({
-      status: "canceled",
-      label: "Not read by its version",
-    });
-    expect(dot({ extraction: { status: "weird" as "failed" } })).toEqual({
-      status: "canceled",
-      label: "Unknown",
-    });
-    // A table file loads through mappings, never as text.
-    expect(dot({ mediaType: "text/csv" })).toEqual({
-      status: "canceled",
-      label: "A table file: loads read its rows through mappings",
-    });
-    // A PDF: grey while its text is read, red with why it couldn't be,
-    // before a load and after one; once read, as any text.
-    const pdf = (
-      state: FoundryFileReadState,
-      d: Partial<FoundryDocument> = {},
-    ) =>
-      dot({
-        mediaType: "application/pdf",
-        read: {
-          state,
-          error: {
-            code: "unsupported",
-            message: "Scanned PDF: no text to read.",
-          },
-        },
-        ...d,
-      });
-    expect(pdf("FOUNDRY_FILE_READ_STATE_READING")).toEqual({
-      status: "queued",
-      label: "Reading its text",
-    });
-    expect(pdf("FOUNDRY_FILE_READ_STATE_FAILED")).toEqual({
-      status: "failed",
-      label: "Scanned PDF: no text to read.",
-    });
-    expect(
-      pdf("FOUNDRY_FILE_READ_STATE_FAILED", {
-        extraction: { status: "failed", error: { code: "unsupported" } },
-      }),
-    ).toEqual({ status: "failed", label: "Scanned PDF: no text to read." });
-    expect(pdf("FOUNDRY_FILE_READ_STATE_READY")).toEqual({
-      status: "queued",
-      label: "Waiting",
-    });
-    expect(
-      pdf("FOUNDRY_FILE_READ_STATE_READY", {
-        extraction: { status: "extracted", reviews: 1 },
-      }),
-    ).toEqual({ status: "review", label: "Needs review · 1" });
-    // A model failure is as any document's.
-    expect(
-      pdf("FOUNDRY_FILE_READ_STATE_READY", {
-        extraction: { status: "failed", error: { code: "model" } },
-      }),
-    ).toEqual({ status: "failed", label: "Couldn’t be read" });
-    // The WFE says so of a type this page doesn't know.
-    expect(
-      dot({
-        mediaType: "image/png",
-        extraction: { status: "failed", error: { code: "unsupported" } },
-      }),
-    ).toEqual({
-      status: "canceled",
-      label: "Ontologies don’t read its format yet",
-    });
-    // A document ontologies read waits, even with no media type.
-    expect(dot({ mediaType: "text/markdown" }).label).toBe("Waiting");
-  });
-
   it("says what a load made of it, for each ontology", () => {
     expect(extractionBadge({ status: "extracted", reviews: 2 })).toEqual({
       status: "review",
@@ -631,7 +534,7 @@ describe("document states", () => {
     // Any other failure of a PDF is any document's.
     expect(
       failureText(
-        { code: "model", retryable: true },
+        { code: "model", retryable: true, modelFailure: "unsupported" },
         pdf({ state: "FOUNDRY_FILE_READ_STATE_READY" }),
       ),
     ).toBe("The model couldn’t read it. The next load tries again.");
@@ -662,13 +565,68 @@ describe("document states", () => {
       "conflict",
       "violation",
       "unmatched",
+      "identity",
     ] as const) {
       const copy = reviewCopy(reason);
       expect(copy.title.length).toBeGreaterThan(5);
       expect(copy.text).toMatch(/\.$/);
     }
     expect(reviewCopy(undefined)).toEqual(reviewCopy("unverified"));
-    expect(reviewCopy("something new")).toEqual(reviewCopy("unverified"));
+  });
+
+  it("says nothing false of a reason it doesn't know", () => {
+    expect(reviewCopy("something new")).not.toEqual(reviewCopy("unverified"));
+    expect(reviewCopy("something new").title).toBe(
+      "Held for a person to check",
+    );
+  });
+
+  it("doesn't call one candidate several entities", () => {
+    expect(reviewCopy("ambiguous", 2).text).toContain("several entities");
+    expect(reviewCopy("ambiguous", 0).text).toContain("several entities");
+    expect(reviewCopy("ambiguous", 1).text).not.toContain("several entities");
+    expect(reviewCopy("ambiguous", 1).title).toBe("May be this entity");
+    expect(reviewCopy("unresolved", 1)).toEqual(reviewCopy("unresolved"));
+  });
+
+  it("says a legal form linked the name, and how to undo it", () => {
+    const copy = reviewCopy("legal_form");
+    expect(copy.title).toBe("Linked by its legal form");
+    expect(copy.text).toContain("undo the link");
+    expect(copy).not.toEqual(reviewCopy("unverified"));
+  });
+
+  it("says what linked a name by part of a name or by an own-name identifier, and why a person is asked", () => {
+    const part = reviewCopy("part_name"),
+      own = reviewCopy("own_name");
+    expect(part.title).toBe("Linked by part of a name");
+    expect(part.text).toContain("part of one row’s name");
+    expect(own.title).toBe("Linked by an identifier used as its name");
+    expect(own.text).toContain("identifier that one row holds");
+    for (const copy of [part, own]) {
+      expect(copy.text).toContain("can be wrong, so it waits for you");
+      expect(copy.text).toContain("undo the link");
+      expect(copy).not.toEqual(reviewCopy("something new"));
+    }
+  });
+
+  it("reads one offered row as an offer, not as a link made", () => {
+    const offer = reviewCopy("ambiguous", 1);
+    expect(offer.text).toContain("not firmly enough");
+    expect(offer.text).toContain("if it’s the one meant");
+    expect(offer.text).not.toContain("was linked");
+    // In a person's words, not the engine's.
+    expect(offer.text).not.toContain("less than");
+    expect(offer.text).toContain("match it only loosely");
+  });
+
+  it("says why a 4.9.0 identity review was held, not that a model couldn't confirm it", () => {
+    const copy = reviewCopy("identity");
+    expect(copy).not.toEqual(reviewCopy("unverified"));
+    expect(copy.title).toBe(
+      "Its identifier and its names point at different entities",
+    );
+    expect(copy.text).toContain("A verified identifier");
   });
 
   it("formats sizes and costs", () => {
@@ -747,6 +705,18 @@ describe("document sets", () => {
     expect(defaultSetId([general, ...sets])).toBe("set_g");
   });
 
+  it("never uploads into the sample's set by default", () => {
+    const sample = { id: "set_s", name: "Acme Corp sample" };
+    // Only the sample's: as a workspace with none, so the first upload makes
+    // General.
+    expect(defaultSetId([sample])).toBe("");
+    // The oldest set people made, after the sample's.
+    expect(defaultSetId([sample, sets[0]!])).toBe("set_b");
+    expect(defaultSetId([sample, ...sets])).toBe("set_g");
+    // Set apart by its name, as the sample's page finds it.
+    expect(defaultSetId([{ ...sample, name: "Acme Corp" }])).toBe("set_s");
+  });
+
   it("names a connector's set with its connection", () => {
     expect(
       setLabel({
@@ -760,49 +730,6 @@ describe("document sets", () => {
       "A connection / set_n",
     );
     expect(setLabel({ id: "set_g", name: "General" })).toBe("General");
-  });
-
-  it("shows an ontology the sets it reads or holds documents of", () => {
-    const all = [
-      { id: "s1", name: "Contracts", readBy: [{ ontologyId: "o1" }] },
-      { id: "s2", name: "Board", readBy: [{ ontologyId: "o2" }] },
-      { id: "s3", name: "Moved", readBy: [] },
-      { id: "s4", name: "Empty", readBy: [{ ontologyId: "o1" }] },
-    ];
-    const read = (id: string, setId: string, reviews = 0) => ({
-      id,
-      name: `${id}.md`,
-      setId,
-      createdAt: `2026-10-0${id.slice(1)}`,
-      extraction: { status: "extracted" as const, reviews },
-    });
-    const documents = [
-      read("d2", "s1", 3),
-      read("d1", "s1"),
-      read("d3", "s3", 1),
-      // A set the sets list doesn't name yet waits for the next read.
-      read("d4", "gone"),
-    ];
-    const shown = (term?: string) =>
-      ontologySetFolders("o1", all, documents, term).map((f) => [
-        f.set.id,
-        f.documents.map((d) => d.id),
-        f.review,
-      ]);
-    // Its sets in the workspace's order, documents oldest first; Board is
-    // another ontology's, and Moved holds a document its current load
-    // read before it moved.
-    expect(shown()).toEqual([
-      ["s1", ["d1", "d2"], 1],
-      ["s3", ["d3"], 1],
-      ["s4", [], 0],
-    ]);
-    // A search keeps a set by its name, else the documents it finds, and
-    // counts what it shows.
-    expect(shown("contr")).toEqual([["s1", ["d1", "d2"], 1]]);
-    expect(shown("D1")).toEqual([["s1", ["d1"], 0]]);
-    expect(shown("nothing")).toEqual([]);
-    expect(ontologySetFolders("o1", [], documents)).toEqual([]);
   });
 });
 
@@ -1344,40 +1271,6 @@ describe("the documents model's examples", () => {
       status: "review",
       label: "Needs review · 2",
     });
-    expect(
-      documentDot({ id: "d", extraction: { status: "extracted", reviews: 2 } }),
-    ).toEqual({ status: "review", label: "Needs review · 2" });
-    expect(
-      documentDot({
-        id: "d",
-        status: "uploaded",
-        mediaType: "application/pdf",
-        read: {
-          state: "FOUNDRY_FILE_READ_STATE_FAILED",
-          error: { message: "Scanned PDF: no text to read." },
-        },
-      }),
-    ).toEqual({ status: "failed", label: "Scanned PDF: no text to read." });
-    expect(documentDot({ id: "d", mediaType: "text/csv" })).toEqual({
-      status: "canceled",
-      label: "A table file: loads read its rows through mappings",
-    });
-    expect(
-      ontologySetFolders(
-        "o1",
-        [
-          { id: "g", name: "General", readBy: [{ ontologyId: "o1" }] },
-          { id: "b", name: "Board" },
-        ],
-        [
-          {
-            id: "d",
-            setId: "g",
-            extraction: { status: "extracted", reviews: 1 },
-          },
-        ],
-      ).map((f) => [f.set.id, f.documents.length, f.review]),
-    ).toEqual([["g", 1, 1]]);
     expect(readersText("Board", [{ ontologyId: "o1" }], () => "Renewals")).toBe(
       "Renewals reads Board.",
     );
@@ -1472,10 +1365,11 @@ describe("the documents model's examples", () => {
       kindText({ id: "d", mediaType: "text/markdown" }, "General"),
     ).toBeUndefined();
     expect(fileProblem({ name: "deck.docx", size: 10 })).toBe(
-      "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, or PDF files can be uploaded.",
+      "Only Markdown, MDX, text, JSON, CSV, TSV, JSONL, Parquet, PDF, or WebVTT files can be uploaded.",
     );
+    // One failed before Foundry kept the class is read again on its own.
     expect(failureText({ code: "model", retryable: true })).toBe(
-      "The model couldn’t read it. The next load tries again.",
+      "The model couldn’t read it. Helix tries again on its own.",
     );
     expect(
       failureText(
@@ -1642,6 +1536,21 @@ describe("file reads", () => {
       code: "unsupported",
       message: "It isn’t CSV. Upload a fixed file.",
     });
+    // A connection's file (a Drive PDF) is fixed at its source, not uploaded.
+    expect(
+      fileRead({
+        id: "p",
+        status: "uploaded",
+        mediaType: "application/pdf",
+        source: { externalId: "1mockPdf", version: "1|v" },
+        read: { state: "FOUNDRY_FILE_READ_STATE_FAILED" },
+      }),
+    ).toEqual({
+      state: "failed",
+      code: "unsupported",
+      message:
+        "It isn’t PDF. Fix it where it is kept, and the next sync reads it again.",
+    });
     expect(
       fileRead(
         csv({
@@ -1743,11 +1652,11 @@ describe("file reads", () => {
         state: "FOUNDRY_FILE_READ_STATE_FAILED",
         error: {
           code: "unsupported",
-          message: "the PDF is encrypted; upload it without a password",
+          message: "the PDF is encrypted; save it without a password",
         },
       }),
     ).toBe(
-      "Ontologies can’t read it. The PDF is encrypted; upload it without a password.",
+      "Ontologies can’t read it. The PDF is encrypted; save it without a password.",
     );
     // Being read, read, or before its upload completes, readsText says it.
     expect(pdf({ state: "FOUNDRY_FILE_READ_STATE_READING" })).toBeUndefined();
@@ -1764,5 +1673,164 @@ describe("file reads", () => {
         read: { kind: "FOUNDRY_READ_KIND_PDF" },
       }),
     ).toBe("pdf");
+  });
+});
+
+// Contract 4.18.0: a held claim's shape, and one held for an end its part of
+// the document doesn't name.
+describe("held claims", () => {
+  it("words each evidence shape, and none it doesn't know", () => {
+    expect(
+      [
+        "prose_sentence",
+        "list_item",
+        "table_row_or_cell",
+        "header_title_or_form_field",
+        "spread_across_sentences",
+        "spread_across_sections",
+        "implied",
+      ].map(evidenceShapeText),
+    ).toEqual([
+      "A sentence",
+      "A list item",
+      "A table row",
+      "A heading or form field",
+      "Across several sentences",
+      "Across sections",
+      "Implied, not stated",
+    ]);
+    expect(evidenceShapeText("sung")).toBeUndefined();
+    expect(evidenceShapeText("")).toBeUndefined();
+    expect(evidenceShapeText(undefined)).toBeUndefined();
+  });
+
+  it("tells a claim held for an unnamed end from an unsure one by its score", () => {
+    expect(heldUnnamed("low_confidence", 0.9)).toBe(true);
+    expect(heldUnnamed("attribute_low_confidence", 0.97)).toBe(true);
+    expect(heldUnnamed("low_confidence", 0.89)).toBe(false);
+    expect(heldUnnamed("low_confidence", undefined)).toBe(false);
+    expect(heldUnnamed("unverified", 0.95)).toBe(false);
+    expect(heldUnnamed(undefined, 0.95)).toBe(false);
+    expect(reviewCopy("low_confidence", 0, 0.95)).toEqual({
+      title: "Not sure who it’s about",
+      text: "The checker scored it high, but this part of the document doesn’t name who or what it’s about, so it was held for a person. Check the quote names the right one.",
+    });
+    expect(reviewCopy("attribute_low_confidence", 0, 0.93).title).toBe(
+      "Not sure whose value it is",
+    );
+    // Under the bar, or unscored, it is the unsure one it always was.
+    expect(reviewCopy("low_confidence", 0, 0.72)).toEqual(
+      reviewCopy("low_confidence"),
+    );
+    expect(reviewCopy("attribute_low_confidence", 0, 0.5).title).toBe(
+      "The model wasn’t sure of a value",
+    );
+    expect(reviewCopy("unverified", 0, 0.95)).toEqual(reviewCopy("unverified"));
+  });
+});
+
+// Contract 4.22.0: what a load made of each name choice it met.
+describe("name outcomes", () => {
+  it("words each outcome and refusal, and only that it wasn't applied for one it doesn't know", () => {
+    const refused = (reason?: string) =>
+      nameOutcomeText({ outcome: "refused", reason });
+    expect(nameOutcomeText({ outcome: "written" })).toBe(
+      "Written to this load",
+    );
+    expect(nameOutcomeText({ outcome: "not_asked" })).toBe(
+      "Nothing in this load waited on it",
+    );
+    expect(nameOutcomeText({ outcome: "not_named" })).toBe(
+      "This document doesn’t name it",
+    );
+    expect(
+      [
+        "absent",
+        "bound",
+        "collides",
+        "differs",
+        "too_large",
+        "two_rows",
+        "role_term",
+        "shared",
+        "identifier",
+        "other_identity",
+        "not_replayed",
+      ].map(refused),
+    ).toEqual([
+      "The record chosen isn’t in this load",
+      "This document already links the name another way; that changes when the document is read again",
+      "Another name in this document is already that record",
+      "The load no longer matches what the document gave; it applies when the document is read again",
+      "Too large to write in place; it applies when the document is read again",
+      "Another record goes by this name too, or people chose different records for it",
+      "A role, like “the Customer”, not a name",
+      "Another party in this document goes by it too",
+      "The document gives an ID that doesn’t match the record chosen",
+      "The names show a different legal company",
+      "Built before names could be applied at once; the next load applies it",
+    ]);
+    expect(refused("a_new_reason")).toBe("Not applied in this load");
+    expect(refused(undefined)).toBe("Not applied in this load");
+    expect(nameOutcomeText({ outcome: "queued" })).toBe(
+      "Not applied in this load",
+    );
+    expect(nameOutcomeText({})).toBe("Not applied in this load");
+  });
+
+  it("says whose choice it is, and nothing for a kind it doesn't know", () => {
+    expect(nameDecisionText("resolve")).toBe("Your choice for this document");
+    expect(nameDecisionText("alias")).toBe("A choice made in another document");
+    expect(nameDecisionText("override")).toBeUndefined();
+    expect(nameDecisionText(undefined)).toBeUndefined();
+  });
+});
+
+// A document the model failed says why, by its failure class, and who
+// reads it again: Helix on its own when the provider is to blame.
+describe("failureText for the model's failures", () => {
+  it("names the provider's quota, account or business", () => {
+    expect(
+      failureText({ code: "model", retryable: true, modelFailure: "quota" }),
+    ).toBe(
+      "The model provider’s quota or credit ran out, so the model couldn’t read it. Helix tries again on its own.",
+    );
+    expect(
+      failureText({
+        code: "model",
+        retryable: true,
+        modelFailure: "rate_limited",
+      }),
+    ).toBe(
+      "The model provider was busy, so the model couldn’t read it. Helix tries again on its own.",
+    );
+    expect(
+      failureText({ code: "model", retryable: true, modelFailure: "auth" }),
+    ).toMatch(/refused the account.*Helix tries again on its own\.$/);
+  });
+  it("leaves other failures to the next load", () => {
+    expect(
+      failureText({
+        code: "model",
+        retryable: true,
+        modelFailure: "context_too_long",
+      }),
+    ).toBe("It was too long for the model to read. The next load tries again.");
+    expect(
+      failureText({
+        code: "model",
+        retryable: true,
+        modelFailure: "unsupported",
+      }),
+    ).toBe("The model couldn’t read it. The next load tries again.");
+    // One failed before Foundry kept the class is read again on its own.
+    expect(failureText({ code: "model", retryable: true })).toBe(
+      "The model couldn’t read it. Helix tries again on its own.",
+    );
+    expect(
+      failureText({ code: "store", retryable: true, modelFailure: "quota" }),
+    ).toBe(
+      "The database couldn’t store what was read. The next load tries again.",
+    );
   });
 });

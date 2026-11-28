@@ -12,13 +12,17 @@ import {
   SkeletonText,
   StatusDot,
   cx,
+  formatNumber,
+  plural,
 } from "../../kit";
 import { paths } from "../../paths";
 import { childActive } from "../../shell/nav";
 import type { NavChild } from "../../shell/types";
-import { RefreshFailed, useWorkspace } from "../../ui";
-import { OntologyDocumentsTree } from "../documents/explorer";
-import { canManage, lastLoadBadge } from "./parts";
+import { RefreshFailed, canManage, useWorkspace } from "../../ui";
+import { useReviewSummary } from "../reviews/cards-api";
+import { suggestionQueries } from "../suggestions/api";
+import { loadVersion } from "./model";
+import { lastLoadBadge } from "./parts";
 import { ontologyQueries } from "./queries";
 import { ontologyName } from "./scope";
 
@@ -27,35 +31,57 @@ import { ontologyName } from "./scope";
 // the page open marked too. Owners and admins create one from the head. A
 // long list gets a filter, by name or database. A workspace with no ontology
 // never shows the panel (it is onboarding, ../../main.tsx), and reads the
-// same list, so only a filter leaves it empty. Under its Documents link, its
-// documents are a file system: the sets it reads and their documents
-// (../documents/explorer.tsx).
+// same list, so only a filter leaves it empty.
 //
 // It reads everything from the URL and the query cache, so it can sit
 // outside the page's routes. `onNavigate` runs on every link it follows
 // (a phone's drawer closes on it).
 
-// /ontology/{ontologyId}..., but not /ontology/new.
-const ONTOLOGY_PAGE = /^\/ontology\/(?!new(?:\/|$))([^/]+)/;
-// /ontology/{ontologyId}/documents, and /{documentId} under it.
-const DOCUMENTS_PAGE = /^\/ontology\/([^/]+)\/documents(?:\/([^/]+))?\/?$/;
+// /ontology/{ontologyId}..., but not /ontology/new or /ontology/sample.
+const ONTOLOGY_PAGE = /^\/ontology\/(?!(?:new|sample)(?:\/|$))([^/]+)/;
+// /ontology/{ontologyId}/connections, and a document's page under it.
+const CONNECTIONS_PAGE =
+  /^\/ontology\/[^/]+\/(?:connections\/?$|documents\/[^/]+\/?$)/;
 // From this many ontologies, the list gets a filter.
 const LONG_LIST = 8;
 
 export function OntologiesPanel({ onNavigate }: { onNavigate?: () => void }) {
-  const { id: ws, role } = useWorkspace(),
+  const { id: ws, role, grantee, partial, workflows } = useWorkspace(),
     { pathname } = useLocation(),
     manage = canManage(role);
   const match = ONTOLOGY_PAGE.exec(pathname),
-    open = match ? decodeURIComponent(match[1]!) : "",
-    // On its documents pages: the document open, if one is.
-    documents = DOCUMENTS_PAGE.exec(pathname),
-    documentId = documents?.[2] ? decodeURIComponent(documents[2]) : undefined;
+    open = match ? decodeURIComponent(match[1]!) : "";
   const list = useQuery(ontologyQueries.list(ws)),
     own = useQuery({
       ...ontologyQueries.ontology(ws, open),
       enabled: !!open,
     }).data?.ontology;
+  // Review counts what is open on each of its tabs, apart ("7 · 4"), and
+  // says each part: Facts' cards to decide on the current load, as the
+  // review cards index counts them (the summary, less the walk's own
+  // choices), the number the job dock, the nudge and the overview's notice
+  // show, and Ontology's suggestions where audits run. The counts wait for
+  // Facts' part; no grantee reaches Review.
+  const heal = useQuery({
+      ...suggestionQueries.list(ws, open),
+      enabled: !!open && !grantee,
+    }),
+    facts = useReviewSummary().get(open);
+  const counted = facts && own?.currentLoad?.id === facts.loadId,
+    factsOpen = counted ? (facts.open ?? 0) : undefined,
+    // The index counts at most 10,000: more says so.
+    more = !!(counted && facts.more),
+    suggestionsOpen = heal.data?.enabled ? heal.data.findings?.length || 0 : 0;
+  const reviewOpen = factsOpen === undefined ? 0 : factsOpen + suggestionsOpen;
+  const reviewParts = [
+    factsOpen &&
+      (more
+        ? `${formatNumber(factsOpen)}+ cards to decide`
+        : `${plural(factsOpen, "card")} to decide`),
+    suggestionsOpen && plural(suggestionsOpen, "ontology suggestion"),
+  ]
+    .filter(Boolean)
+    .join(", ");
   // The open ontology's row, until the list names it (made in another tab).
   const listed = list.data?.ontologies || [],
     ontologies =
@@ -69,10 +95,15 @@ export function OntologiesPanel({ onNavigate }: { onNavigate?: () => void }) {
         (o.databaseName || "").toLowerCase().includes(term),
     );
   // Overview, which lists its schema versions and data loads (their pages,
-  // and generating, are its own), then Documents: what it reads of the
-  // workspace's documents (the Connectors area's), counted once the ontology
-  // is read, the list's page, with the documents as a file system under it.
-  // The Explorer and Ask, which read a load, are sections of their own.
+  // and generating, are its own), then the Explorer, its database's graph
+  // and records (a page of its own, /explore, with its own panel; a
+  // grantee's is Records), then Connections: the connections and documents
+  // it reads (the Connectors area's), marked on a document's page too; then
+  // Review: what its current load couldn't decide (Facts) and what audits
+  // of it found the ontology lacks (Ontology); then Usage, its use cases
+  // (its agents' tasks) and what their runs read and wrote, for anyone but a
+  // grantee without the Usage permission. Ask, which reads a load, is a
+  // section of its own.
   const overview: NavChild = {
     to: paths.ontology(open),
     label: "Overview",
@@ -82,10 +113,15 @@ export function OntologiesPanel({ onNavigate }: { onNavigate?: () => void }) {
     ),
   };
   const onOverview = childActive(pathname, overview),
-    // Marked on its documents pages; current on the list (on a document's
-    // page, the document's row is).
-    onDocuments = !!documents && open !== "",
-    onDocumentsList = onDocuments && !documentId;
+    // Current on its page, marked on a document's.
+    onConnections = open !== "" && CONNECTIONS_PAGE.test(pathname),
+    onConnectionsList = onConnections && pathname.endsWith("/connections"),
+    onReview = open !== "" && pathname === paths.review(open),
+    onWorkflows =
+      open !== "" &&
+      (pathname === paths.workflows(open) ||
+        pathname.startsWith(paths.workflows(open) + "/")),
+    onWorkflowsList = onWorkflows && pathname === paths.workflows(open);
   return (
     <div className="on-panel">
       <div className="on-panel-head">
@@ -142,9 +178,13 @@ export function OntologiesPanel({ onNavigate }: { onNavigate?: () => void }) {
                   aria-current={here ? "true" : undefined}
                 >
                   <span className="on-panel-name">{ontologyName(o)}</span>
-                  <StatusDot status={load.status} label={load.label} />
+                  {!grantee && (
+                    <StatusDot status={load.status} label={load.label} />
+                  )}
                   <small>
-                    {o.databaseName || o.tenantId || "Not visible to you"}
+                    {grantee
+                      ? `${partial.includes(o.id) ? "Part shared with you" : "Shared with you"}${o.currentLoad ? ` · ${loadVersion(o.currentLoad)}` : ""}`
+                      : o.databaseName || o.tenantId || "Not visible to you"}
                   </small>
                 </Link>
                 {here && (
@@ -164,28 +204,72 @@ export function OntologiesPanel({ onNavigate }: { onNavigate?: () => void }) {
                     </li>
                     <li>
                       <Link
-                        to={paths.documents(open)}
+                        to={grantee ? paths.records(open) : paths.explore(open)}
                         onClick={onNavigate}
-                        className={cx(
-                          "hf-subnav-link",
-                          onDocuments && "is-active",
-                        )}
-                        aria-current={onDocumentsList ? "page" : undefined}
+                        className="hf-subnav-link"
                       >
-                        <span>Documents</span>
-                        {own && (
-                          <span className="on-panel-count">
-                            {own.counts?.documents || 0}
-                          </span>
-                        )}
+                        <span>Explorer</span>
                       </Link>
-                      <OntologyDocumentsTree
-                        key={open}
-                        ontologyId={open}
-                        documentId={documentId}
-                        onNavigate={onNavigate}
-                      />
                     </li>
+                    {/* A grantee reads only Analyst, the schema and Records. */}
+                    {!grantee && (
+                      <li>
+                        <Link
+                          to={paths.ontologyConnections(open)}
+                          onClick={onNavigate}
+                          className={cx(
+                            "hf-subnav-link",
+                            onConnections && "is-active",
+                          )}
+                          aria-current={onConnectionsList ? "page" : undefined}
+                        >
+                          <span>Connections</span>
+                        </Link>
+                      </li>
+                    )}
+                    {!grantee && (
+                      <li>
+                        <Link
+                          to={paths.review(open)}
+                          onClick={onNavigate}
+                          className={cx(
+                            "hf-subnav-link",
+                            onReview && "is-active",
+                          )}
+                          aria-current={onReview ? "page" : undefined}
+                          aria-label={
+                            reviewOpen > 0
+                              ? `Review: ${reviewParts}`
+                              : undefined
+                          }
+                          title={reviewOpen > 0 ? reviewParts : undefined}
+                        >
+                          <span>Review</span>
+                          {reviewOpen > 0 && (
+                            <span className="hf-nav-badge" aria-hidden>
+                              {/* Facts' count always leads, 0 too, so
+                              the suggestions' never reads as cards. */}
+                              {`${formatNumber(factsOpen ?? 0)}${more ? "+" : ""}${suggestionsOpen ? ` · ${formatNumber(suggestionsOpen)}` : ""}`}
+                            </span>
+                          )}
+                        </Link>
+                      </li>
+                    )}
+                    {workflows && (
+                      <li>
+                        <Link
+                          to={paths.workflows(open)}
+                          onClick={onNavigate}
+                          className={cx(
+                            "hf-subnav-link",
+                            onWorkflows && "is-active",
+                          )}
+                          aria-current={onWorkflowsList ? "page" : undefined}
+                        >
+                          <span>Usage</span>
+                        </Link>
+                      </li>
+                    )}
                   </ul>
                 )}
               </li>

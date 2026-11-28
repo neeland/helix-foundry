@@ -8,6 +8,7 @@ import type {
   DocumentBytesResponse,
   DocumentContentResponse,
   DocumentExtraction,
+  FoundryLoadDocumentSet,
   DocumentMediaType,
   DocumentOntology,
   DocumentRead,
@@ -28,6 +29,7 @@ import type {
   UpdateDocumentSetRequest,
 } from "../../src/shared/wfe";
 import { isRouted } from "../graph/scope";
+import { transcriptText } from "../../src/shared/transcript";
 import { blankMdx } from "../mdx";
 import { readPdfText, textPdf, type PdfRead } from "../pdf-text";
 import { readTableFile, type Row, type TableRead } from "../table-files";
@@ -52,6 +54,7 @@ import {
   currentLoadId,
   currentLoadVersionId,
   documentArrived,
+  type Arrival,
 } from "./loads";
 import { aiRefusal } from "./ai";
 import { advanceSyncs, connectionKind, connectionName } from "./data";
@@ -74,7 +77,9 @@ import { manages } from "./workspaces";
 //   one asked for again counts again). :content serves the text types'
 //   text, :bytes any type's bytes (base64).
 // - How ontologies read each is its kind, said in every uploaded document's
-//   `read`. Loads read Markdown, MDX (its code blanked, ../mdx.ts) and text.
+//   `read`. Loads read Markdown, MDX (its code blanked, ../mdx.ts), text and
+//   WebVTT, as its turns (src/shared/transcript.ts, the backend's
+//   transcript.Text): :content serves a transcript as uploaded.
 //   Completing a PDF's or a table file's upload queues its read, reading
 //   for `documentReadMs` (1.5 s; `POST /__mock/config`), then ready or
 //   failed with why. A PDF's read is its text (../pdf-text.ts, its pages
@@ -115,8 +120,8 @@ import { manages } from "./workspaces";
 //   SKIPPED.
 // - With MOCK_DOCUMENT_FIXTURES set (pnpm dev:mock sets it), Acme's General
 //   holds a CSV, a JSON and a PDF document from the start, read, to show
-//   their viewers, and a scanned PDF whose read failed; tests start with no
-//   document.
+//   their viewers, a scanned PDF whose read failed, and a call's WebVTT
+//   transcript; tests start with no document.
 // - A connector's syncs write documents too (writeConnectorDocuments, from
 //   ./data.ts): a set per connector and stream (`connector`), named by the
 //   stream, keeping the newest `documentsPerStream` (1000; `POST
@@ -211,6 +216,12 @@ export const FORMATS: Record<
     name: "PDF",
     binary: true,
     kind: "pdf",
+  },
+  "text/vtt": {
+    extensions: /\.vtt$/i,
+    name: "WebVTT",
+    binary: false,
+    kind: "text",
   },
 };
 type Knobs = {
@@ -371,6 +382,9 @@ const waking = new Set<string>();
 const extractions = new Map<string, DocumentExtraction>();
 const readKey = (loadId: string, documentId: string) =>
   `${loadId}\u001f${documentId}`;
+// The names each read matched to no record, by load and document id: no
+// document shows the count, and its load's totals add it up.
+const unresolvedNames = new Map<string, number>();
 // Each load's documents, with the set each joined with: a load reads a
 // document by the routes of that set.
 const members = new Map<string, Map<string, string>>();
@@ -498,6 +512,16 @@ export const textDocumentCount = (
 
 /** A set's name, or "" for none of the workspace's. */
 export const setName = (setId: string) => sets.get(setId)?.name || "";
+/**
+ * The documents that arrived in a set (uploaded, or written by a sync),
+ * oldest first: what an automation's document_arrived trigger looks for
+ * (./automations.ts).
+ */
+export const documentsArrived = (setId: string) =>
+  [...documents.values()]
+    .filter((d) => d.setId === setId && d.status === "uploaded")
+    .map((d) => ({ id: d.id, at: Date.parse(d.createdAt) }))
+    .sort((a, b) => a.at - b.at);
 
 /**
  * A load's uploaded documents with their text, the set each joined with and
@@ -523,32 +547,189 @@ export function loadDocuments(loadId: string) {
         name: d.name,
         setId,
         // MDX is read as Markdown, its code blanked (../mdx.ts); a PDF's
-        // text as plain text.
+        // text and a transcript's turns as plain text.
         markdown: d.mediaType === "text/markdown" || d.mediaType === "text/mdx",
         // A PDF whose text couldn't be read: its read's code.
         refused: r && !r.ok ? r.code : undefined,
         text:
           d.mediaType === "text/mdx"
             ? blankMdx(contents.get(d.id)?.toString("utf8") || "")
-            : r
-              ? pdfText(d) || ""
-              : contents.get(d.id)?.toString("utf8") || "",
+            : d.mediaType === "text/vtt"
+              ? transcriptText(contents.get(d.id)?.toString("utf8") || "")
+              : r
+                ? pdfText(d) || ""
+                : contents.get(d.id)?.toString("utf8") || "",
         // What the load read from it, if it did.
         extraction: extractions.get(readKey(loadId, d.id)),
       };
     });
 }
-/** Records what a load read from a document. */
-export const setExtraction = (
+/**
+ * For ./access.ts: the set a document is in now, with the connector that
+ * owns that set, if one does; `setId` "" for a document in no set.
+ */
+export function documentSet(documentId: string) {
+  const setId = documents.get(documentId)?.setId || "";
+  return { setId, connectorId: sets.get(setId)?.connector?.connectorId || "" };
+}
+/**
+ * For ./access.ts: a connector's document's stream and its row's key
+ * (access.DocumentRef's Stream and ExternalID), which say what item of its
+ * source it is of; undefined for an upload.
+ */
+export function documentSource(documentId: string) {
+  const d = documents.get(documentId),
+    stream = d && sets.get(d.setId)?.connector?.stream;
+  return d?.source && stream
+    ? { stream, externalId: d.source.externalId }
+    : undefined;
+}
+/** For ./access.ts: a set's connector, if a connector owns it. */
+export const setConnector = (setId: string) =>
+  sets.get(setId)?.connector?.connectorId || "";
+/** For ./access.ts: every document a load holds, by id. */
+export const loadDocumentIds = (loadId: string) => [
+  ...(members.get(loadId)?.keys() || []),
+];
+
+/**
+ * Records what a load read from a document, and how many names it matched
+ * to no record (`unresolved`).
+ */
+export function setExtraction(
   loadId: string,
   documentId: string,
   x: DocumentExtraction,
-) => extractions.set(readKey(loadId, documentId), x);
+  unresolved = 0,
+) {
+  extractions.set(readKey(loadId, documentId), x);
+  unresolvedNames.set(readKey(loadId, documentId), unresolved);
+}
+/**
+ * Counts a held claim a load wrote on a person's approval: one review of the
+ * document fewer, one fact more, and nothing else of its row changed.
+ */
+export function countRelease(loadId: string, documentId: string) {
+  const key = readKey(loadId, documentId),
+    x = extractions.get(key);
+  if (x)
+    extractions.set(key, {
+      ...x,
+      facts: (x.facts || 0) + 1,
+      reviews: Math.max((x.reviews || 0) - 1, 0),
+    });
+}
+/**
+ * Counts an approval a load took back (contract 4.16.0): its claim held
+ * again, one fact fewer and one review more, as countRelease counted it.
+ */
+export function countWithdraw(loadId: string, documentId: string) {
+  const key = readKey(loadId, documentId),
+    x = extractions.get(key);
+  if (x)
+    extractions.set(key, {
+      ...x,
+      facts: Math.max((x.facts || 0) - 1, 0),
+      reviews: (x.reviews || 0) + 1,
+    });
+}
 /** Forgets what a deleted load held and read. */
 export function dropExtractions(loadId: string) {
   members.delete(loadId);
   for (const key of [...extractions.keys()])
-    if (key.startsWith(`${loadId}\u001f`)) extractions.delete(key);
+    if (key.startsWith(`${loadId}\u001f`)) {
+      extractions.delete(key);
+      unresolvedNames.delete(key);
+    }
+}
+/**
+ * For ./loads.ts: what a load made of its documents, by the set each joined
+ * it with, in set id order, as the WFE counts them: its members that are
+ * still uploaded, each by how its read into the load ended (waiting until
+ * it has), with what the reads wrote: their fact writes, the reviews they
+ * left and the names matched to no one record, which are among the
+ * reviews. `routed` says whether the load's version reads a set.
+ */
+/**
+ * What a load's documents came to when the model failed some, as the WFE's
+ * ListFoundryLoadUnread counts them: those read (extracted or duplicate),
+ * those the model failed by class ("" when none was recorded), and its
+ * uploaded members with no extraction.
+ */
+export function loadModelReads(loadId: string) {
+  let read = 0,
+    unrecorded = 0;
+  const failed = new Map<string, number>();
+  for (const [documentId] of members.get(loadId) || []) {
+    if (documents.get(documentId)?.status !== "uploaded") continue;
+    const x = extractions.get(readKey(loadId, documentId));
+    if (!x) unrecorded++;
+    else if (x.status === "extracted" || x.status === "duplicate") read++;
+    else if (x.status === "failed" && x.error?.code === "model") {
+      const f = x.error.modelFailure || "";
+      failed.set(f, (failed.get(f) || 0) + 1);
+    }
+  }
+  return { read, failed, unrecorded };
+}
+
+export function loadDocumentSets(
+  loadId: string,
+  routed: (setId: string) => boolean,
+): FoundryLoadDocumentSet[] {
+  const sets = new Map<
+    string,
+    Required<
+      Pick<
+        FoundryLoadDocumentSet,
+        "documents" | "read" | "duplicate" | "failed" | "notRead" | "waiting"
+      >
+    > & {
+      facts: number;
+      attributes: number;
+      reviews: number;
+      unresolved: number;
+    }
+  >();
+  for (const [documentId, setId] of members.get(loadId) || []) {
+    if (documents.get(documentId)?.status !== "uploaded") continue;
+    const set = sets.get(setId) || {
+      documents: 0,
+      read: 0,
+      duplicate: 0,
+      failed: 0,
+      notRead: 0,
+      waiting: 0,
+      facts: 0,
+      attributes: 0,
+      reviews: 0,
+      unresolved: 0,
+    };
+    sets.set(setId, set);
+    set.documents += 1;
+    const x = extractions.get(readKey(loadId, documentId));
+    if (x?.status === "extracted") set.read += 1;
+    else if (x?.status === "duplicate") set.duplicate += 1;
+    else if (x?.status === "failed") set.failed += 1;
+    else if (x?.status === "out_of_scope") set.notRead += 1;
+    else set.waiting += 1;
+    set.facts += x?.facts || 0;
+    set.attributes += x?.attributes || 0;
+    set.reviews += x?.reviews || 0;
+    set.unresolved += unresolvedNames.get(readKey(loadId, documentId)) || 0;
+  }
+  // As protojson writes it: int64 counts as strings.
+  return [...sets.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([setId, set]) => ({
+      ...set,
+      setId,
+      routed: routed(setId),
+      facts: String(set.facts),
+      attributes: String(set.attributes),
+      reviews: String(set.reviews),
+      unresolved: String(set.unresolved),
+    }));
 }
 
 /** For ./ontologies.ts: the uploaded documents its reading version's scope holds. */
@@ -563,6 +744,10 @@ export function documentCount(workspaceId: string, ontologyId: string) {
 }
 
 // ---------------------------------------------------------------- Shapes
+
+/** A workspace's live sets as the WFE lists them (for ./automation-suggestions.ts). */
+export const listedSets = (workspaceId: string) =>
+  documentSets(workspaceId).map(toSet);
 
 function toSet(s: StoredSet): FoundryDocumentSet {
   const allowance = allowanceOf(s);
@@ -706,7 +891,7 @@ const settle = (workspaceId: string) =>
  * no load: none reads it so. A PDF whose read hasn't finished joins them
  * (READING), and they read it once it has (wakeReads).
  */
-function fanOut(d: StoredDocument): DocumentRead[] {
+function fanOut(d: StoredDocument, by?: Arrival): DocumentRead[] {
   const kind = FORMATS[d.mediaType].kind;
   if (kind === "table") return [];
   const reading = kind === "pdf" && !readOf(d);
@@ -722,6 +907,7 @@ function fanOut(d: StoredDocument): DocumentRead[] {
         d.setId,
         !knobs.ontologyDatabaseHidden,
         reading,
+        by,
       );
       return outcome ? [{ ontologyId: o.id, outcome }] : [];
     });
@@ -730,8 +916,9 @@ function fanOut(d: StoredDocument): DocumentRead[] {
 /**
  * Has every ontology that reads a PDF's set read it once its read is done,
  * as the WFE's document worker wakes the loads that hold it when it
- * finishes. The mock runs jobs when they are next looked at, so
- * ./loads.ts's advanceLoads wakes them first.
+ * finishes: as the work of the person who uploaded it, or of no one for a
+ * connector's (Google Drive's). The mock runs jobs when they are next
+ * looked at, so ./loads.ts's advanceLoads wakes them first.
  */
 export function wakeReads() {
   for (const id of [...waking]) {
@@ -739,8 +926,32 @@ export function wakeReads() {
     // Woken already, by a call within this one, or still being read.
     if (!waking.has(id) || (d?.status === "uploaded" && !readOf(d))) continue;
     waking.delete(id);
-    if (d?.status === "uploaded") fanOut(d);
+    if (d?.status === "uploaded") fanOut(d, d.source ? "sync" : "person");
   }
+}
+
+/**
+ * Starts the read of a connector's new PDF, as the WFE queues it when the
+ * sync publishes it: the worker reads it within `documentReadMs`, and its
+ * set's readers read it once that is done (wakeReads). The read runs
+ * without blocking the sync, as the fixtures' do, and is forgotten if the
+ * document is gone by then.
+ */
+function readConnectorPdf(d: StoredDocument, bytes: Buffer) {
+  const at = Date.now() + (knobs.documentReadMs ?? READ_MS);
+  void readPdfText(bytes).then((result) => {
+    if (documents.get(d.id) === d && d.status === "uploaded")
+      reads.set(d.id, { at, result });
+  });
+  waking.add(d.id);
+}
+
+/** A connector's document is gone: its bytes and its read with it. */
+function removeSourceDocument(d: StoredDocument) {
+  d.status = "deleted";
+  contents.delete(d.id);
+  reads.delete(d.id);
+  waking.delete(d.id);
 }
 
 // ---------------------------------------------------------------- For ./data.ts
@@ -772,14 +983,16 @@ function documentName(title: string, externalId: string) {
  * version is kept, and in a keepNewest stream takes the offered time, so a
  * piece sent again as it was moves up in place; a new version with the same
  * text changes it in place; new text is a new document that replaces it;
- * one no longer kept is removed (deleted). A stream turned off is emptied,
- * and its set kept. A paused set (allowanceOf) takes nothing from a sync no
- * person started (`byPerson`): it adds, changes and removes nothing, and
- * the next one with room, or a person's, catches up, since every sync
- * offers the newest. Every ontology whose live or current load reads the
- * set reads each document added, with the trust a refresh has, as no one's
- * work; one of a set with an allowance never joins a load a person's job is
- * writing, and waits for the extract its end owes.
+ * one no longer kept is removed (deleted), with its read. A new PDF (Google
+ * Drive's) is read as an upload is (readConnectorPdf): its set's readers
+ * hold it while it is read, and read it once that is done. A stream turned
+ * off is emptied, and its set kept. A paused set (allowanceOf) takes
+ * nothing from a sync no person started (`byPerson`): it adds, changes
+ * and removes nothing, and the next one with room, or a person's, catches
+ * up, since every sync offers the newest. Every ontology whose live or
+ * current load reads the set reads each document added, with the trust a
+ * refresh has, as no one's work; one of a set with an allowance never joins
+ * a load a person's job is writing, and waits for the extract its end owes.
  */
 export function writeConnectorDocuments(
   workspaceId: string,
@@ -835,7 +1048,9 @@ export function writeConnectorDocuments(
         if (stream.keepNewest) was.source.at = doc.at;
         continue;
       }
-      const bytes = Buffer.from(doc.text),
+      const bytes = Buffer.isBuffer(doc.text)
+          ? doc.text
+          : Buffer.from(doc.text),
         source = {
           externalId: doc.externalId,
           version: doc.version,
@@ -847,10 +1062,7 @@ export function writeConnectorDocuments(
         Object.assign(was, { name, source });
         continue;
       }
-      if (was) {
-        was.status = "deleted";
-        contents.delete(was.id);
-      }
+      if (was) removeSourceDocument(was);
       const d: StoredDocument = {
         id: id("doc"),
         workspaceId,
@@ -869,10 +1081,7 @@ export function writeConnectorDocuments(
       added.push(d);
     }
     for (const [externalId, d] of held)
-      if (!kept.has(externalId)) {
-        d.status = "deleted";
-        contents.delete(d.id);
-      }
+      if (!kept.has(externalId)) removeSourceDocument(d);
     const readers = workspaceOntologies(workspaceId).sort(
       (a, b) =>
         a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
@@ -880,9 +1089,13 @@ export function writeConnectorDocuments(
     // No one's work, whoever started the sync: a set with an allowance's
     // never joins a person's load.
     const by = allowance ? "allowance" : "sync";
-    for (const d of added)
+    for (const d of added) {
+      // A PDF is read as an upload is: its loads wait for that (READING).
+      const pdf = FORMATS[d.mediaType].kind === "pdf";
+      if (pdf) readConnectorPdf(d, contents.get(d.id)!);
       for (const o of readers)
-        documentArrived(o.id, d.id, setId, true, false, by);
+        documentArrived(o.id, d.id, setId, true, pdf, by);
+    }
   }
 }
 
@@ -891,10 +1104,7 @@ export function dropConnectorDocuments(connectorId: string) {
   for (const s of [...sets.values()])
     if (s.connector?.connectorId === connectorId) {
       for (const d of documents.values())
-        if (d.setId === s.id && live(d)) {
-          d.status = "deleted";
-          contents.delete(d.id);
-        }
+        if (d.setId === s.id && live(d)) removeSourceDocument(d);
       sets.delete(s.id);
     }
 }
@@ -959,7 +1169,7 @@ function created(
   if (!format || !format.extensions.test(name))
     return fail(
       "INVALID_ARGUMENT",
-      `Foundry takes Markdown (.md, .markdown), MDX (.mdx), plain text (.txt), JSON (.json), CSV (.csv), TSV (.tsv), JSONL (.jsonl, .ndjson), Parquet (.parquet) and PDF (.pdf) documents; "${name}" is none of them`,
+      `Foundry takes Markdown (.md, .markdown), MDX (.mdx), plain text (.txt), JSON (.json), CSV (.csv), TSV (.tsv), JSONL (.jsonl, .ndjson), Parquet (.parquet), PDF (.pdf) and WebVTT (.vtt) documents; "${name}" is none of them`,
     );
   const max = MAX_BYTES[format.kind];
   if (!Number.isInteger(size) || size < 1 || size > max)
@@ -1169,7 +1379,14 @@ export const documentRoutes: MockRoute[] = [
       const setId = req.query.get("setId") || "",
         token = req.query.get("pageToken"),
         ids = req.query.getAll("ids");
-      // These documents only, as asked, each once, deleted ones too.
+      if (req.grantee && !ids.length)
+        return fail(
+          "PERMISSION_DENIED",
+          "source grants let a grantee name documents only by id",
+        );
+      // These documents only, as asked, each once, deleted ones too; a
+      // grantee's only those its grants read (Grants.Reads): of a set they
+      // give, and of an item its connector's source shares with it.
       if (ids.length) {
         if (ids.length > MAX_IDS)
           return fail(
@@ -1184,7 +1401,11 @@ export const documentRoutes: MockRoute[] = [
         return ok({
           documents: [...new Set(ids)].flatMap((id) => {
             const d = documents.get(id);
-            return d && d.workspaceId === m.workspaceId ? [toDocument(d)] : [];
+            return d &&
+              d.workspaceId === m.workspaceId &&
+              (!req.grantee || req.grantee.reads(d.id))
+              ? [toDocument(d)]
+              : [];
           }),
           nextPageToken: "",
         } satisfies ListDocumentsResponse);
@@ -1241,6 +1462,9 @@ export const documentRoutes: MockRoute[] = [
     handle: (req) => {
       const d = find(req, false);
       if (!isDocument(d)) return d;
+      // A grantee reads the text of a document a load its grants cover holds.
+      if (req.grantee && !req.grantee.holds(d.id))
+        return fail("NOT_FOUND", "document not found");
       const pdf = FORMATS[d.mediaType].kind === "pdf";
       if (FORMATS[d.mediaType].binary && !pdf)
         return fail(
@@ -1366,8 +1590,12 @@ export const documentRoutes: MockRoute[] = [
           `status "${status}" is none of waiting, extracted, review, duplicate, failed or out_of_scope`,
         );
       advanceLoads(s.o.id);
-      const held = members.get(currentLoadId(s.o.id) || ""),
-        { scope } = reader(s.o.id);
+      // A grantee lists the documents of the load its grants cover, and no
+      // others of the scope.
+      const held = members.get(
+          req.grantee?.load?.loadId || currentLoadId(s.o.id) || "",
+        ),
+        scope = req.grantee ? [] : reader(s.o.id).scope;
       const read = [...documents.values()].flatMap((d) => {
         if (
           d.workspaceId !== s.o.workspaceId ||
@@ -1375,7 +1603,9 @@ export const documentRoutes: MockRoute[] = [
           !(
             held?.has(d.id) ||
             (d.status === "uploaded" && scope.includes(d.setId))
-          )
+          ) ||
+          // Of a load it holds only some of, only the documents it reads.
+          (req.grantee?.load?.partial && !req.grantee.reads(d.id))
         )
           return [];
         const x = currentExtraction(s.o.id, d.id);
@@ -1411,7 +1641,9 @@ export const documentRoutes: MockRoute[] = [
       // Any document of the workspace, so a citation of one that moved out
       // of scope still opens.
       const d = documents.get(req.params.id!);
-      return d && d.workspaceId === s.o.workspaceId
+      return d &&
+        d.workspaceId === s.o.workspaceId &&
+        (!req.grantee || req.grantee.holds(d.id, s.o.id))
         ? ok({
             document: toDocument(d, currentExtraction(s.o.id, d.id)),
           } satisfies DocumentResponse)
@@ -1632,8 +1864,8 @@ export async function handleDocumentUpload(
 }
 
 // Acme's fixtures for pnpm dev:mock (MOCK_DOCUMENT_FIXTURES): a CSV, a
-// JSON and a PDF document in General, uploaded, and a scan with no text
-// layer, whose read fails.
+// JSON and a PDF document in General, uploaded, a scan with no text layer,
+// whose read fails, and a renewal call's transcript, as Teams exports one.
 const FIXTURES: {
   name: string;
   mediaType: DocumentMediaType;
@@ -1698,6 +1930,43 @@ const FIXTURES: {
     mediaType: "application/pdf",
     bytes: textPdf([[], []]),
   },
+  {
+    name: "renewal-call.vtt",
+    mediaType: "text/vtt",
+    bytes: Buffer.from(
+      [
+        "WEBVTT",
+        "",
+        ...[
+          [
+            "00:00:03.120",
+            "Ada Lovelace",
+            "Thanks for joining. Globex Corporation renews on 1 December.",
+          ],
+          [
+            "00:00:07.480",
+            "Ada Lovelace",
+            "They want 250 seats at the Enterprise rate.",
+          ],
+          [
+            "00:00:11.020",
+            "Grace Hopper",
+            "Initech LLC asked for the same discount.",
+          ],
+          [
+            "00:00:15.900",
+            "Ada Lovelace",
+            "Then both renewals go to the board together.",
+          ],
+        ].flatMap(([start, speaker, words], i) => [
+          `7b2f3c1e-4a5d-4e8b-9c0d-1f2e3a4b5c6d/${12 + i}-0`,
+          `${start} --> ${start.replace(/\.\d+$/, ".900")}`,
+          `<v ${speaker}>${words}</v>`,
+          "",
+        ]),
+      ].join("\n"),
+    ),
+  },
 ];
 
 onReset(() => {
@@ -1707,6 +1976,7 @@ onReset(() => {
   reads.clear();
   waking.clear();
   extractions.clear();
+  unresolvedNames.clear();
   members.clear();
   legacy = 0;
   delete knobs.documentUploadFailures;
@@ -1739,10 +2009,12 @@ onReset(() => {
       uploads: [],
     });
     contents.set(id, bytes);
-    void (
-      FORMATS[f.mediaType].kind === "pdf"
-        ? readPdfText(bytes)
-        : readTableFile(f.mediaType, bytes)
-    ).then((result) => reads.set(id, { at: 0, result }));
+    // Text has no read: it is ready as it is.
+    if (FORMATS[f.mediaType].kind !== "text")
+      void (
+        FORMATS[f.mediaType].kind === "pdf"
+          ? readPdfText(bytes)
+          : readTableFile(f.mediaType, bytes)
+      ).then((result) => reads.set(id, { at: 0, result }));
   });
 });

@@ -31,13 +31,23 @@ import {
   parseEntity,
   parseEntityId,
   parseFactEvidence,
+  parseLoadReviews,
+  reviewsByKeyRequest,
+  heldClaimDocs,
   isLayoutProp,
+  nameLinksRequest,
+  parseNameLinks,
   propertyViews,
   resolvedByText,
   sameValue,
   type PropEvidence,
 } from "@/web/areas/explore/model";
 import type { Scope } from "@/web/areas/explore/load-scope";
+import {
+  approvable,
+  markDiffering,
+  type Unsettled,
+} from "@/web/areas/reviews/model";
 
 // The reads over C3, run through the mock's v3 interpreter over a graph the
 // mock's load wrote: the seeded contract names two Stripe customers (Globex
@@ -72,7 +82,7 @@ const chunk = {
 // The load the tests' reads are scoped to.
 const LOAD = "load_1";
 // Reads within that load.
-const SCOPE: Scope = { kind: "load", id: LOAD };
+const SCOPE: Scope = { id: LOAD };
 
 /**
  * What one load of the contracts draft writes into `db`: three customers,
@@ -874,6 +884,108 @@ describe("an entity's page", () => {
   });
 });
 
+describe("a held claim's other end, on an entity's page", () => {
+  // Two hedged claims of a contract, each at a customer linked by part of
+  // its name: that link's review concerns the customer alone, so the
+  // contract's page doesn't list it.
+  const db = new MockGraph(),
+    g = db.view(LOAD);
+  ingestChunk(
+    g,
+    chunk,
+    [
+      ["cus_GLOBEX01", "Globex Corporation"],
+      ["cus_INITECH2", "Initech LLC"],
+    ].map(([key, name]) => ({
+      type: "Customer",
+      key: key!,
+      name: name!,
+      props: { customer_id: key!, company_name: name! },
+      names: ["company_name"],
+    })),
+  );
+  extractDocument(
+    g,
+    {
+      id: "doc_1",
+      name: "variant.md",
+      text: "# Hedged deal\n\nReportedly, Globex Corporation and Initech LLC may have signed.\n",
+      markdown: true,
+      ontologyVersion: "foundry-v3",
+    },
+    ontology,
+    SCOPE_OF_DOCUMENTS,
+    [],
+    undefined,
+    "part_name",
+  );
+  const page = parseEntity(
+    read(db, entityRequest(SCOPE, { type: "Contract", name: "hedged deal" })),
+  );
+  const ends = (reviews: typeof page.reviews) =>
+    reviews.flatMap((r) =>
+      r.settle?.kind === "release" ? [r.settle.unsettled ?? []] : [],
+    );
+
+  it("reads the names' reviews from the claims' documents, and marks what holds each claim", () => {
+    expect(page.reviews.map((r) => r.reason)).toEqual([
+      "low_confidence",
+      "low_confidence",
+    ]);
+    const links = parseNameLinks(
+      read(db, nameLinksRequest(SCOPE, heldClaimDocs(page.reviews))!),
+    );
+    expect(links.map((l) => [l.reason, l.settle?.kind])).toEqual([
+      ["part_name", "resolve"],
+      ["part_name", "resolve"],
+    ]);
+    const marked = markDiffering(page.reviews, links);
+    const named = ends(marked);
+    expect(
+      named.map((e) => e.map((u: Unsettled) => `${u.name} ${u.by}`)).sort(),
+    ).toEqual([["Globex Corporation part_name"], ["Initech LLC part_name"]]);
+    // Each where its name is, after the claim's sentence starts.
+    named.forEach((e, i) =>
+      expect(e[0]!.at!.start).toBeGreaterThan(page.reviews[i]!.start),
+    );
+    // So Approve all leaves both out, as on the document's page; without
+    // that read it would send both, and the engine would refuse both.
+    expect(approvable(marked, [], () => false)).toEqual([]);
+    expect(
+      approvable(markDiffering(page.reviews), [], () => false),
+    ).toHaveLength(2);
+  });
+
+  it("reads only the load's reviews of such links, and nothing with no held claim", () => {
+    // One document, however many of its claims are held.
+    expect(heldClaimDocs(page.reviews)).toEqual(["doc_1"]);
+    const other = nameLinksRequest(
+      { id: "load_2" },
+      heldClaimDocs(page.reviews),
+    )!;
+    expect(parseNameLinks(read(db, other))).toEqual([]);
+    expect(nameLinksRequest(SCOPE, [])).toBeNull();
+    const globex = parseEntity(
+      read(db, entityRequest(SCOPE, { type: "Customer", key: "cus_GLOBEX01" })),
+    );
+    // A customer's page lists its own link's review and its held claim.
+    expect(globex.reviews.map((r) => r.reason).sort()).toEqual([
+      "low_confidence",
+      "part_name",
+    ]);
+    expect(
+      heldClaimDocs(globex.reviews.filter((r) => r.settle?.kind !== "release")),
+    ).toEqual([]);
+    // What it reads is never trusted: a review missing its place is left out.
+    expect(
+      parseNameLinks({
+        links_0: [{ reason: "part_name", section: 0 }, "junk"],
+        other: [{ reason: "part_name", section: 0, start: 1 }],
+      }),
+    ).toEqual([]);
+  });
+});
+
 describe("two loads and the team's own data side by side", () => {
   // Two loads wrote the same customer, each with its own invoice and its
   // own reading of the document; the team keeps a Customer of its own.
@@ -883,16 +995,8 @@ describe("two loads and the team's own data side by side", () => {
     entity_key: "cus_GLOBEX01",
     name: "Globex (the team's own)",
   });
-  const L1: Scope = { kind: "load", id: LOAD },
-    L2: Scope = { kind: "load", id: "load_2" },
-    OTHER: Scope = {
-      kind: "other",
-      loads: [LOAD, "load_2"],
-      shared: {
-        nodes: new Set(["Contract", "Customer", "Invoice"]),
-        edges: new Set(["billed_to", "signed_with"]),
-      },
-    };
+  const L1: Scope = { id: LOAD },
+    L2: Scope = { id: "load_2" };
   const globex = { type: "Customer", key: "cus_GLOBEX01" };
 
   it("reads an entity's page from its load only", () => {
@@ -908,9 +1012,6 @@ describe("two loads and the team's own data side by side", () => {
       "in billed_to in_2001",
       "in signed_with Renewal",
     ]);
-    const own = parseEntity(read(db, entityRequest(OTHER, globex)));
-    expect(own.entity?.name).toBe("Globex (the team's own)");
-    expect(own.facts).toEqual([]);
     // A fact's evidence is its load's.
     const page = parseEntity(read(db, entityRequest(L2, globex)));
     const evidence = parseFactEvidence(
@@ -934,8 +1035,6 @@ describe("two loads and the team's own data side by side", () => {
       "Renewal",
       "Globex Corporation",
     ]);
-    // Documents are always a load's: none in the team's own data.
-    expect(first(OTHER).stored).toBe(false);
     // A quote's facts are its load's: the first load's, read in the
     // second, aren't there.
     const facts = (scope: Scope, evidence: Scope) => {
@@ -1074,6 +1173,37 @@ describe("an entity's page, laid out", () => {
     expect(propertyViews({ name: "x", note: "" }, [], [])).toEqual([]);
   });
 
+  it("agrees on a datetime's quote, both read back as Helix's DateTime", () => {
+    // The stored value and the evidence's are both DateTimes, rendered as
+    // `…mmmZ`: one instant reads the same on both sides.
+    const q = (value: string, documentId: string): PropEvidence => ({
+      prop: "signed_at",
+      value,
+      documentId,
+      section: 0,
+      start: 0,
+      end: 1,
+      quote: value,
+    });
+    const [view] = propertyViews(
+      { signed_at: "2026-03-14T08:30:00.000Z" },
+      [],
+      [
+        q("2026-03-14T08:30:00.000Z", "d1"),
+        q("2026-03-14T08:30:00.001Z", "d2"),
+      ],
+    );
+    expect([
+      view!.value,
+      view!.quotes.map((x) => x.documentId),
+      view!.others.map((o) => [o.value, o.quotes.length]),
+    ]).toEqual([
+      "2026-03-14T08:30:00.000Z",
+      ["d1"],
+      [["2026-03-14T08:30:00.001Z", 1]],
+    ]);
+  });
+
   it("compares values as the load does, and keeps the layout's props out", () => {
     expect(sameValue(" A  b ", "a b")).toBe(true);
     expect(sameValue("ﬁle", "file")).toBe(true);
@@ -1139,6 +1269,14 @@ describe("an entity's page, laid out", () => {
     expect(resolvedByText("created")).toBe("Created from the text");
     expect(resolvedByText("user")).toBe("Linked by a person");
     expect(resolvedByText("adjudicated")).toBe("Matched by the model");
+    expect(resolvedByText("legal_form")).toBe("By its legal form");
+    expect(resolvedByText("part_name")).toBe("By part of its name");
+    expect(resolvedByText("own_name")).toBe(
+      "By an identifier used as its name",
+    );
+    expect(resolvedByText("carried")).toBe(
+      "Linked by a person’s choice in another document",
+    );
     for (const r of ["name", "key", undefined, "later"])
       expect(resolvedByText(r)).toBeUndefined();
   });
@@ -1167,5 +1305,61 @@ describe("an entity's page, laid out", () => {
       match: "Globex",
       after: "",
     });
+  });
+});
+
+// Contract 4.18.0: a held claim's evidence shape and an unmatched link's end
+// types, read wherever reviews are, each only when stored.
+describe("review shapes", () => {
+  const at = { doc_id: "doc_1", section: 0, start: 0, end: 4, quote: "Text" };
+  it("asks for them", () => {
+    expect(JSON.stringify(reviewsByKeyRequest(SCOPE, ["r"]))).toContain(
+      '"evidence_shape","subject_type","object_type"',
+    );
+    expect(JSON.stringify(documentRequest(SCOPE, "doc_1"))).toContain(
+      '"evidence_shape","subject_type","object_type"',
+    );
+  });
+
+  it("reads them as stored, and leaves off what isn't", () => {
+    const reviews = parseLoadReviews({
+      reviews: [
+        {
+          $id: 1,
+          ...at,
+          reason: "low_confidence",
+          evidence_shape: "list_item",
+        },
+        // A shape this site doesn't know is kept: the card words none.
+        { $id: 2, ...at, reason: "low_confidence", evidence_shape: "sung" },
+        {
+          $id: 3,
+          ...at,
+          reason: "unmatched",
+          subject_type: "person",
+          object_type: " Mentee ",
+        },
+        // One end named only: no line half said.
+        { $id: 4, ...at, reason: "unmatched", subject_type: "person" },
+        {
+          $id: 5,
+          ...at,
+          reason: "unmatched",
+          subject_type: "",
+          object_type: "x",
+        },
+        { $id: 6, ...at, reason: "low_confidence", evidence_shape: 7 },
+      ],
+    });
+    expect(reviews.map((r) => [r.evidenceShape, r.endTypes])).toEqual([
+      ["list_item", undefined],
+      ["sung", undefined],
+      [undefined, { subject: "person", object: "Mentee" }],
+      [undefined, undefined],
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+    expect("evidenceShape" in reviews[2]!).toBe(false);
+    expect("endTypes" in reviews[3]!).toBe(false);
   });
 });

@@ -14,7 +14,8 @@ import (
 
 const foundryGraphJobColumns = `id, workspace_id, ontology_id, version_id, load_id, kind, status, phase, client_token, lease_owner,
        lease_until, attempts, next_attempt_at, error, report, chunks_done, documents_done, documents_total, usd_micros,
-       input_tokens, output_tokens, requested_by_user_id, created_at, started_at, finished_at, sources`
+       input_tokens, output_tokens, requested_by_user_id, created_at, started_at, finished_at, sources,
+       indexes_pending_since`
 
 // insertFoundryGraphJob inserts job as queued. The caller holds the
 // ontology's lock and has checked no job of it is live. ErrConflict means
@@ -44,11 +45,44 @@ FROM foundry_load_jobs WHERE ontology_id=? AND active_key=1 FOR UPDATE`, ontolog
 
 // cancelLiveFoundryGraphJob ends the ontology's live job, if it has one, as
 // cancelled, saying why. A worker running it loses its lease: its next
-// renewal stops the attempt, which then records nothing. The caller holds
-// the ontology's lock.
+// renewal stops the attempt, which then records nothing. Until then the
+// attempt, and the engine until its next commit, may still write: a running
+// job keeps its lease end, and counts as in flight until it passes
+// (foundryInFlight). lease_until is assigned first, as MySQL assigns left to
+// right. An attempt of it (running, or queued again after one started)
+// sends the load's documents still waiting (waitingFoundryDocumentWhere)
+// with each one's release copies, and its words are lost for good: any of
+// those copies may have been written with no word recorded, a copy made
+// with the load that no job reported on included. Each not recorded written
+// is marked unconfirmed (job_failed, carried unless it was pending), as
+// after a resend that failed (failFoundryResends), so removing one takes it
+// back (foundryMayHaveWritten) and the next job that reads its document
+// says what became of it. A cancelled resend (only ever with its ontology)
+// leaves its load with nothing to answer to. The job's row is locked before
+// any decision's, as a worker recording a decision's outcome locks them.
+// The caller holds the ontology's lock.
 func (s *mysqlDB) cancelLiveFoundryGraphJob(ctx context.Context, ontologyID, why string) error {
+	var loadID string
+	var sent bool
+	switch err := s.db.QueryRowContext(ctx, `SELECT load_id, kind<>'delete' AND (status='running' OR started_at IS NOT NULL)
+FROM foundry_load_jobs WHERE ontology_id=? AND active_key=1 FOR UPDATE`, ontologyID).Scan(&loadID, &sent); {
+	case err == sql.ErrNoRows:
+		return nil
+	case err != nil:
+		return err
+	}
+	if sent {
+		// applied_status first: MySQL assigns left to right.
+		if _, err := s.db.ExecContext(ctx, `UPDATE foundry_load_decisions
+SET applied_status=IF(applied_status <=> 'pending', 'pending', 'carried'), applied_reason=?, applied_at=NULL
+WHERE load_id=? AND kind='release' AND NOT (applied_status <=> 'written')
+  AND doc_id IN (SELECT d.id`+foundryLoadDocuments+waitingFoundryDocumentWhere+`)`,
+			model.FoundryReleaseJobFailed, loadID, loadID); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE foundry_load_jobs
-SET status='cancelled', active_key=NULL, lease_owner=NULL, lease_until=NULL, error=?, finished_at=NOW(6)
+SET lease_until=IF(status='running', lease_until, NULL), status='cancelled', active_key=NULL, lease_owner=NULL, error=?, finished_at=NOW(6)
 WHERE ontology_id=? AND active_key=1`, why, ontologyID)
 	return err
 }
@@ -87,60 +121,37 @@ WHERE workspace_id=? AND created_at >= ?`, workspaceID, since.UTC()).Scan(&micro
 // ClaimFoundryGraphJob leases the oldest due job to workerID: a queued one
 // whose retry time has come, or a running one whose lease expired. Nil means
 // none is due.
-func (s *mysqlDB) ClaimFoundryGraphJob(ctx context.Context, workerID string, lease time.Duration) (_ *model.FoundryGraphJob, err error) {
-	if s.root == nil {
-		return nil, fmt.Errorf("foundry graph job claim requires a root database connection")
-	}
-	tx, err := s.root.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin foundry graph job claim: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
-	// A user's job goes before a refresh's, an apply being one, so a refresh
-	// never delays a load someone waits for by more than the job running. The
-	// subquery takes no lock: a locking clause locks only the outer query's rows.
-	job, err := scanFoundryGraphJob(tx.QueryRowContext(ctx, "SELECT "+foundryGraphJobColumns+`
+func (s *mysqlDB) ClaimFoundryGraphJob(ctx context.Context, workerID string, lease time.Duration) (*model.FoundryGraphJob, error) {
+	return claimLease(ctx, s.root, "foundry graph job", "foundry_load_jobs", workerID, lease, func(tx *sql.Tx) (*model.FoundryGraphJob, string, error) {
+		// A user's job goes before a refresh's, an apply being one, so a refresh
+		// never delays a load someone waits for by more than the job running. The
+		// subquery takes no lock: a locking clause locks only the outer query's rows.
+		job, err := scanFoundryGraphJob(tx.QueryRowContext(ctx, "SELECT "+foundryGraphJobColumns+`
 FROM foundry_load_jobs j
 WHERE (status='queued' AND next_attempt_at <= NOW(6)) OR (status='running' AND lease_until < NOW(6))
 ORDER BY j.kind = 'apply' OR (SELECT l.origin = 'refresh' FROM foundry_loads l WHERE l.id = j.load_id), next_attempt_at, id
 LIMIT 1 FOR UPDATE SKIP LOCKED`))
-	if err == ErrNotFound {
-		_ = tx.Rollback()
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("select foundry graph job claim: %w", err)
-	}
-	now := time.Now().UTC()
-	leaseUntil := now.Add(lease)
-	if _, err = tx.ExecContext(ctx, `
-UPDATE foundry_load_jobs
-SET status='running', attempts=attempts+1, lease_owner=?, lease_until=?, started_at=COALESCE(started_at, NOW(6))
-WHERE id=?`, workerID, leaseUntil, job.ID); err != nil {
-		return nil, fmt.Errorf("claim foundry graph job: %w", err)
-	}
-	var origin, refreshes sql.NullString
-	if err = tx.QueryRowContext(ctx, `SELECT origin, refreshes_load_id FROM foundry_loads WHERE id=?`, job.LoadID).
-		Scan(&origin, &refreshes); err != nil && err != sql.ErrNoRows {
-		return nil, fmt.Errorf("read foundry load %s origin: %w", job.LoadID, err)
-	}
-	job.Origin = model.FoundryLoadOrigin(origin.String)
-	if refreshes.Valid {
-		job.RefreshesLoadID = &refreshes.String
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit foundry graph job claim: %w", err)
-	}
-	job.Status, job.LeaseOwner, job.LeaseUntil = model.FoundryGraphJobRunning, &workerID, &leaseUntil
-	job.Attempts++
-	if job.StartedAt == nil {
-		job.StartedAt = &now
-	}
-	return job, nil
+		if err != nil {
+			return nil, "", err
+		}
+		return job, job.ID, nil
+	}, func(tx *sql.Tx, job *model.FoundryGraphJob, now, leaseUntil time.Time) error {
+		var origin, refreshes sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT origin, refreshes_load_id FROM foundry_loads WHERE id=?`, job.LoadID).
+			Scan(&origin, &refreshes); err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read foundry load %s origin: %w", job.LoadID, err)
+		}
+		job.Origin = model.FoundryLoadOrigin(origin.String)
+		if refreshes.Valid {
+			job.RefreshesLoadID = &refreshes.String
+		}
+		job.Status, job.LeaseOwner, job.LeaseUntil = model.FoundryGraphJobRunning, &workerID, &leaseUntil
+		job.Attempts++
+		if job.StartedAt == nil {
+			job.StartedAt = &now
+		}
+		return nil
+	})
 }
 
 const ownedFoundryGraphJob = ` WHERE id=? AND status='running' AND lease_owner=?`
@@ -177,12 +188,92 @@ WHERE j.id=? AND j.status='running' AND j.lease_owner=?`,
 		string(update.Phase), p.ChunksDone, p.DocumentsDone, p.DocumentsTotal, *update.IngestViolations, id, workerID)
 }
 
+// extractionCounts are the columns of what a document put in the graph, and
+// extractionSpend those of what it spent.
+var (
+	extractionCounts = []string{"sections", "entities", "mentions", "facts", "reviews", "unresolved", "rejected", "attributes",
+		"attribute_reviews", "prop_conflicts", "created", "identifiers_unverified", "attributes_over_entries", "resolved_user",
+		"resolved_adjudicated", "resolved_identifier", "resolved_name", "resolved_alias", "resolved_created", "resolved_carried"}
+	extractionSpend = []string{"usd_micros", "input_tokens", "output_tokens"}
+)
+
+// extractionUpsert replaces a document's row. A failure over a failed row
+// lowers nothing it counted, as a later attempt that stopped counts nothing of
+// a commit the first reported, and adds what it spent. Assignments run in
+// order, so status comes after what reads it.
+var extractionUpsert = func() string {
+	const failedAgain = "status='failed' AND VALUES(status)='failed'"
+	var set []string
+	for _, c := range extractionCounts {
+		set = append(set, fmt.Sprintf("%[1]s=IF(%[2]s, GREATEST(%[1]s, VALUES(%[1]s)), VALUES(%[1]s))", c, failedAgain))
+	}
+	for _, c := range extractionSpend {
+		set = append(set, fmt.Sprintf("%[1]s=IF(%[2]s, %[1]s+VALUES(%[1]s), VALUES(%[1]s))", c, failedAgain))
+	}
+	return " ON DUPLICATE KEY UPDATE " + strings.Join(set, ", ") + `, job_id=VALUES(job_id), status=VALUES(status),
+  duplicate_of=VALUES(duplicate_of), error_code=VALUES(error_code), error_retryable=VALUES(error_retryable), model_failure=VALUES(model_failure),
+  artifact_key=COALESCE(VALUES(artifact_key), artifact_key), names=VALUES(names), finished_at=VALUES(finished_at)`
+}()
+
+// mergeFoundryDocumentNames adds names, a later event's of a document load
+// loadID holds already, to its row's (model.MergeFoundryDocumentNames). No
+// row, nothing to add.
+func (s *mysqlDB) mergeFoundryDocumentNames(ctx context.Context, loadID, docID string, names []model.FoundryDocumentName) error {
+	if len(names) == 0 {
+		return nil
+	}
+	var held []byte
+	switch err := s.db.QueryRowContext(ctx, `SELECT names FROM foundry_load_extractions WHERE load_id=? AND document_id=? FOR UPDATE`,
+		loadID, docID).Scan(&held); {
+	case err == sql.ErrNoRows:
+		return nil
+	case err != nil:
+		return err
+	}
+	raw, err := foundryDocumentNamesJSON(model.MergeFoundryDocumentNames(scanFoundryDocumentNames(held), names))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE foundry_load_extractions SET names=CAST(? AS JSON) WHERE load_id=? AND document_id=?`, raw, loadID, docID)
+	return err
+}
+
+// foundryDocumentNamesJSON is names as the names column keeps them: NULL for none.
+func foundryDocumentNamesJSON(names []model.FoundryDocumentName) (any, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return nil, err
+	}
+	return string(raw), nil
+}
+
+// scanFoundryDocumentNames reads the names column. One it can't read, which
+// only a later binary could write, reads as none rather than fail the
+// document's every read.
+func scanFoundryDocumentNames(raw []byte) []model.FoundryDocumentName {
+	var names []model.FoundryDocumentName
+	if len(raw) > 0 && json.Unmarshal(raw, &names) != nil {
+		return nil
+	}
+	return names
+}
+
 // RecordFoundryDocumentExtraction stores how a document ended in the job's
 // load and adds what it spent to the job, in one transaction, while workerID
 // holds the lease: an attempt that lost its lease writes nothing. Writing the
-// same document into the same load again replaces its row; with keepExisting
-// (the load already held the document) a row already there stays, unless it
-// is a failure. Either way what it spent counts. A job no person requested
+// same document into the same load again replaces its row, though a failure
+// over a failed row lowers nothing it counted and adds what it spent; with keepExisting
+// (the load already held the document) a row already there stays, and a failed
+// one ends its failure and keeps its counts; what this run released of the
+// document moves from its reviews to its facts. Either way what it spent counts, and what the engine said of the
+// release decisions sent with it (e.Releases) is recorded on the load's
+// decisions (recordFoundryReleaseOutcomes). Its names (e.Names) replace the
+// row's, but those of an event of a document the load held, or a failure
+// over a failed row, join them (model.MergeFoundryDocumentNames): what an
+// earlier run wrote of a name stays said. A job no person requested
 // adds the spend, in the same transaction, to the month's row of the set
 // the document joined the load with (foundry_document_set_spend): the UTC
 // month the spend is recorded in, the first day of which is
@@ -217,35 +308,106 @@ func (s *mysqlDB) RecordFoundryDocumentExtraction(ctx context.Context, jobID, wo
 		if !holds {
 			return fmt.Errorf("foundry graph job %s writes load %s, which document %s did not join", jobID, loadID, e.DocumentID)
 		}
-		var code any
-		var retryable any
+		var code, retryable, modelFailure any
 		if e.Error != nil {
 			code, retryable = string(e.Error.Code), e.Error.Retryable
+			if e.Error.ModelFailure != "" {
+				modelFailure = e.Error.ModelFailure
+			}
 		}
 		c := e.Counts
-		verb, onDuplicate := "INSERT", ` ON DUPLICATE KEY UPDATE job_id=VALUES(job_id), status=VALUES(status),
-  duplicate_of=VALUES(duplicate_of), error_code=VALUES(error_code), error_retryable=VALUES(error_retryable),
-  sections=VALUES(sections), entities=VALUES(entities), mentions=VALUES(mentions), facts=VALUES(facts),
-  reviews=VALUES(reviews), unresolved=VALUES(unresolved), rejected=VALUES(rejected), usd_micros=VALUES(usd_micros),
-  input_tokens=VALUES(input_tokens), output_tokens=VALUES(output_tokens),
-  artifact_key=COALESCE(VALUES(artifact_key), artifact_key), attributes=VALUES(attributes), attribute_reviews=VALUES(attribute_reviews), prop_conflicts=VALUES(prop_conflicts), created=VALUES(created), identifiers_unverified=VALUES(identifiers_unverified), attributes_over_entries=VALUES(attributes_over_entries), resolved_user=VALUES(resolved_user), resolved_adjudicated=VALUES(resolved_adjudicated), resolved_identifier=VALUES(resolved_identifier), resolved_name=VALUES(resolved_name), resolved_alias=VALUES(resolved_alias), resolved_created=VALUES(resolved_created), finished_at=VALUES(finished_at)`
+		names, err := foundryDocumentNamesJSON(e.Names)
+		if err != nil {
+			return err
+		}
+		reviewed, err := tx.foundryDocumentReviewed(ctx, loadID, e.DocumentID)
+		if err != nil {
+			return err
+		}
+		verb, onDuplicate := "INSERT", extractionUpsert
+		if !keepExisting && e.Status == model.FoundryExtractionFailed {
+			var status string
+			var held []byte
+			switch err := tx.db.QueryRowContext(ctx, `SELECT status, names FROM foundry_load_extractions WHERE load_id=? AND document_id=? FOR UPDATE`,
+				loadID, e.DocumentID).Scan(&status, &held); {
+			case err == sql.ErrNoRows:
+			case err != nil:
+				return err
+			case status == string(model.FoundryExtractionFailed):
+				if names, err = foundryDocumentNamesJSON(model.MergeFoundryDocumentNames(scanFoundryDocumentNames(held), e.Names)); err != nil {
+					return err
+				}
+			}
+		}
 		if keepExisting {
-			// A failed row is what the load held before, not what it holds now.
-			if _, err := tx.db.ExecContext(ctx, `DELETE FROM foundry_load_extractions WHERE load_id=? AND document_id=? AND status='failed'`,
-				loadID, e.DocumentID); err != nil {
+			// A failed row of a document the load holds after all ends the failure
+			// and keeps what it counted: a run that stopped before a release left
+			// what the commit wrote there, and its retry's facts are what it
+			// released (recordDocument): the reviews that held them
+			// (e.Released) leave the row's reviews, and they may be more than
+			// the facts, as several reviews can hold one claim. A commit that
+			// landed and failed to say so counted nothing.
+			ended, err := tx.db.ExecContext(ctx, `UPDATE foundry_load_extractions
+ SET job_id=?, status=?, error_code=NULL, error_retryable=NULL, model_failure=NULL, sections=GREATEST(sections, ?), facts=facts+?,
+  reviews=GREATEST(reviews-?, 0), resolved_carried=resolved_carried+?, usd_micros=usd_micros+?, input_tokens=input_tokens+?,
+  output_tokens=output_tokens+?, artifact_key=COALESCE(?, artifact_key), finished_at=NOW(6)
+ WHERE load_id=? AND document_id=? AND status='failed'`,
+				jobID, string(e.Status), c.Sections, c.Facts, e.Released, c.ResolvedCarried, e.USDMicros, e.InputTokens, e.OutputTokens,
+				e.ArtifactKey, loadID, e.DocumentID)
+			if err != nil {
+				return err
+			}
+			wasFailed, err := ended.RowsAffected()
+			if err != nil {
+				return err
+			}
+			// A row that isn't failed stays, and counts what this run released
+			// of the document: an approval settled after its commit moves a
+			// review to the facts (a resend's, mostly); one taken back moves
+			// it back as its outcome is recorded (recordFoundryReleaseOutcomes).
+			// A release sent again writes and counts nothing, so a retry adds
+			// nothing twice; nor does an alias that linked a name before.
+			if wasFailed == 0 && (c.Facts > 0 || e.Released > 0 || c.ResolvedCarried > 0 || e.USDMicros > 0 || e.InputTokens > 0 || e.OutputTokens > 0) {
+				if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_load_extractions
+ SET facts=facts+?, reviews=GREATEST(reviews-?, 0), resolved_carried=resolved_carried+?, usd_micros=usd_micros+?, input_tokens=input_tokens+?,
+  output_tokens=output_tokens+?
+ WHERE load_id=? AND document_id=?`,
+					c.Facts, e.Released, c.ResolvedCarried, e.USDMicros, e.InputTokens, e.OutputTokens, loadID, e.DocumentID); err != nil {
+					return err
+				}
+			}
+			// What its settling wrote of the document's names joins what the
+			// row says of them.
+			if err := tx.mergeFoundryDocumentNames(ctx, loadID, e.DocumentID, e.Names); err != nil {
 				return err
 			}
 			verb, onDuplicate = "INSERT IGNORE", ""
 		}
 		if _, err := tx.db.ExecContext(ctx, verb+` INTO foundry_load_extractions
-  (load_id, document_id, ontology_id, workspace_id, job_id, status, duplicate_of, error_code, error_retryable, sections, entities,
-   mentions, facts, reviews, unresolved, rejected, usd_micros, input_tokens, output_tokens, artifact_key, attributes, attribute_reviews, prop_conflicts, created, identifiers_unverified, attributes_over_entries, resolved_user, resolved_adjudicated, resolved_identifier, resolved_name, resolved_alias, resolved_created, finished_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6))`+onDuplicate,
-			loadID, e.DocumentID, ontologyID, workspaceID, jobID, string(e.Status), e.DuplicateOf, code, retryable, c.Sections,
+  (load_id, document_id, ontology_id, workspace_id, job_id, status, duplicate_of, error_code, error_retryable, model_failure, sections, entities,
+   mentions, facts, reviews, unresolved, rejected, usd_micros, input_tokens, output_tokens, artifact_key, attributes, attribute_reviews, prop_conflicts, created, identifiers_unverified, attributes_over_entries, resolved_user, resolved_adjudicated, resolved_identifier, resolved_name, resolved_alias, resolved_created, resolved_carried, names, finished_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), NOW(6))`+onDuplicate,
+			loadID, e.DocumentID, ontologyID, workspaceID, jobID, string(e.Status), e.DuplicateOf, code, retryable, modelFailure, c.Sections,
 			c.Entities, c.Mentions, c.Facts, c.Reviews, c.Unresolved, c.Rejected, e.USDMicros, e.InputTokens, e.OutputTokens,
-			e.ArtifactKey, c.Attributes, c.AttributeReviews, c.PropConflicts, c.Created, c.IdentifiersUnverified, c.AttributesOverEntries, c.ResolvedUser, c.ResolvedAdjudicated, c.ResolvedIdentifier, c.ResolvedName, c.ResolvedAlias, c.ResolvedCreated,
+			e.ArtifactKey, c.Attributes, c.AttributeReviews, c.PropConflicts, c.Created, c.IdentifiersUnverified, c.AttributesOverEntries, c.ResolvedUser, c.ResolvedAdjudicated, c.ResolvedIdentifier, c.ResolvedName, c.ResolvedAlias, c.ResolvedCreated, c.ResolvedCarried, names,
 		); err != nil {
 			return fmt.Errorf("record foundry document extraction: %w", err)
+		}
+		if err := tx.recordFoundryReleaseOutcomes(ctx, loadID, e.DocumentID, e.Releases, keepExisting); err != nil {
+			return err
+		}
+		if err := tx.rewindFoundryFillCollectsBehind(ctx, loadID, e.DocumentID, reviewed); err != nil {
+			return err
+		}
+		// What the load holds of the document changed: its review cards are
+		// owed a rebuild.
+		if err := tx.oweFoundryReviewDocument(ctx, ontologyID, loadID, e.DocumentID); err != nil {
+			return err
+		}
+		if e.SettlesNames {
+			if err := tx.recordFoundryNameOutcomes(ctx, loadID, e.DocumentID, e.Names); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_load_jobs
 SET usd_micros=usd_micros+?, input_tokens=input_tokens+?, output_tokens=output_tokens+? WHERE id=?`,
@@ -274,7 +436,9 @@ ON DUPLICATE KEY UPDATE usd_micros=usd_micros+VALUES(usd_micros)`, utcMonth(time
 //     when it refreshes the current load and holds what that load held:
 //     of the sets with an allowance its budget stop left unfinished,
 //     outcome.HeldSets, every document that load recorded, deleted since
-//     or not, else it is deleted) or failed; a delete job's load becomes
+//     or not, else it is deleted) or failed; a load that becomes current
+//     gets the resolves saved since it was created (makeFoundryLoadCurrent);
+//     a delete job's load becomes
 //     deleted, its extraction rows removed, or delete_failed, never
 //     requeued by itself. Then:
 //   - a succeeded load or extract whose load is current, with uploads it has
@@ -288,6 +452,13 @@ ON DUPLICATE KEY UPDATE usd_micros=usd_micros+VALUES(usd_micros)`, utcMonth(time
 //     documents of its scope have joined it, while documents wait for it
 //     and the month has budget for work no one started (and is owed no
 //     more either way);
+//     failing that, a resend into the current load of the documents it owes
+//     one (queueFoundryResend), the approvals it hasn't read carried over
+//     first; a resend job that ended without succeeding ends what its load
+//     owed but the carried aliases it never read, and none follows it for
+//     those alone; the value decisions and withdrawals a
+//     resend that failed earlier left unsent are owed again by any job's
+//     end after it, as nothing else would send a withdrawal;
 //     failing that, a delete of the oldest load being deleted. A deleted
 //     ontology's job only queues the next delete, and with none left the
 //     ontology lets go of its database, unless a load whose delete failed
@@ -331,10 +502,23 @@ func (s *mysqlDB) FinishFoundryGraphJob(ctx context.Context, jobID, workerID str
 		if job.Kind == model.FoundryGraphJobDelete && outcome.Status == model.FoundryGraphJobBudgetExhausted {
 			return fmt.Errorf("foundry graph job %s deletes a load; it spends no budget", jobID)
 		}
+		// An Extract (its sweep, its value decisions) or an apply's diff may
+		// have changed reviews past the documents it recorded: the load's
+		// review cards are owed a full pass.
+		if outcome.ReindexReviews && job.Kind != model.FoundryGraphJobDelete {
+			if err := tx.requestFoundryReviewPass(ctx, o.ID, job.LoadID); err != nil {
+				return err
+			}
+		}
 		p := outcome.Progress
 		attempt := `error=NULLIF(?, ''), report=COALESCE(CAST(? AS JSON), report), chunks_done=?, documents_done=?,
-  documents_total=?, lease_owner=NULL, lease_until=NULL`
-		attemptArgs := []any{outcome.Error, nullJSON(outcome.Report), p.ChunksDone, p.DocumentsDone, p.DocumentsTotal}
+  documents_total=?, indexes_pending_since=?, lease_owner=NULL, lease_until=NULL`
+		var indexesPendingSince any
+		if outcome.IndexesPendingSince != nil {
+			indexesPendingSince = outcome.IndexesPendingSince.UTC()
+		}
+		attemptArgs := []any{outcome.Error, nullJSON(outcome.Report), p.ChunksDone, p.DocumentsDone, p.DocumentsTotal,
+			indexesPendingSince}
 		if outcome.RetryAt != nil {
 			finish = model.FoundryGraphJobRetried
 			// A retry resumes where the tables are.
@@ -351,11 +535,32 @@ func (s *mysqlDB) FinishFoundryGraphJob(ctx context.Context, jobID, workerID str
 				append(append([]any{outcome.RetryAt.UTC(), string(phase), givenBack}, attemptArgs...), jobID)...)
 			return err
 		}
-		if err := tx.endFoundryLoadWork(ctx, o, job, outcome.Status, outcome.IngestDone, outcome.HeldSets); err != nil {
+		// A value decision, or one taken back, or a withdraw, that an
+		// earlier resend failed to send the current load waits again from
+		// here, so what this job's end queues sends the load its list
+		// (carryFoundryValues) and the withdraw's document
+		// (carryFoundryReleases). Before this job's own end is recorded: a
+		// resend that failed just now marks them afresh, and so is never
+		// followed by another.
+		if o.CurrentLoadID != nil {
+			if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_load_decisions SET applied_reason=NULL
+WHERE load_id=? AND (kind='prop' AND applied_status IN ('pending', 'carried', 'removed') OR kind='withdraw' AND applied_status='pending')
+  AND applied_reason=?`,
+				*o.CurrentLoadID, model.FoundryReleaseJobFailed); err != nil {
+				return err
+			}
+		}
+		// What this attempt ended with, which the job's row read before it lacks.
+		if outcome.Error != "" {
+			job.Error = &outcome.Error
+		}
+		if err := tx.endFoundryLoadWork(ctx, o, job, outcome); err != nil {
 			return err
 		}
+		// A resend sends only what its load holds: uploads that came during
+		// it are the owed extract's, queued below.
 		if outcome.Status == model.FoundryGraphJobSucceeded && job.Kind != model.FoundryGraphJobDelete &&
-			o.CurrentLoadID != nil && *o.CurrentLoadID == job.LoadID {
+			job.Kind != model.FoundryGraphJobResend && o.CurrentLoadID != nil && *o.CurrentLoadID == job.LoadID {
 			unrecorded, err := tx.countUnrecordedFoundryDocuments(ctx, job.LoadID)
 			if err != nil {
 				return err
@@ -390,20 +595,30 @@ func (s *mysqlDB) FinishFoundryGraphJob(ctx context.Context, jobID, workerID str
 				return err
 			}
 		}
-		return tx.queueAfterFoundryGraphJob(ctx, o, outcome.Next)
+		// A resend that failed leaves its load owing only the aliases it
+		// never read (failFoundryResends): queued for them alone, a failure
+		// would follow itself.
+		unread := job.Kind != model.FoundryGraphJobResend || outcome.Status == model.FoundryGraphJobSucceeded ||
+			o.CurrentLoadID == nil || *o.CurrentLoadID != job.LoadID
+		return tx.queueAfterFoundryGraphJob(ctx, o, outcome.Next, unread)
 	})
 	return finish, err
 }
 
-// endFoundryLoadWork records on its load what an ended job did, and keeps o
-// in step. A load job's load leaves writing once, at its first end: a later
-// end of the same job, merged meanwhile, changes nothing; its People
-// enrichment step, if still preparing or queued, ends with it. held are the
-// sets with an allowance the job's budget stop left unfinished
-// (FoundryGraphJobOutcome.HeldSets). The caller holds the ontology's lock.
-func (s *mysqlDB) endFoundryLoadWork(ctx context.Context, o *model.FoundryOntology, job *model.FoundryGraphJob, status model.FoundryGraphJobStatus,
-	ingestDone bool, held []string) error {
+// endFoundryLoadWork records on its load what an ended job did, as outcome
+// says, and keeps o in step. A load job's load leaves writing once, at its
+// first end: a later end of the same job, merged meanwhile, changes nothing;
+// its People enrichment step, if still preparing or queued, ends with it.
+// The caller holds the ontology's lock.
+func (s *mysqlDB) endFoundryLoadWork(ctx context.Context, o *model.FoundryOntology, job *model.FoundryGraphJob,
+	outcome model.FoundryGraphJobOutcome) error {
+	// held are the sets with an allowance the job's budget stop left
+	// unfinished; modelUnread says the model, not a budget, left documents
+	// unread.
+	status, ingestDone, held, modelUnread := outcome.Status, outcome.IngestDone, outcome.HeldSets, outcome.ModelUnread
 	switch job.Kind {
+	case model.FoundryGraphJobExtract:
+		return s.completeFoundryLoad(ctx, job.LoadID, status)
 	case model.FoundryGraphJobApply:
 		// What the apply brought the load's tables up to is what it pinned.
 		if !ingestDone {
@@ -412,8 +627,10 @@ func (s *mysqlDB) endFoundryLoadWork(ctx context.Context, o *model.FoundryOntolo
 		if err := s.recordFoundryLoadSources(ctx, job.LoadID, job.Sources); err != nil {
 			return err
 		}
-		_, err := s.db.ExecContext(ctx, `UPDATE foundry_loads SET applied_at=NOW(6) WHERE id=?`, job.LoadID)
-		return err
+		if _, err := s.db.ExecContext(ctx, `UPDATE foundry_loads SET applied_at=NOW(6) WHERE id=?`, job.LoadID); err != nil {
+			return err
+		}
+		return s.completeFoundryLoad(ctx, job.LoadID, status)
 	case model.FoundryGraphJobLoad:
 		// No attempt comes back to a step its job left preparing or queued:
 		// it ends with the job (cancelled if consent was withdrawn), so the
@@ -452,7 +669,12 @@ SET status=IF(cancel_requested, 'cancelled', 'failed'), ended_at=NOW(6) WHERE lo
 		refresh := origin == string(model.FoundryLoadByRefresh)
 		// A refresh replaces only the load it refreshed.
 		refreshesCurrent := refresh && replaced != nil && refreshes.Valid && *replaced == refreshes.String
-		becomesCurrent := load == model.FoundryLoadReady || replaced == nil
+		// A load a person started that the model left documents unread of
+		// (modelUnread) is the version they asked for: it replaces the
+		// current load as a ready one would, and, current, has those
+		// documents read again on its own (QueueFoundryReread). One a spent
+		// budget stopped waits for a person, as before.
+		becomesCurrent := load == model.FoundryLoadReady || replaced == nil || load == model.FoundryLoadPartial && modelUnread && !refresh
 		if load == model.FoundryLoadPartial && refreshesCurrent {
 			// A partial refresh (one whose budget ran out) replaces the load it
 			// refreshed once it holds what that load held: it recorded every
@@ -500,16 +722,28 @@ SET status=IF(cancel_requested, 'cancelled', 'failed'), ended_at=NOW(6) WHERE lo
 			_, err := s.db.ExecContext(ctx, `UPDATE foundry_loads SET status='deleting' WHERE id=?`, job.LoadID)
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE foundry_ontologies SET current_load_id=? WHERE id=?`, job.LoadID, o.ID); err != nil {
+		was := o.CurrentLoadID
+		if err := s.makeFoundryLoadCurrent(ctx, o, job.LoadID); err != nil {
 			return err
 		}
-		o.CurrentLoadID = &job.LoadID
+		// A move in place the load it replaces made, or had under way, from
+		// this load's version follows it (a rebuild queued before the move).
+		if was != nil && *was != job.LoadID {
+			if err := s.carryFoundryHealFills(ctx, o.ID, *was, job.LoadID); err != nil {
+				return err
+			}
+		}
 		// A refresh that replaced a refresh deletes it now, so refreshes never crowd out a customer's loads.
 		if refresh && replaced != nil {
 			if _, err := s.db.ExecContext(ctx, `UPDATE foundry_loads SET status='deleting'
 WHERE id=? AND origin='refresh' AND status IN ('ready', 'partial')`, *replaced); err != nil {
 				return err
 			}
+		}
+	case model.FoundryGraphJobResend:
+		// One that didn't succeed leaves no approval waiting for it.
+		if status != model.FoundryGraphJobSucceeded {
+			return s.failFoundryResends(ctx, job, outcome.MoveSent)
 		}
 	case model.FoundryGraphJobDelete:
 		if status == model.FoundryGraphJobFailed {
@@ -520,25 +754,28 @@ WHERE id=? AND origin='refresh' AND status IN ('ready', 'partial')`, *replaced);
 			job.LoadID); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM foundry_load_decisions WHERE load_id=?`, job.LoadID); err != nil {
+		return s.dropFoundryLoadRows(ctx, job.LoadID)
+	}
+	return nil
+}
+
+// dropFoundryLoadRows removes what Foundry keeps of a deleted load beside
+// its row: the decisions, documents, sources, access mark, resends,
+// extractions and heal fills it was written with.
+func (s *mysqlDB) dropFoundryLoadRows(ctx context.Context, loadID string) error {
+	for _, table := range []string{"foundry_load_decisions", "foundry_load_documents", "foundry_load_sources", "foundry_load_access",
+		"foundry_load_resends", "foundry_load_extractions", "foundry_heal_fills"} {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE load_id=?`, loadID); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM foundry_load_documents WHERE load_id=?`, job.LoadID); err != nil {
-			return err
-		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM foundry_load_sources WHERE load_id=?`, job.LoadID); err != nil {
-			return err
-		}
-		_, err := s.db.ExecContext(ctx, `DELETE FROM foundry_load_extractions WHERE load_id=?`, job.LoadID)
-		return err
 	}
 	return nil
 }
 
 // queueAfterFoundryGraphJob queues what follows a job that ended, as
-// FinishFoundryGraphJob says. The caller holds the ontology's lock and no job
-// of it is live.
-func (s *mysqlDB) queueAfterFoundryGraphJob(ctx context.Context, o *model.FoundryOntology, next model.FoundryGraphNext) error {
+// FinishFoundryGraphJob says; unread is queueFoundryResend's. The caller
+// holds the ontology's lock and no job of it is live.
+func (s *mysqlDB) queueAfterFoundryGraphJob(ctx context.Context, o *model.FoundryOntology, next model.FoundryGraphNext, unread bool) error {
 	if o.DeletedAt != nil {
 		return s.queueNextFoundryDelete(ctx, o, next.DeleteID)
 	}
@@ -563,6 +800,11 @@ func (s *mysqlDB) queueAfterFoundryGraphJob(ctx context.Context, o *model.Foundr
 			return nil
 		}
 	}
+	// What the current load owes the engine again: approvals saved since it
+	// copied its decisions, those a job that just ended kept waiting included.
+	if queued, err := s.queueFoundryResend(ctx, o, &model.FoundryGraphJob{ID: next.ResendID}, 0, unread); err != nil || queued {
+		return err
+	}
 	return s.queueNextFoundryDelete(ctx, o, next.DeleteID)
 }
 
@@ -570,12 +812,12 @@ func scanFoundryGraphJob(scanner rowScanner) (*model.FoundryGraphJob, error) {
 	var job model.FoundryGraphJob
 	var kind, status, phase string
 	var clientToken, leaseOwner, errText, report, requestedBy, sources sql.NullString
-	var leaseUntil, startedAt, finishedAt sql.NullTime
+	var leaseUntil, startedAt, finishedAt, indexesPendingSince sql.NullTime
 	p, spend := &job.Progress, &job.Spend
 	if err := scanner.Scan(&job.ID, &job.WorkspaceID, &job.OntologyID, &job.VersionID, &job.LoadID, &kind, &status, &phase, &clientToken,
 		&leaseOwner, &leaseUntil, &job.Attempts, &job.NextAttemptAt, &errText, &report, &p.ChunksDone, &p.DocumentsDone,
 		&p.DocumentsTotal, &spend.USDMicros, &spend.InputTokens, &spend.OutputTokens, &requestedBy, &job.CreatedAt, &startedAt,
-		&finishedAt, &sources,
+		&finishedAt, &sources, &indexesPendingSince,
 	); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrNotFound
@@ -602,7 +844,8 @@ func scanFoundryGraphJob(scanner rowScanner) (*model.FoundryGraphJob, error) {
 	for _, f := range []struct {
 		src sql.NullTime
 		dst **time.Time
-	}{{leaseUntil, &job.LeaseUntil}, {startedAt, &job.StartedAt}, {finishedAt, &job.FinishedAt}} {
+	}{{leaseUntil, &job.LeaseUntil}, {startedAt, &job.StartedAt}, {finishedAt, &job.FinishedAt},
+		{indexesPendingSince, &job.IndexesPendingSince}} {
 		if f.src.Valid {
 			*f.dst = &f.src.Time
 		}

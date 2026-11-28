@@ -1,7 +1,7 @@
 import "./ask.css";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Gauge, SquarePen } from "lucide-react";
+import { SquarePen } from "lucide-react";
 import {
   ButtonLink,
   SkeletonText,
@@ -12,15 +12,14 @@ import {
 } from "../../kit";
 import { paths } from "../../paths";
 import { useWorkspace } from "../../ui";
-import { formatUsd } from "../documents/model";
 import { askOntologyId, askView, threadGroups, threadsOf } from "./ask-model";
 import { withLoad } from "./model";
-import { questionQueries } from "./queries";
+import { readAccess } from "../workspace/access-model";
+import { ontologyQueries, questionQueries } from "./queries";
 
 // Ask's threads, in the shell's sidebar under the sections (and, on a narrow
-// screen, as the Ask page itself until a thread is chosen): New thread, the
-// threads grouped by recency as chat apps list them, and the month's spend
-// on questions. The shell renders it
+// screen, as the Ask page itself until a thread is chosen): New thread and
+// the threads grouped by recency as chat apps list them. The shell renders it
 // outside the ontology's scope, so it reads the ontology from the path and
 // the threads from the questions list the page shares; its links keep the
 // page's `?load=`.
@@ -43,12 +42,20 @@ function Threads({
   ontologyId: string;
   onNavigate?: () => void;
 }) {
-  const { id: ws } = useWorkspace(),
+  // Someone who can't read the ontology (readAccess) has no threads of it to
+  // list. Through grants, the budget is the asker's own.
+  const me = useWorkspace(),
+    { id: ws } = me,
     [params] = useSearchParams(),
     now = useNow(60_000);
-  const list = useQuery(questionQueries.list(ws, o));
-  const threads = threadsOf(list.data?.questions || []),
-    budget = list.data?.budget;
+  const read = useQuery(ontologyQueries.ontology(ws, o)),
+    ontology = read.data?.ontology;
+  const unread = !!ontology && readAccess(me, ontology) === "none";
+  const list = useQuery({
+    ...questionQueries.list(ws, o),
+    enabled: !!ontology && !unread,
+  });
+  const threads = threadsOf(list.data?.questions || []);
   // What the page shows: on a narrow screen without a thread chosen, these
   // threads, and a new thread about an entity isn't New thread's page.
   const view = askView(
@@ -74,7 +81,20 @@ function Threads({
         </ButtonLink>
       </div>
       <nav className="ak-threads" aria-label="Threads">
-        {list.isPending ? (
+        {unread ? (
+          <p className="ak-threads-note">Not shared with you.</p>
+        ) : !ontology && read.isError ? (
+          <p className="ak-threads-note" role="alert">
+            Couldn’t read the threads: {read.error.message}{" "}
+            <button
+              type="button"
+              className="ak-retry"
+              onClick={() => void read.refetch()}
+            >
+              Retry
+            </button>
+          </p>
+        ) : list.isPending ? (
           <div className="ak-threads-note" aria-busy="true">
             <SkeletonText lines={3} />
           </div>
@@ -133,27 +153,6 @@ function Threads({
           ))
         )}
       </nav>
-      {budget && (
-        <details className="ak-budget" aria-label="Questions budget">
-          <summary>
-            <Gauge size={14} aria-hidden />
-            <span>
-              <strong>{formatUsd(budget.spentUsdMicros || 0)}</strong> of{" "}
-              {formatUsd(budget.monthlyUsdMicros || 0)} this month
-            </span>
-          </summary>
-          <p>
-            Spent on questions by the workspace this month
-            {Number(budget.reservedUsdMicros || 0) > 0 &&
-              `, and ${formatUsd(budget.reservedUsdMicros)} held for questions running`}
-            . A question spends at most{" "}
-            {formatUsd(budget.questionUsdMicros || 0)}, {budget.maxSteps ?? 20}{" "}
-            steps and {Math.round((budget.maxWallSecs ?? 240) / 60)} minutes;{" "}
-            {budget.concurrentLimit ?? 2} run at a time and{" "}
-            {budget.hourlyLimit ?? 30} an hour per workspace.
-          </p>
-        </details>
-      )}
     </div>
   );
 }

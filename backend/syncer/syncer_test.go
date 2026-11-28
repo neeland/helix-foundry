@@ -40,6 +40,81 @@ type memoryStore struct {
 	replaced []string
 	// failPrune fails the next prune, as an attempt that dies after writing its tables does.
 	failPrune bool
+	// breaks are the accounts broken, as connector@generation:reason;
+	// checked counts the tokens vended.
+	breaks  []string
+	checked int
+	// discarded are the cursors a sync of an older account generation
+	// wrote, which the store dropped.
+	discarded []string
+	// audiences are each connector's stored audiences, read at audiencesAt;
+	// problems the audience problems recorded, as "connector: problem", the
+	// latest of each at problemAt. failAudiences fails the next
+	// ReplaceSourceAudiences; onAudiences runs as one starts.
+	audiences     map[string]connector.Audiences
+	audiencesAt   map[string]time.Time
+	problems      []string
+	problemAt     map[string]time.Time
+	failAudiences error
+	onAudiences   func()
+}
+
+func (m *memoryStore) SourceAudienceRead(_ context.Context, workspaceID, connectorID string) (model.FoundrySourceAudienceRead, error) {
+	if c := m.connectors[connectorID]; c == nil || c.WorkspaceID != workspaceID {
+		return model.FoundrySourceAudienceRead{}, foundrystore.ErrNotFound
+	}
+	var out model.FoundrySourceAudienceRead
+	if at, ok := m.audiencesAt[connectorID]; ok {
+		out.ReadAt = &at
+	}
+	if at, ok := m.problemAt[connectorID]; ok {
+		out.ProblemAt = &at
+	}
+	return out, nil
+}
+
+func (m *memoryStore) ReplaceSourceAudiences(_ context.Context, workspaceID, connectorID string, readAt time.Time, a connector.Audiences) error {
+	if m.onAudiences != nil {
+		m.onAudiences()
+	}
+	if err := m.failAudiences; err != nil {
+		m.failAudiences = nil
+		return err
+	}
+	if c := m.connectors[connectorID]; c == nil || c.WorkspaceID != workspaceID {
+		return foundrystore.ErrNotFound
+	}
+	if m.audiences == nil {
+		m.audiences, m.audiencesAt = map[string]connector.Audiences{}, map[string]time.Time{}
+	}
+	m.audiences[connectorID], m.audiencesAt[connectorID] = a, readAt
+	return nil
+}
+
+func (m *memoryStore) RecordSourceAudienceProblem(_ context.Context, workspaceID, connectorID string, at time.Time, problem string) error {
+	if c := m.connectors[connectorID]; c == nil || c.WorkspaceID != workspaceID {
+		return foundrystore.ErrNotFound
+	}
+	if m.problemAt == nil {
+		m.problemAt = map[string]time.Time{}
+	}
+	m.problems, m.problemAt[connectorID] = append(m.problems, connectorID+": "+problem), at
+	return nil
+}
+
+func (m *memoryStore) BreakConnectorAccount(_ context.Context, _, connectorID string, generation int, reason string) (bool, error) {
+	c := m.connectors[connectorID]
+	if c == nil || c.Account == nil || c.Account.Generation != generation || c.Account.Broken != nil {
+		return false, nil
+	}
+	c.Account.Broken = &reason
+	m.breaks = append(m.breaks, fmt.Sprintf("%s@%d:%s", connectorID, generation, reason))
+	return true, nil
+}
+
+func (m *memoryStore) MarkConnectorAccountChecked(context.Context, string, string) error {
+	m.checked++
+	return nil
 }
 
 func (m *memoryStore) WorkspaceDeleting(_ context.Context, id string) (bool, error) {
@@ -142,11 +217,16 @@ func (m *memoryStore) PruneConnectorTables(_ context.Context, _, _ string, keep 
 	return removed, nil
 }
 
-func (m *memoryStore) UpdateConnectorCursor(_ context.Context, connectorID string, cursor json.RawMessage, _, workerID string) error {
+func (m *memoryStore) UpdateConnectorCursor(_ context.Context, connectorID string, generation int, cursor json.RawMessage, _, workerID string) error {
 	if workerID != m.leaseOwner {
 		return foundrystore.ErrNotFound
 	}
-	m.connectors[connectorID].ChangeCursor = cursor
+	c := m.connectors[connectorID]
+	if current := AccountGeneration(c); *current != generation {
+		m.discarded = append(m.discarded, string(cursor))
+		return nil
+	}
+	c.ChangeCursor = cursor
 	return nil
 }
 
@@ -262,7 +342,7 @@ func newFixture(t *testing.T, stripeURL, kind string, settings string, p planRea
 		syncer: &Syncer{
 			DB: store, Catalog: connector.NewCatalog(endpoints, connector.Guard{AllowPrivate: true}, connector.S3Options{}, connector.EventsOptions{}), Keys: keys,
 			Plans: p, PlanCatalog: catalog(t), Snapshots: snapshots, MaxRows: 100, MaxBytes: 1 << 20, TempDir: t.TempDir(),
-			Documents: documents, MaxDocumentBytes: 1 << 10, MaxPerStream: 1000, PurgeGrace: time.Hour,
+			Documents: documents, MaxDocumentBytes: 1 << 10, MaxPDFBytes: 1 << 10, MaxPerStream: 1000, PurgeGrace: time.Hour,
 			MonthBudget: func(time.Time) model.FoundryGraphBudget {
 				return model.FoundryGraphBudget{CapMicros: 50e6, ReserveMicros: 10e6}
 			},
@@ -813,19 +893,20 @@ func (k *changeKind) Release(_ context.Context, src connector.Source, cursor jso
 
 func (k *changeKind) Name() string { return "fake" }
 
-// refreshes records the graph refreshes a sync owes, and the spacing each
-// asked for; fail refuses them.
+// refreshes records the graph refreshes a sync owes, the sync that owed
+// each and the spacing each asked for; fail refuses them.
 type refreshes struct {
 	tables [][]string
+	syncs  []string
 	every  []time.Duration
 	fail   error
 }
 
-func (r *refreshes) OweFoundryRefreshes(_ context.Context, _, _ string, tables []string, refreshEvery time.Duration) error {
+func (r *refreshes) OweFoundryRefreshes(_ context.Context, _, _, syncID string, tables []string, refreshEvery time.Duration) error {
 	if r.fail != nil {
 		return r.fail
 	}
-	r.tables, r.every = append(r.tables, tables), append(r.every, refreshEvery)
+	r.tables, r.syncs, r.every = append(r.tables, tables), append(r.syncs, syncID), append(r.every, refreshEvery)
 	return nil
 }
 
@@ -1243,6 +1324,9 @@ func TestSyncerChanges(t *testing.T) {
 		}
 		if len(owed.tables) != 1 || !slices.Equal(owed.tables[0], []string{"orders"}) {
 			t.Fatalf("owed = %v", owed.tables)
+		}
+		if !slices.Equal(owed.syncs, []string{"sync-1"}) {
+			t.Fatalf("owed by %v, want the sync that changed them, whose cause the refresh takes", owed.syncs)
 		}
 	})
 	// The retry keeps the table the first attempt wrote, so only that

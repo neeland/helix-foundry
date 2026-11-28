@@ -6,6 +6,7 @@ import {
   CircleCheck,
   CircleGauge,
   DatabaseZap,
+  FolderOpen,
   GitCompareArrows,
   LoaderCircle,
   MoreHorizontal,
@@ -16,6 +17,7 @@ import {
   UserSearch,
 } from "lucide-react";
 import type {
+  Connector,
   FoundryLoad,
   GraphJob,
   OntologyVersion,
@@ -37,6 +39,7 @@ import {
   Panel,
   SkeletonText,
   StatusBadge,
+  connectorLabel,
   formatDate,
   formatNumber,
   formatRelative,
@@ -44,11 +47,14 @@ import {
   useNow,
 } from "../../kit";
 import { paths } from "../../paths";
-import { RefreshFailed, useWorkspace } from "../../ui";
+import { RefreshFailed, canManage, useWorkspace } from "../../ui";
 import {
   documentQueries,
   documentSetQueries,
 } from "../documents/documents-api";
+import { connectorsQuery } from "../data/data-api";
+import { lastSyncedAt } from "../data/model";
+import { needsSignIn } from "../data/sign-ins";
 import { andList, formatBytes, formatUsd, liveRead } from "../documents/model";
 import { loadCountsQuery } from "../explore/load-counts";
 import { rulesOf } from "../explore/graph-read";
@@ -59,6 +65,7 @@ import {
   enrichmentLoadText,
   enrichmentQuery,
 } from "../workspace/enrichment-api";
+import { AskStart } from "./ask-start";
 import { versionFormat } from "./format";
 import {
   LOAD_LIMITS,
@@ -74,7 +81,11 @@ import {
   loadRefusal,
   loadRetry,
   loadDocumentPlan,
+  loadDocumentTotals,
+  loadUnreadText,
+  loadDocumentsOutcome,
   loadDocumentsText,
+  loadSetsLine,
   loadSources,
   ruleEvaluationRefusal,
   scopeNames,
@@ -87,7 +98,8 @@ import {
   withLoad,
 } from "./model";
 import { DataFeed, type FeedItem } from "./ontology-scene";
-import { Callout, canManage } from "./parts";
+import { ProgressBar, useLoadJobProgress } from "./job-progress";
+import { Callout } from "./parts";
 import {
   createLoad,
   deleteLoad,
@@ -98,6 +110,7 @@ import {
 } from "./queries";
 import { ontologyName, useOntology } from "./scope";
 import { useSources, type SourceInfo } from "./sources";
+import { useAccessCheck } from "../workspace/access-guard";
 
 // Loading an ontology's database: Load on the current version (an agent
 // draft whose status is done), behind a dialog that says what it reads and
@@ -153,6 +166,20 @@ function tablesText(tables: { sourceId: string; info?: SourceInfo }[]) {
 }
 
 /**
+ * What a load reads of connectors whose account needs signing in again:
+ * their tables as their last syncs left them.
+ */
+function frozenText(frozen: Connector[]) {
+  if (!frozen.length) return "";
+  if (frozen.length === 1) {
+    const c = frozen[0]!,
+      at = lastSyncedAt(c);
+    return `${c.name || connectorLabel(c.kind)} needs signing in again: its data is frozen as of its last sync${at ? `, ${formatRelative(at)}` : ""}.`;
+  }
+  return `${andList(frozen.map((c) => c.name || connectorLabel(c.kind)))} need signing in again: their data is frozen as of their last syncs.`;
+}
+
+/**
  * Load in a page header or callout: for owners and admins, on the current
  * version when it is an agent draft whose status is done. Opens the dialog,
  * at once when `opened`.
@@ -180,8 +207,19 @@ export function LoadButton({
     documents = useQuery(documentQueries.workspace(id)),
     read = useQuery(documentQueries.list(id, o)),
     sets = useQuery(documentSetQueries.list(id)),
-    settings = useQuery(enrichmentQuery(id));
+    settings = useQuery(enrichmentQuery(id)),
+    connectors = useQuery(connectorsQuery(id));
   const { bundle, tables, ids, files } = useLoadPlan(version);
+  // Who would stop reading through source grants, asked before it loads.
+  const access = useAccessCheck();
+  // The connectors whose tables it reads that are frozen.
+  const frozen = (connectors.data?.connectors || []).filter(
+    (c) =>
+      needsSignIn(c) &&
+      tables.some(
+        (t) => t.info?.source === "connector" && t.info.connectorId === c.id,
+      ),
+  );
   const [open, setOpen] = useState(opened),
     [pending, setPending] = useState(false),
     [error, setError] = useState(""),
@@ -201,9 +239,11 @@ export function LoadButton({
       documents.data || [],
       scope,
       bundle.routes.ok ? bundle.routes.value : [],
+      // A document the current load failed to read was not read: reading it
+      // again is paid for.
       new Set(
         (read.data?.documents || [])
-          .filter((d) => d.extraction)
+          .filter((d) => d.extraction && d.extraction.status !== "failed")
           .map((d) => d.id),
       ),
       ids,
@@ -215,7 +255,10 @@ export function LoadButton({
           id: s.id,
           documents: s.documents || 0,
           read: (read.data?.documents || []).filter(
-            (d) => d.extraction && d.setId === s.id,
+            (d) =>
+              d.extraction &&
+              d.extraction.status !== "failed" &&
+              d.setId === s.id,
           ).length,
         })),
     );
@@ -232,6 +275,12 @@ export function LoadButton({
   const start = async () => {
     setPending(true);
     setError("");
+    if (
+      !(await access.check({
+        loadVersion: { ontologyId: o, versionId: version.id },
+      }))
+    )
+      return setPending(false);
     try {
       const { load } = await createLoad(id, o, {
         versionId: version.id,
@@ -303,6 +352,7 @@ export function LoadButton({
                 {tables.length
                   ? tablesText(tables)
                   : "None: this version maps no tables."}
+                {frozen.length > 0 && ` ${frozenText(frozen)}`}
               </span>
             </li>
             <li>
@@ -372,6 +422,7 @@ export function LoadButton({
           )}
         </Dialog>
       )}
+      {access.dialog}
     </>
   );
 }
@@ -383,7 +434,8 @@ export function LiveLoad() {
     qc = useQueryClient();
   const loads = useQuery(ontologyQueries.loads(id, o));
   const live = liveRead(loads.data?.loads);
-  const now = useNow();
+  const now = useNow(),
+    progress = useLoadJobProgress(live?.job);
   // When it ends, the ontology, its documents and the database's reads change.
   const seen = useRef("");
   useEffect(() => {
@@ -395,8 +447,9 @@ export function LiveLoad() {
   }, [live?.job.id, live?.job.status]);
   if (!live) return null;
   const { job } = live;
-  const p = job.progress || {},
-    starting = loadRetry(job, ontology.createdAt, now)?.kind === "starting";
+  const retry = loadRetry(job, ontology.createdAt, now)?.kind,
+    starting = retry === "starting",
+    indexing = retry === "indexing";
   // Parked while its people are looked up: the tables load next.
   if (lookingUp(job, live.load.enrichment))
     return (
@@ -412,6 +465,12 @@ export function LiveLoad() {
         }
       />
     );
+  const work =
+    job.kind === "extract"
+      ? "The reading"
+      : job.kind === "resend"
+        ? "Applying the decisions"
+        : "The load";
   return (
     <Callout
       icon={LoaderCircle}
@@ -420,28 +479,49 @@ export function LiveLoad() {
         starting
           ? job.kind === "extract"
             ? "New documents are waiting for the new database"
-            : "A load is waiting for the new database"
-          : job.status === "queued"
+            : job.kind === "resend"
+              ? "Decisions are waiting for the new database"
+              : "A load is waiting for the new database"
+          : indexing
             ? job.kind === "extract"
-              ? "New documents are queued for reading"
-              : "A load is queued"
-            : job.kind === "extract"
-              ? `Reading new documents into ${loadVersion(live.load)}`
-              : `Loading the database: ${phaseLabel(job).toLowerCase()}`
+              ? "New documents are waiting for the database’s indexes"
+              : job.kind === "resend"
+                ? "Decisions are waiting for the database’s indexes"
+                : "A load is waiting for the database’s indexes"
+            : job.status === "queued"
+              ? job.kind === "extract"
+                ? "New documents are queued for reading"
+                : job.kind === "resend"
+                  ? "Decisions are queued for this load"
+                  : "A load is queued"
+              : job.kind === "extract"
+                ? `Reading new documents into ${loadVersion(live.load)}`
+                : job.kind === "resend"
+                  ? `Applying decisions to ${loadVersion(live.load)}`
+                  : `Loading the database: ${phaseLabel(job).toLowerCase()}`
       }
       text={
         starting
-          ? `The database is still starting. The ${job.kind === "extract" ? "reading" : "load"} tries again by itself once it takes writes.`
-          : p.documentsTotal
-            ? `${p.documentsDone || 0} of ${plural(p.documentsTotal, "document")} read so far.`
-            : "What it writes shows in the Explorer as it goes."
+          ? `Your new database is starting. ${work} tries again automatically once it’s ready.`
+          : indexing
+            ? `Helix builds the database’s indexes before it writes. ${work} carries on by itself once they’re ready.`
+            : job.kind === "resend"
+              ? "Approved claims are written from their documents’ saved readings, and chosen values are sent, at no model cost."
+              : "What it writes shows in the Explorer as it goes."
       }
       action={
         <ButtonLink size="sm" to={paths.load(o, live.load.id)}>
           View progress
         </ButtonLink>
       }
-    />
+    >
+      {progress && !starting && !indexing && (
+        <ProgressBar
+          progress={progress}
+          label={`Progress of ${ontologyName(ontology)}’s load`}
+        />
+      )}
+    </Callout>
   );
 }
 
@@ -538,7 +618,7 @@ function CountCell({
     return (
       <span
         className="on-muted"
-        title="The new database is still starting; this reads it again by itself."
+        title="Your new database is starting. The page updates automatically."
       >
         …
       </span>
@@ -558,7 +638,8 @@ function CountCell({
 
 /**
  * A load's jobs in a line: the newest, with its progress or result (or that
- * it waits for its new database to start: loadRetry) and what it spent.
+ * it waits for its new database to start, or for the database's indexes:
+ * loadRetry) and what it spent.
  */
 function jobsText(
   l: FoundryLoad,
@@ -571,14 +652,17 @@ function jobsText(
   if (!shown) return "—";
   const p = shown.progress || {};
   const total = jobTotals(l);
+  const retry = loadRetry(shown, ontologyCreatedAt, now)?.kind;
   const step =
-    loadRetry(shown, ontologyCreatedAt, now)?.kind === "starting"
+    retry === "starting"
       ? `${kindLabel(shown)}: database starting`
-      : lookingUp(shown, l.enrichment)
-        ? `${kindLabel(shown)}: looking up people`
-        : isLiveJob(shown)
-          ? `${kindLabel(shown)}: ${phaseLabel(shown).toLowerCase()}${p.documentsTotal ? ` ${p.documentsDone || 0}/${p.documentsTotal}` : ""}`
-          : `${kindLabel(shown)}: ${jobBadge(shown).label.toLowerCase()}`;
+      : retry === "indexing"
+        ? `${kindLabel(shown)}: building indexes`
+        : lookingUp(shown, l.enrichment)
+          ? `${kindLabel(shown)}: looking up people`
+          : isLiveJob(shown)
+            ? `${kindLabel(shown)}: ${phaseLabel(shown).toLowerCase()}${p.documentsTotal ? ` ${p.documentsDone || 0}/${p.documentsTotal}` : ""}`
+            : `${kindLabel(shown)}: ${jobBadge(shown).label.toLowerCase()}`;
   return `${step} · ${plural(total.count, "job")} · ${formatUsd(total.usdMicros)}`;
 }
 
@@ -615,6 +699,7 @@ export function LoadsSection() {
     [error, setError] = useState("");
   const currentLoad = rows.find((l) => l.current);
   const manage = canManage(role);
+  const access = useAccessCheck();
   const act = async (
     l: FoundryLoad,
     run: () => Promise<unknown>,
@@ -649,6 +734,7 @@ export function LoadsSection() {
         description={`Each one writes your tables, as a schema version maps them, then your documents, into ${ontology.databaseName || "the ontology’s database"}, beside the others. Reads go to the current one. Foundry keeps the last ${RETAINED}: the current one and the newest others; older ones are deleted from the database in the background.`}
       >
         {loads.data && <RefreshFailed query={loads} />}
+        {access.dialog}
         {failed ? (
           <EmptyState
             icon={DatabaseZap}
@@ -840,11 +926,21 @@ export function LoadsSection() {
                                 icon={CircleCheck}
                                 disabled={busy === l.id}
                                 onSelect={() =>
-                                  void act(
-                                    l,
-                                    () => setCurrentLoad(id, o, l.id),
-                                    `${loadVersion(l)} is the current load`,
-                                  )
+                                  void access
+                                    .check({
+                                      loadVersion: {
+                                        ontologyId: o,
+                                        versionId: l.versionId || "",
+                                      },
+                                    })
+                                    .then((go) => {
+                                      if (!go) return;
+                                      void act(
+                                        l,
+                                        () => setCurrentLoad(id, o, l.id),
+                                        `${loadVersion(l)} is the current load`,
+                                      );
+                                    })
                                 }
                               >
                                 Set current
@@ -919,14 +1015,24 @@ export function LoadPage({ loadId }: { loadId: string }) {
   const { id, role, notify } = useWorkspace(),
     { id: o, ontology } = useOntology(),
     qc = useQueryClient();
-  const [stopping, setStopping] = useState(false);
+  const [stopping, setStopping] = useState(false),
+    // A question asked from the page's suggestions, answered on it.
+    [asked, setAsked] = useState<string | null>(null);
   const query = useQuery(ontologyQueries.load(id, o, loadId));
   const l = query.data?.load;
   // The job the page shows: the live one, else the newest that wrote or read.
   const j =
     l?.jobs?.find(isLiveJob) || l?.jobs?.find((x) => x.kind !== "delete");
   const documents = useQuery(documentQueries.list(id, o));
-  const now = useNow(tick(isLiveJob(j)));
+  // The sets' names, for those the load's version doesn't read: read only
+  // when it has such documents. A grantee's load counts none, and a grantee
+  // may not list the sets.
+  const sets = useQuery({
+    ...documentSetQueries.list(id),
+    enabled: !!l?.documentSets?.some((s) => (s.notRead || 0) > 0),
+  });
+  const now = useNow(tick(isLiveJob(j))),
+    progress = useLoadJobProgress(isLiveJob(j) ? j : undefined);
   const version = useQuery({
     ...ontologyQueries.version(id, o, l?.versionId || ""),
     enabled: !!l?.versionId,
@@ -1019,18 +1125,31 @@ export function LoadPage({ loadId }: { loadId: string }) {
   const uploaded = (documents.data?.documents || []).filter(
     (d) => d.status === "uploaded",
   );
+  // What the load made of every document it holds, as the WFE counted it: a
+  // job's progress counts a document it only stored as done.
+  const totals = loadDocumentTotals(l);
   const docItems: FeedItem[] = uploaded.map((d) => ({
     id: d.id,
     name: d.name || d.id,
     source: "upload",
     group: "Documents",
     // A document's extraction is the current load's; another load's
-    // documents are as far as its job got.
-    status: (l.current ? !!d.extraction : j.status === "succeeded")
-      ? "ready"
-      : j.status === "running" && j.phase === "documents"
-        ? "loading"
-        : "pending",
+    // documents are as far as its job got. While a job reads documents,
+    // those it hasn't recorded are loading. Once no job is live, one the
+    // model failed was not read; of another load, whose documents' rows the
+    // page doesn't have, every one is unread only when it read none.
+    status:
+      l.current && d.extraction && d.extraction.status !== "failed"
+        ? "ready"
+        : !l.current && j.status === "succeeded"
+          ? "ready"
+          : j.status === "running" && j.phase === "documents"
+            ? "loading"
+            : isLiveJob(j)
+              ? "pending"
+              : l.current || totals?.read === 0
+                ? "unread"
+                : "ended",
   }));
   const reviews = uploaded.reduce(
     (n, d) => n + (d.extraction?.reviews || 0),
@@ -1042,6 +1161,7 @@ export function LoadPage({ loadId }: { loadId: string }) {
   );
   const retry = loadRetry(j, ontology.createdAt, now);
   const loadBadgeShown = loadBadge(l);
+  const unread = loadUnreadText(l, now);
   return (
     <Page>
       <PageHeader
@@ -1086,6 +1206,18 @@ export function LoadPage({ loadId }: { loadId: string }) {
         }
       />
       <div className="on-stack">
+        {l.current &&
+          (l.status === "ready" || l.status === "partial") &&
+          !isLiveJob(j) && (
+            <Panel title="Ask about your data">
+              <AskStart
+                load={l}
+                where="load"
+                asked={asked}
+                onAsked={setAsked}
+              />
+            </Panel>
+          )}
         {looking && (
           <Callout
             icon={UserSearch}
@@ -1124,8 +1256,16 @@ export function LoadPage({ loadId }: { loadId: string }) {
           <Callout
             icon={LoaderCircle}
             live
-            title="The new database is still starting"
-            text={`${ontology.databaseName || "The database"} doesn’t take writes yet, which can last a few minutes after it’s created. The load tries again by itself once it does.`}
+            title="Your new database is starting"
+            text={`Starting ${ontology.databaseName ? `the ${ontology.databaseName} database` : "the database"} may take a few minutes. The load tries again automatically once it’s ready.`}
+          />
+        )}
+        {retry?.kind === "indexing" && (
+          <Callout
+            icon={LoaderCircle}
+            live
+            title="Building the database’s indexes"
+            text="Helix builds the database’s indexes before it writes. The load carries on by itself once they’re ready."
           />
         )}
         {retry?.kind === "failed" && (
@@ -1155,7 +1295,7 @@ export function LoadPage({ loadId }: { loadId: string }) {
               )
             }
             action={
-              changed &&
+              (changed || (l.unread?.documents ?? 0) > 0) &&
               version.data?.version?.isCurrent && (
                 <LoadButton
                   version={version.data.version}
@@ -1166,7 +1306,24 @@ export function LoadPage({ loadId }: { loadId: string }) {
             }
           />
         )}
-        {j.status === "budget_exhausted" && (
+        {unread && (
+          <Callout
+            icon={TriangleAlert}
+            title={loadBadge(l).label}
+            text={unread}
+            action={
+              l.current && (
+                <ButtonLink
+                  size="sm"
+                  to={paths.ontologyConnections(o, "failed")}
+                >
+                  See what wasn’t read
+                </ButtonLink>
+              )
+            }
+          />
+        )}
+        {j.status === "budget_exhausted" && !unread && (
           <Callout
             icon={CircleGauge}
             tone="muted"
@@ -1174,7 +1331,7 @@ export function LoadPage({ loadId }: { loadId: string }) {
             text={budgetStopText(j)}
           />
         )}
-        {j.status === "succeeded" && (
+        {j.status === "succeeded" && !unread && (
           <Callout
             icon={CircleCheck}
             tone="muted"
@@ -1182,11 +1339,44 @@ export function LoadPage({ loadId }: { loadId: string }) {
             text={`${extract ? "" : `${plural(p.chunksDone || 0, "chunk")} of table rows and `}${plural(p.documentsDone || 0, "document")} written into ${ontology.databaseName || "the database"}${reviews ? `; ${plural(reviews, "item")} from your documents ${reviews === 1 ? "needs" : "need"} review` : ""}.`}
             action={
               reviews > 0 && (
-                <ButtonLink size="sm" to={paths.documents(o, "review")}>
+                <ButtonLink
+                  size="sm"
+                  to={paths.ontologyConnections(o, "review")}
+                >
                   Review documents
                 </ButtonLink>
               )
             }
+          />
+        )}
+        {totals && (
+          <Callout
+            icon={FolderOpen}
+            tone={totals.notRead ? undefined : "muted"}
+            title={loadSetsLine(totals)}
+            text={loadDocumentsOutcome(
+              totals,
+              // Unnamed until the sets are read: an unknown id reads as deleted.
+              sets.data ? scopeNames(totals.unreadSetIds, sets.data) : [],
+            )}
+            action={
+              totals.notRead > 0 &&
+              l.current && (
+                <ButtonLink
+                  size="sm"
+                  to={paths.ontologyConnections(o, "out_of_scope")}
+                >
+                  See what wasn’t read
+                </ButtonLink>
+              )
+            }
+          />
+        )}
+        {progress && !looking && (
+          <ProgressBar
+            className="on-progress--page"
+            progress={progress}
+            label={`Progress of ${loadVersion(l)}`}
           />
         )}
         <DataFeed
@@ -1214,17 +1404,52 @@ export function LoadPage({ loadId }: { loadId: string }) {
               { label: "Took", value: jobDuration(j, now) },
               { label: "Chunks loaded", value: String(p.chunksDone || 0) },
               {
-                label: "Documents read",
+                // What this job got through: a document it only stored
+                // counts, so "read" is the load's own count below.
+                label: "Documents done",
                 // What the ontology reads, and how its current load holds each.
                 value: (
                   <Link
-                    to={paths.documents(o)}
+                    to={paths.ontologyConnections(o)}
                     title="The ontology’s documents"
                   >
                     {`${p.documentsDone || 0}${p.documentsTotal ? ` of ${p.documentsTotal}` : ""}`}
                   </Link>
                 ),
               },
+              ...(totals
+                ? [
+                    {
+                      label: "Documents read for facts",
+                      value: `${formatNumber(totals.read)} of ${formatNumber(totals.documents)}`,
+                    },
+                    {
+                      label: "Not read by this version",
+                      value: formatNumber(totals.notRead),
+                    },
+                    {
+                      // Once for each document that states the fact.
+                      label: "Fact writes from documents",
+                      value: formatNumber(totals.facts),
+                    },
+                    {
+                      // Property values written as evidence, once for
+                      // each document that states the value.
+                      label: "Values written from documents",
+                      value: formatNumber(totals.attributes),
+                    },
+                    {
+                      // As the load wrote each document, settled since or not.
+                      label: "Reviews left by documents",
+                      value: formatNumber(totals.reviews),
+                    },
+                    {
+                      // Nearly all of them are among the reviews.
+                      label: "Names matched to no one record",
+                      value: formatNumber(totals.unresolved),
+                    },
+                  ]
+                : []),
               {
                 label: "Spent reading documents",
                 value: formatUsd(j.usdMicros),
@@ -1285,7 +1510,7 @@ export function LoadPage({ loadId }: { loadId: string }) {
               },
               {
                 key: "documents",
-                label: "Documents read",
+                label: "Documents done",
                 width: 130,
                 type: "integer",
                 sortValue: (x) => x.progress?.documentsDone || 0,
@@ -1304,13 +1529,21 @@ export function LoadPage({ loadId }: { loadId: string }) {
                 label: "Result",
                 width: 220,
                 sortable: false,
-                render: (x) =>
-                  loadRetry(x, ontology.createdAt, now)?.kind === "starting" ? (
+                render: (x) => {
+                  const waits = loadRetry(x, ontology.createdAt, now)?.kind;
+                  return waits === "starting" ? (
                     <span
                       className="on-muted on-cell-text"
-                      title="The new database is still starting; the load tries again by itself once it takes writes."
+                      title="Your new database is starting. The load tries again automatically once it’s ready."
                     >
                       Database starting
+                    </span>
+                  ) : waits === "indexing" ? (
+                    <span
+                      className="on-muted on-cell-text"
+                      title="Helix builds the database’s indexes before it writes. The load carries on by itself once they’re ready."
+                    >
+                      Building indexes
                     </span>
                   ) : x.error ? (
                     <span
@@ -1321,7 +1554,8 @@ export function LoadPage({ loadId }: { loadId: string }) {
                     </span>
                   ) : (
                     <span className="on-muted">—</span>
-                  ),
+                  );
+                },
               },
             ]}
           />

@@ -1,30 +1,47 @@
 import type { EntityRef } from "../../../shared/foundry-read";
 import type { FoundryOntology } from "../../../shared/wfe";
 import {
+  ReadFailed,
   queriesPaused,
-  type DatabaseQueryFailure,
   type DatabaseQueryTarget,
   type DynamicQueryRequest,
   type QueryExecutor,
 } from "./database-query";
-import { scopeKey, type Scope } from "./load-scope";
+import type { Scope } from "./load-scope";
 import {
   documentFactsRequest,
+  documentQuotesRequest,
   documentRequest,
   entityRequest,
   factEvidenceRequest,
+  nameLinksRequest,
+  parseQuoteFacts,
+  quoteFactsRequest,
+  reviewsAtRequest,
+  reviewsByKeyRequest,
   parseDocument,
   parseDocumentFacts,
+  parseDocumentQuotes,
+  parseLoadReviews,
   parseEntity,
   parseFactEvidence,
+  parseNameLinks,
+  type FactQuote,
   type DocumentGraph,
   type EntityGraph,
   type EntityIdentity,
   type EntityRow,
+  type Evidence,
   type Fact,
 } from "./model";
 import { NO_NAMING, namingKeys, readable, type Naming } from "./naming";
 import { entityNamesRequest, parseEntityNames, refKey } from "./rule-breaks";
+import {
+  entityPlan,
+  factEvidencePlan,
+  namesPlan,
+  runPlan,
+} from "./typed-reads";
 
 // The reads of ./model.ts as TanStack Query options, run against an
 // ontology's database (its tenant) with the user's session, through the
@@ -34,11 +51,18 @@ import { entityNamesRequest, parseEntityNames, refKey } from "./rule-breaks";
 // transport's description. Entities come back named by the load's version
 // (./naming.ts), whose id is in the key.
 
-export class ReadFailed extends Error {
-  constructor(readonly failure: DatabaseQueryFailure) {
-    super(failure.message);
-  }
-}
+/**
+ * How a page reads a load (chosen once, by ./graph-reader.ts): the
+ * ontology's database with the user's session, through its limiter, or the
+ * WFE's typed reads of the one load the user's source grants cover
+ * (./typed-reads.ts), which the same queries parse into the same shapes.
+ */
+export type GraphReader =
+  | { kind: "database"; read: QueryExecutor }
+  // `createdAt`: the ontology's, so a database still starting says so.
+  | { kind: "grants"; createdAt?: string | null };
+
+export { ReadFailed };
 
 /** The database an ontology reads: its tenant, starting from its creation. */
 export const ontologyDatabase = (
@@ -122,7 +146,7 @@ export const readQueries = {
       "ontology",
       o,
       "read",
-      scopeKey(scope),
+      scope.id,
       "document",
       documentId,
       naming.version,
@@ -162,17 +186,21 @@ export const readQueries = {
     doc: DocumentGraph | undefined,
     naming: Naming = NO_NAMING,
   ) => ({
-    // The facts' ends are the document's entities, named with it.
+    // The facts' ends are the document's entities, named with it. Keyed by
+    // the facts its quotes name too: an approval written in place adds one,
+    // and on a link that holds one value replaces another (contract
+    // 4.14.0), so a read made with the page's earlier quotes reads again.
     queryKey: [
       ws,
       "ontology",
       o,
       "read",
-      scopeKey(scope),
+      scope.id,
       "document",
       documentId,
       naming.version,
       "facts",
+      [...new Set(doc?.evidence.map((e) => e.factKey))].sort().join(","),
     ],
     enabled: !!doc?.evidence.length,
     queryFn: async ({ signal }: { signal?: AbortSignal }) => {
@@ -187,7 +215,7 @@ export const readQueries = {
   entity: (
     ws: string,
     o: string,
-    read: QueryExecutor,
+    reader: GraphReader,
     scope: Scope,
     identity: EntityIdentity,
     naming: Naming = NO_NAMING,
@@ -197,19 +225,26 @@ export const readQueries = {
       "ontology",
       o,
       "read",
-      scopeKey(scope),
+      scope.id,
       "entity",
       identity,
       naming.version,
+      reader.kind,
     ],
     queryFn: async ({ signal }: { signal?: AbortSignal }) => {
-      const page: EntityGraph = parseEntity(
-        await runRead(
-          read,
-          entityRequest(scope, identity, namingKeys(naming)),
-          signal,
-        ),
-      );
+      const page: EntityGraph =
+        reader.kind === "grants"
+          ? await runPlan(ws, o, scope.id, entityPlan(identity, naming), {
+              signal,
+              createdAt: reader.createdAt,
+            })
+          : parseEntity(
+              await runRead(
+                reader.read,
+                entityRequest(scope, identity, namingKeys(naming)),
+                signal,
+              ),
+            );
       return {
         ...page,
         entity: page.entity && named(naming, page.entity),
@@ -226,11 +261,51 @@ export const readQueries = {
     },
     ...readOptions,
   }),
-  // What states its facts, by fact key.
+  // The reviews of names linked on less than a name in `docs`, the
+  // documents of its held claims (nameLinksRequest), which its page marks
+  // them with: a held claim's other end has its review there. Its own query,
+  // so a page that shows no reviews never reads it, and a failure leaves the
+  // page up; it answers with the documents it read, so a page knows which of
+  // its claims an answer covers. Reviews aren't shared through grants.
+  nameLinks: (
+    ws: string,
+    o: string,
+    reader: GraphReader,
+    scope: Scope,
+    identity: EntityIdentity,
+    docs: readonly string[],
+  ) => {
+    const req =
+      reader.kind === "database" ? nameLinksRequest(scope, docs) : null;
+    return {
+      queryKey: [
+        ws,
+        "ontology",
+        o,
+        "read",
+        scope.id,
+        "entity",
+        identity,
+        "name-links",
+        docs,
+      ],
+      enabled: !!req,
+      queryFn: async ({ signal }: { signal?: AbortSignal }) => ({
+        docs,
+        links:
+          reader.kind === "database" && req
+            ? parseNameLinks(await runRead(reader.read, req, signal))
+            : [],
+      }),
+      ...readOptions,
+    };
+  },
+  // What states its facts, by fact key: through grants, those of the first
+  // TYPED_LIMITS.evidenceFacts facts.
   evidence: (
     ws: string,
     o: string,
-    read: QueryExecutor,
+    reader: GraphReader,
     scope: Scope,
     identity: EntityIdentity,
     facts: Fact[] | undefined,
@@ -240,16 +315,26 @@ export const readQueries = {
       "ontology",
       o,
       "read",
-      scopeKey(scope),
+      scope.id,
       "entity",
       identity,
       "evidence",
+      reader.kind,
     ],
     enabled: !!facts?.some((f) => f.factKey),
-    queryFn: async ({ signal }: { signal?: AbortSignal }) => {
+    queryFn: async ({
+      signal,
+    }: {
+      signal?: AbortSignal;
+    }): Promise<Map<string, Evidence[]>> => {
+      if (reader.kind === "grants")
+        return runPlan(ws, o, scope.id, factEvidencePlan(facts!), {
+          signal,
+          createdAt: reader.createdAt,
+        });
       const req = factEvidenceRequest(scope, facts!);
       return req
-        ? parseFactEvidence(await runRead(read, req, signal))
+        ? parseFactEvidence(await runRead(reader.read, req, signal))
         : new Map();
     },
     ...readOptions,
@@ -261,13 +346,17 @@ export const readQueries = {
   names: (
     ws: string,
     o: string,
-    read: QueryExecutor,
+    reader: GraphReader,
     loadId: string,
     refs: readonly EntityRef[],
     naming: Naming,
   ) => {
     const unique = [...new Map(refs.map((r) => [refKey(r), r])).values()];
-    const request = entityNamesRequest(loadId, unique, naming);
+    const request =
+        reader.kind === "database"
+          ? entityNamesRequest(loadId, unique, naming)
+          : null,
+      plan = reader.kind === "grants" ? namesPlan(unique, naming) : null;
     return {
       queryKey: [
         ws,
@@ -278,12 +367,147 @@ export const readQueries = {
         "names",
         unique.map(refKey).sort(),
         naming.version,
+        reader.kind,
       ],
-      enabled: !!loadId && !!request,
+      enabled: !!loadId && !!(request || plan),
       queryFn: async ({ signal }: { signal?: AbortSignal }) =>
-        parseEntityNames(await runRead(read, request!, signal), naming),
+        plan
+          ? runPlan(ws, o, loadId, plan, {
+              signal,
+              createdAt:
+                reader.kind === "grants" ? reader.createdAt : undefined,
+            })
+          : reader.kind === "database"
+            ? parseEntityNames(
+                await runRead(reader.read, request!, signal),
+                naming,
+              )
+            : new Map<string, string>(),
       staleTime: 60_000,
       ...readOptions,
     };
   },
+  // The review walk's reads of the current load (../reviews/cards.ts): the
+  // reviews its cards name, by key, with the name links of its held claims'
+  // documents; the reviews at its spot checks' and re-checks' places; their
+  // facts' ends, and a few documents' quotes. Each under the load, so a job
+  // that ends reads them again; each waits its turn at the database's
+  // limiter (`readLater`).
+  reviewsByKey: (
+    ws: string,
+    o: string,
+    read: QueryExecutor,
+    scope: Scope,
+    keys: readonly string[],
+    docs: readonly string[],
+    naming: Naming = NO_NAMING,
+  ) => ({
+    queryKey: [
+      ws,
+      "ontology",
+      o,
+      "read",
+      scope.id,
+      "reviews-by-key",
+      keys,
+      docs,
+      naming.version,
+    ],
+    queryFn: async ({ signal }: { signal?: AbortSignal }) => {
+      const request = reviewsByKeyRequest(scope, keys, docs);
+      if (!request) return { reviews: [], links: [] };
+      const body = await runRead(read, request, signal);
+      return {
+        reviews: parseLoadReviews(body).map((r) => ({
+          ...r,
+          candidates: r.candidates.map((c) =>
+            c.entity ? { ...c, entity: named(naming, c.entity) } : c,
+          ),
+        })),
+        links: parseNameLinks(body),
+      };
+    },
+    ...readOptions,
+  }),
+  reviewsAt: (
+    ws: string,
+    o: string,
+    read: QueryExecutor,
+    scope: Scope,
+    docs: readonly string[],
+    starts: readonly number[],
+    naming: Naming = NO_NAMING,
+  ) => ({
+    queryKey: [
+      ws,
+      "ontology",
+      o,
+      "read",
+      scope.id,
+      "reviews-at",
+      docs,
+      starts,
+      naming.version,
+    ],
+    queryFn: async ({ signal }: { signal?: AbortSignal }) => {
+      const request = reviewsAtRequest(scope, docs, starts);
+      if (!request) return [];
+      return parseLoadReviews(await runRead(read, request, signal)).map(
+        (r) => ({
+          ...r,
+          candidates: r.candidates.map((c) =>
+            c.entity ? { ...c, entity: named(naming, c.entity) } : c,
+          ),
+        }),
+      );
+    },
+    ...readOptions,
+  }),
+  quoteFacts: (
+    ws: string,
+    o: string,
+    read: QueryExecutor,
+    scope: Scope,
+    quotes: readonly FactQuote[],
+    naming: Naming = NO_NAMING,
+  ) => ({
+    queryKey: [
+      ws,
+      "ontology",
+      o,
+      "read",
+      scope.id,
+      "quote-facts",
+      quotes.map((q) => `${q.link}\u001f${q.factKey}`),
+      naming.version,
+    ],
+    queryFn: async ({ signal }: { signal?: AbortSignal }) => {
+      const request = quoteFactsRequest(scope, quotes, namingKeys(naming));
+      if (!request) return [];
+      return parseQuoteFacts(
+        await runRead(read, request, signal),
+        quotes.length,
+      ).map(({ from, to }) => ({
+        ...(from ? { from: named(naming, from) } : {}),
+        ...(to ? { to: named(naming, to) } : {}),
+      }));
+    },
+    ...readOptions,
+  }),
+  documentQuotes: (
+    ws: string,
+    o: string,
+    read: QueryExecutor,
+    scope: Scope,
+    documents: readonly string[],
+  ) => ({
+    queryKey: [ws, "ontology", o, "read", scope.id, "quotes", documents],
+    queryFn: async ({ signal }: { signal?: AbortSignal }) => {
+      const request = documentQuotesRequest(scope, documents);
+      return request
+        ? parseDocumentQuotes(await runRead(read, request, signal), documents)
+        : [];
+    },
+    ...readOptions,
+  }),
 };

@@ -1,11 +1,13 @@
 import type { OntologyQuery } from "./wfe";
+import { isRecord } from "./json";
 
 // The ontology agent's Read contract (contract/ontology_agent/read_request.json
 // and read_result.json), as the WFE carries it: POST
 // .../loads/{loadId}:read takes the reads as JSON (`readsJson`, each a
 // ReadItem) and returns the engine's ReadResult as JSON (`resultJson`). The
 // backend fills in the rest of the engine's ReadRequest (database, load,
-// ontology, budget, `as_of`). The rules are evaluated when the read runs,
+// ontology, budget, `asked_at`, and `valid_at` when a read is as of a day).
+// The rules are evaluated when the read runs,
 // never stored: a derived fact or flag holds for this load now, or the read
 // says why it couldn't tell.
 //
@@ -22,6 +24,18 @@ export const MAX_READS = 20;
  * type) or norm_name (a type known by its name). The type says which.
  */
 export type EntityRef = { type: string; id: string };
+
+/**
+ * An entity as a request may name one (contract 4.27.0): by its id, as reads
+ * return it; by its key's plain values, the value alone for a key of one
+ * property or an object of each key property's value; or by a name in any
+ * spelling. With a key or a name the type may be left out. The site names
+ * entities by id; the MCP's reads and questions may use any of them.
+ */
+export type EntityLookup =
+  | EntityRef
+  | { type?: string; key: string | number | Record<string, string | number> }
+  | { type?: string; name: string };
 
 /** A stated fact: a link between two entities. */
 export type FactRef = { link: string; subject: EntityRef; object: EntityRef };
@@ -50,6 +64,7 @@ export type Read =
     }
   | { evidence: { fact: FactRef; limit?: number } }
   | { evidence: { entity: EntityRef; prop?: string | null; limit?: number } }
+  | { view: Record<string, never> }
   | { query: OntologyQuery };
 
 // ---------------------------------------------------------------- Preds
@@ -123,19 +138,23 @@ export const predString = (p: Pred) => `${p.kind}:${p.name}`;
  * Why a read has no answer (Failure), by its code: `budget` (too deep to
  * compute live) and `hub` (an adjacency list past `per_list`) with the
  * limit, `too_broad` (a query past `scan_entities`) with the limit and the
- * count, `unknown_entity`, and `invalid` with a JSON pointer into a query.
+ * count, `unknown_entity`, `not_visible` (it would test, order, group or count
+ * what the reader's sources hold only some of) and `invalid`, each of those
+ * two with a JSON pointer into a query.
  */
 export type ReadFailure =
   | { code: "budget" | "hub"; message: string; limit: number }
   | { code: "too_broad"; message: string; limit: number; count: number }
   | { code: "unknown_entity"; message: string }
-  | { code: "invalid"; message: string; pointer?: string };
+  | { code: "not_visible" | "invalid"; message: string; pointer?: string }
+  // Read as of a day (contract 4.28.0's `valid_at`): it shows the load only
+  // as it is now, so it is refused rather than answered as of now.
+  | { code: "current_only"; message: string };
 export type ReadErrorCode = ReadFailure["code"];
 /** Why one pred (or the live violations) of an entity read has no answer. */
-export type PartFailure = Extract<
-  ReadFailure,
-  { code: "budget" | "hub" | "invalid" }
->;
+export type PartFailure =
+  | Extract<ReadFailure, { code: "budget" | "hub" }>
+  | { code: "invalid"; message: string; pointer?: string };
 
 /** How a fact rules give is held: only derived, or stated and derived as well. */
 export type Basis = "derived" | "both";
@@ -172,12 +191,32 @@ export type LiveViolation = {
  */
 export type PartError = { part: Pred | "violations"; failure: PartFailure };
 
+/**
+ * A rule the answer depends on that reads, under `not`, a property few or
+ * none of its type's entities have in the load (contract 4.29.0): the rule
+ * holds there because the property is empty, so it checked nothing. `rule`
+ * is `rule:<name>` or `constraint:<name>`; `filled` of `of` entities have
+ * the property (under 5%); `note` says so in words.
+ */
+export type Unfilled = {
+  rule: string;
+  // The read negates the rule itself (a query's `not_holds`): the rule's own
+  // test of the property fails where it is empty.
+  negated: boolean;
+  type: string;
+  prop: string;
+  filled: number;
+  of: number;
+  note: string;
+};
+
 export type EntityResult = {
   entity: EntityRef;
   derived: DerivedFact[];
   flags: Flag[];
   violations: LiveViolation[];
   errors: PartError[];
+  unfilled: Unfilled[];
 };
 
 export type PatternRow = {
@@ -186,7 +225,7 @@ export type PatternRow = {
   basis: "stated" | Basis;
   rules: string[];
 };
-export type PatternResult = { rows: PatternRow[] };
+export type PatternResult = { rows: PatternRow[]; unfilled: Unfilled[] };
 
 /**
  * How a proof step holds: stated in the data (its evidence is the fact's),
@@ -213,7 +252,11 @@ export type ExplainStep = {
   test?: string;
 };
 /** A proof; `root` is null when the fact doesn't hold. */
-export type ExplainResult = { steps: ExplainStep[]; root: number | null };
+export type ExplainResult = {
+  steps: ExplainStep[];
+  root: number | null;
+  unfilled: Unfilled[];
+};
 
 /** A stored violation record (StoredViolation). */
 export type ViolationRecord = {
@@ -229,12 +272,14 @@ export type ViolationRecord = {
 export type ViolationsResult = {
   records: ViolationRecord[];
   next: string | null;
+  unfilled: Unfilled[];
 };
 
 /**
  * Stored evidence: a quote's offsets are UTF-8 bytes into its section. A
  * quote read for a property carries the value it states (document data,
- * never markup); a fact's quote has none.
+ * never markup); a fact's quote has none. Read as of a day, a quote whose
+ * document gives no date is `undated`: it may be from after that day.
  */
 export type EvidenceItem =
   | {
@@ -253,8 +298,44 @@ export type EvidenceItem =
       quote: string;
       confidence: number;
       value?: string | number | boolean;
+      undated?: true;
     };
 export type EvidenceResult = { items: EvidenceItem[] };
+
+/**
+ * The edge of one step of a query's row, when the columns name both its
+ * positions: a stored fact, or one only rules give (`pred` `<kind>:<name>`).
+ */
+export type QueryEdge = { step: number } & (
+  | { fact: FactRef }
+  | { derived: { pred: string; args: EntityRef[] } }
+);
+/**
+ * A typed query's answer, of the kinds pages ask for: rows (each cell the
+ * entity at a column without a prop, as an EntityCell `{type, id, name}`,
+ * else the prop's value, null when absent; the caller knows which, from its
+ * columns) with how many there are in all, or a count.
+ */
+export type QueryResult =
+  | {
+      kind: "rows";
+      rows: { cells: unknown[]; edges: QueryEdge[] }[];
+      // For a query narrowed to what a reader holds, the rows shown: the
+      // answer says nothing of the rest.
+      total: number;
+      unfilled: Unfilled[];
+    }
+  | { kind: "count"; count: number; unfilled: Unfilled[] };
+
+/**
+ * A view read's answer: the version's two files as the reader sees them, and
+ * what it sees only some of (`Type`, `Type.prop` and `link`).
+ */
+export type ViewResult = {
+  ontologyToml: string;
+  mappingsToml: string;
+  partial: string[];
+};
 
 /** One read's outcome, raw: its `ok` is parsed by the read's own parser. */
 export type Outcome<T> =
@@ -262,14 +343,14 @@ export type Outcome<T> =
   | { ok: false; error: ReadFailure };
 export type ReadStats = { instances: number; wallMs: number };
 export type ReadResult = {
-  asOf: string;
+  // The day it was asked, and the day it was read as of when it was.
+  askedAt: string;
+  validAt?: string;
   results: Outcome<unknown>[];
   stats: ReadStats;
 };
 
 type Row = Record<string, unknown>;
-const isRow = (v: unknown): v is Row =>
-  !!v && typeof v === "object" && !Array.isArray(v);
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 const count = (v: unknown) =>
@@ -281,7 +362,7 @@ const severity = (v: unknown): Severity | undefined =>
 const basis = (v: unknown): Basis | undefined =>
   v === "derived" || v === "both" ? v : undefined;
 const isKind = (v: unknown, kind: string): v is Row =>
-  isRow(v) && v.kind === kind;
+  isRecord(v) && v.kind === kind;
 /** A holder: `link:<l>` as the link's name, null as null, else undefined. */
 const holderOf = (v: unknown): string | null | undefined => {
   if (v === null) return null;
@@ -291,7 +372,7 @@ const holderOf = (v: unknown): string | null | undefined => {
 
 /** An EntityRef, or undefined when `v` isn't one. */
 export function entityRef(v: unknown): EntityRef | undefined {
-  if (!isRow(v)) return undefined;
+  if (!isRecord(v)) return undefined;
   const type = str(v.type),
     id = str(v.id);
   return type && id ? { type, id } : undefined;
@@ -317,7 +398,7 @@ const MALFORMED: ReadFailure = {
  * parseFailure({ code: "budget", message: "m" }); // { code: "invalid", message: "The read failed." }
  */
 export function parseFailure(v: unknown): ReadFailure {
-  if (!isRow(v)) return MALFORMED;
+  if (!isRecord(v)) return MALFORMED;
   const message = str(v.message) || "The read failed.",
     limit = count(v.limit),
     n = count(v.count);
@@ -330,10 +411,12 @@ export function parseFailure(v: unknown): ReadFailure {
         ? MALFORMED
         : { code: "too_broad", message, limit, count: n };
     case "unknown_entity":
-      return { code: "unknown_entity", message };
+    case "current_only":
+      return { code: v.code, message };
+    case "not_visible":
     case "invalid": {
       const pointer = str(v.pointer);
-      return { code: "invalid", message, ...(pointer ? { pointer } : {}) };
+      return { code: v.code, message, ...(pointer ? { pointer } : {}) };
     }
     default:
       return MALFORMED;
@@ -345,7 +428,7 @@ export function parseFailure(v: unknown): ReadFailure {
  * an `ok` (still raw) or a failure. The results are in the reads' order.
  *
  * @example
- * parseReadResult('{"as_of":"2026-10-19","results":[{"error":{"code":"budget","message":"too deep","limit":64}}],"stats":{"instances":0,"wall_ms":3}}')
+ * parseReadResult('{"asked_at":"2026-10-19","results":[{"error":{"code":"budget","message":"too deep","limit":64}}],"stats":{"instances":0,"wall_ms":3}}')
  *   ?.results[0]; // { ok: false, error: { code: "budget", message: "too deep", limit: 64 } }
  */
 export function parseReadResult(json: string): ReadResult | undefined {
@@ -355,15 +438,20 @@ export function parseReadResult(json: string): ReadResult | undefined {
   } catch {
     return undefined;
   }
-  if (!isRow(body) || !Array.isArray(body.results)) return undefined;
-  const stats = isRow(body.stats) ? body.stats : {};
+  if (!isRecord(body) || !Array.isArray(body.results)) return undefined;
+  const stats = isRecord(body.stats) ? body.stats : {};
+  const validAt = str(body.valid_at);
   return {
-    asOf: str(body.as_of) || "",
+    askedAt: str(body.asked_at) || "",
+    ...(validAt ? { validAt } : {}),
     results: body.results.map(
       (r): Outcome<unknown> =>
-        isRow(r) && "ok" in r
+        isRecord(r) && "ok" in r
           ? { ok: true, value: r.ok }
-          : { ok: false, error: parseFailure(isRow(r) ? r.error : undefined) },
+          : {
+              ok: false,
+              error: parseFailure(isRecord(r) ? r.error : undefined),
+            },
     ),
     stats: {
       instances: count(stats.instances) ?? 0,
@@ -392,14 +480,60 @@ export function outcomeOf<T>(
     : { ok: true, value };
 }
 
+/**
+ * An answer's `unfilled`: each well-formed entry, none when absent (an
+ * engine before 4.29.0, or nothing to say).
+ *
+ * @example
+ * parseUnfilled({ unfilled: [{ rule: "rule:no_hold", negated: false, type: "Account", prop: "freeze_date", filled: 0, of: 157, note: "never filled in this load" }] });
+ *   // [{ rule: "rule:no_hold", negated: false, type: "Account", prop: "freeze_date", filled: 0, of: 157, note: "never filled in this load" }]
+ */
+export function parseUnfilled(ok: unknown): Unfilled[] {
+  if (!isRecord(ok)) return [];
+  return list(ok.unfilled).flatMap((u): Unfilled[] => {
+    if (!isRecord(u)) return [];
+    const rule = str(u.rule),
+      type = str(u.type),
+      prop = str(u.prop),
+      filled = count(u.filled),
+      of = count(u.of),
+      note = str(u.note),
+      negated = u.negated;
+    return typeof negated === "boolean" &&
+      rule &&
+      type &&
+      prop &&
+      note &&
+      filled !== undefined &&
+      of !== undefined &&
+      filled <= of
+      ? [{ rule, negated, type, prop, filled, of, note }]
+      : [];
+  });
+}
+
+/**
+ * An `unfilled` entry as a person reads it.
+ *
+ * @example
+ * unfilledText({ rule: "constraint:untiered", negated: false, type: "Account", prop: "tier", filled: 3, of: 157, note: "filled on 3 of 157 in this load" });
+ *   // "“untiered” reads Account.tier under “not”, and it is filled on 3 of 157 in this load: that “not” checked nothing there."
+ */
+export function unfilledText(u: Unfilled): string {
+  const rule = u.rule.replace(/^(?:rule|constraint):/, "");
+  return u.negated
+    ? `“${rule}” fails where ${u.type}.${u.prop} is empty, and it is ${u.note}: “not ${rule}” checked nothing there.`
+    : `“${rule}” reads ${u.type}.${u.prop} under “not”, and it is ${u.note}: that “not” checked nothing there.`;
+}
+
 /** An entity read's `ok`: its derived facts, flags, live violations and failed parts. */
 export function parseEntityResult(ok: unknown): EntityResult | undefined {
   const entity = isKind(ok, "entity") ? entityRef(ok.entity) : undefined;
-  if (!isRow(ok) || !entity) return undefined;
+  if (!isRecord(ok) || !entity) return undefined;
   return {
     entity,
     derived: list(ok.derived).flatMap((d): DerivedFact[] => {
-      if (!isRow(d)) return [];
+      if (!isRecord(d)) return [];
       const pred = parsePred(d.pred),
         holder = holderOf(d.holder),
         args = refs(d.args),
@@ -409,11 +543,11 @@ export function parseEntityResult(ok: unknown): EntityResult | undefined {
         : [];
     }),
     flags: list(ok.flags).flatMap((f): Flag[] => {
-      const name = isRow(f) ? str(f.name) : undefined;
-      return isRow(f) && name ? [{ name, rules: strings(f.rules) }] : [];
+      const name = isRecord(f) ? str(f.name) : undefined;
+      return isRecord(f) && name ? [{ name, rules: strings(f.rules) }] : [];
     }),
     violations: list(ok.violations).flatMap((v): LiveViolation[] => {
-      if (!isRow(v)) return [];
+      if (!isRecord(v)) return [];
       const constraint = str(v.constraint),
         s = severity(v.severity),
         entities = refs(v.entities);
@@ -422,7 +556,7 @@ export function parseEntityResult(ok: unknown): EntityResult | undefined {
         : [];
     }),
     errors: list(ok.errors).flatMap((e): PartError[] => {
-      if (!isRow(e)) return [];
+      if (!isRecord(e)) return [];
       const part = e.pred === "violations" ? "violations" : parsePred(e.pred),
         failure = parseFailure(e);
       // An entity read's parts fail only by `budget`, `hub` or `invalid`.
@@ -430,9 +564,10 @@ export function parseEntityResult(ok: unknown): EntityResult | undefined {
         (failure.code === "budget" ||
           failure.code === "hub" ||
           failure.code === "invalid")
-        ? [{ part, failure }]
+        ? [{ part, failure: failure as PartFailure }]
         : [];
     }),
+    unfilled: parseUnfilled(ok),
   };
 }
 
@@ -441,7 +576,7 @@ export function parsePatternResult(ok: unknown): PatternResult | undefined {
   if (!isKind(ok, "pattern")) return undefined;
   return {
     rows: list(ok.rows).flatMap((r): PatternRow[] => {
-      if (!isRow(r)) return [];
+      if (!isRecord(r)) return [];
       const args = refs(r.args),
         holder = holderOf(r.holder),
         b = r.basis === "stated" ? "stated" : basis(r.basis);
@@ -449,6 +584,7 @@ export function parsePatternResult(ok: unknown): PatternResult | undefined {
         ? [{ args, holder, basis: b, rules: strings(r.rules) }]
         : [];
     }),
+    unfilled: parseUnfilled(ok),
   };
 }
 
@@ -485,7 +621,7 @@ export function parseExplainResult(ok: unknown): ExplainResult | undefined {
   if (!isKind(ok, "explain") || !Array.isArray(ok.steps)) return undefined;
   const steps: ExplainStep[] = [];
   for (const s of ok.steps) {
-    if (!isRow(s) || !Array.isArray(s.args)) return undefined;
+    if (!isRecord(s) || !Array.isArray(s.args)) return undefined;
     const pred = parseStepPred(s.pred),
       via = parseVia(s.via),
       args = s.args.map((a) =>
@@ -523,7 +659,9 @@ export function parseExplainResult(ok: unknown): ExplainResult | undefined {
     state.set(i, "done");
     return fine;
   };
-  return steps.every((_, i) => acyclic(i)) ? { steps, root } : undefined;
+  return steps.every((_, i) => acyclic(i))
+    ? { steps, root, unfilled: parseUnfilled(ok) }
+    : undefined;
 }
 
 /** A violations read's `ok`: a page of stored records in key order. */
@@ -533,7 +671,7 @@ export function parseViolationsResult(
   if (!isKind(ok, "violations")) return undefined;
   return {
     records: list(ok.records).flatMap((v): ViolationRecord[] => {
-      if (!isRow(v)) return [];
+      if (!isRecord(v)) return [];
       const key = str(v.violation_key),
         constraint = str(v.constraint),
         s = severity(v.severity),
@@ -552,6 +690,7 @@ export function parseViolationsResult(
         : [];
     }),
     next: str(ok.next) || null,
+    unfilled: parseUnfilled(ok),
   };
 }
 
@@ -560,7 +699,7 @@ export function parseEvidenceResult(ok: unknown): EvidenceResult | undefined {
   if (!isKind(ok, "evidence")) return undefined;
   return {
     items: list(ok.items).flatMap((e): EvidenceItem[] => {
-      if (!isRow(e)) return [];
+      if (!isRecord(e)) return [];
       const confidence = typeof e.confidence === "number" ? e.confidence : 0;
       if (e.kind === "row") {
         const source = str(e.source),
@@ -602,9 +741,71 @@ export function parseEvidenceResult(ok: unknown): EvidenceResult | undefined {
               (typeof value === "number" && Number.isFinite(value))
                 ? { value }
                 : {}),
+              ...(e.undated === true ? { undated: true as const } : {}),
             },
           ]
         : [];
     }),
   };
+}
+
+/**
+ * A query read's `ok`: its rows or count. Undefined for another kind of
+ * answer (counts by value, aggregates) or one that isn't well formed; an
+ * edge that isn't is left out.
+ *
+ * @example
+ * parseQueryResult({ kind: "query", result: { kind: "count", count: 3 } }); // { kind: "count", count: 3, unfilled: [] }
+ */
+export function parseQueryResult(ok: unknown): QueryResult | undefined {
+  const r = isKind(ok, "query") ? ok.result : undefined;
+  if (isKind(r, "count")) {
+    const n = count(r.count);
+    return n === undefined
+      ? undefined
+      : { kind: "count", count: n, unfilled: parseUnfilled(ok) };
+  }
+  if (!isKind(r, "rows") || !Array.isArray(r.rows)) return undefined;
+  const total = count(r.total);
+  if (total === undefined) return undefined;
+  const edge = (e: unknown): QueryEdge[] => {
+    const step = isRecord(e) ? count(e.step) : undefined;
+    if (!isRecord(e) || step === undefined) return [];
+    if (isRecord(e.fact)) {
+      const link = str(e.fact.link),
+        subject = entityRef(e.fact.subject),
+        object = entityRef(e.fact.object);
+      return link && subject && object
+        ? [{ step, fact: { link, subject, object } }]
+        : [];
+    }
+    const pred = isRecord(e.derived) ? str(e.derived.pred) : undefined,
+      args = isRecord(e.derived) ? refs(e.derived.args) : undefined;
+    return pred && args ? [{ step, derived: { pred, args } }] : [];
+  };
+  return {
+    kind: "rows",
+    rows: r.rows.flatMap((row) =>
+      isRecord(row) && Array.isArray(row.cells)
+        ? [{ cells: row.cells, edges: list(row.edges).flatMap(edge) }]
+        : [],
+    ),
+    total,
+    unfilled: parseUnfilled(ok),
+  };
+}
+
+/**
+ * A view read's answer, or undefined when it isn't one.
+ *
+ * @example
+ * parseViewResult({ kind: "view", ontology_toml: "o", mappings_toml: "m", partial: ["Customer"] }); // { ontologyToml: "o", mappingsToml: "m", partial: ["Customer"] }
+ */
+export function parseViewResult(ok: unknown): ViewResult | undefined {
+  if (!isKind(ok, "view")) return undefined;
+  const ontologyToml = str(ok.ontology_toml),
+    mappingsToml = str(ok.mappings_toml);
+  return ontologyToml === undefined || mappingsToml === undefined
+    ? undefined
+    : { ontologyToml, mappingsToml, partial: strings(ok.partial) };
 }

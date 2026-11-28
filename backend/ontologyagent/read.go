@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
+
+	"github.com/helixdb/helix-foundry/backend/access"
 )
 
 // The Read contract (schema/read_request.json, schema/read_result.json):
@@ -21,7 +24,7 @@ const (
 
 // ReadKinds are the reads a request may carry (ReadItem), each answered by
 // an answer of the same kind.
-var ReadKinds = []string{"entity", "pattern", "explain", "violations", "evidence", "query"}
+var ReadKinds = []string{"entity", "pattern", "explain", "violations", "evidence", "query", "view"}
 
 // ReadRequest reads one load (schema/read_request.json).
 type ReadRequest struct {
@@ -36,10 +39,191 @@ type ReadRequest struct {
 	OntologyVersion string `json:"ontology_version"`
 	// Helix is the read-only proxy: it forwards reads only.
 	Helix HelixTarget `json:"helix"`
-	// AsOf is the date rules compare `today` with, YYYY-MM-DD.
-	AsOf   string     `json:"as_of"`
-	Budget ReadBudget `json:"budget"`
-	Reads  Reads      `json:"reads"`
+	// AskedAt is the day the read was asked, which rules compare `today`
+	// with, YYYY-MM-DD.
+	AskedAt string `json:"asked_at"`
+	// ValidAt is the day to answer as of (YYYY-MM-DD, not after AskedAt),
+	// empty for now (contract 4.28.0): every read but view and evidence then
+	// fails ReadCurrentOnly, and evidence leaves out quotes of documents dated
+	// after it.
+	ValidAt string     `json:"valid_at,omitempty"`
+	Budget  ReadBudget `json:"budget"`
+	Reads   Reads      `json:"reads"`
+	// Visibility is what the reader holds of the load, when it isn't everything:
+	// the agent reads the version and the load as those sources fill them, which
+	// MappingsTOML says.
+	Visibility   *Visibility `json:"visibility,omitempty"`
+	MappingsTOML string      `json:"mappings_toml,omitempty"`
+}
+
+// ParseValidAt reads a day to answer as of (a Read's or an Ask's valid_at,
+// contract 4.28.0), checked against when it is asked: a calendar date,
+// YYYY-MM-DD, not after now's day in UTC, which is the day sent as asked_at
+// (the engine refuses a later one, as no load records the future). The day is
+// its midnight UTC.
+//
+//	ParseValidAt("2026-03-01", now) // 2026-03-01 00:00 UTC
+//	ParseValidAt("2026-3-1", now)   // error: not YYYY-MM-DD
+//	ParseValidAt("2999-01-01", now) // error: after today
+func ParseValidAt(day string, now time.Time) (time.Time, error) {
+	at, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("valid_at %q is not a date, YYYY-MM-DD", day)
+	}
+	if today := now.UTC().Format(time.DateOnly); day > today {
+		return time.Time{}, fmt.Errorf("valid_at %s is after today (%s, UTC): no load records the future", day, today)
+	}
+	return at, nil
+}
+
+// Visibility is what a reader holds of a load it doesn't hold all of (the
+// contract's Visibility).
+type Visibility struct {
+	// Sources are the tables and table files it holds whole, by the ids
+	// mappings read them by.
+	Sources []string `json:"sources"`
+	// Rows are the tables it holds some rows of (contract 4.32.0), each never
+	// in Sources; left out when there are none, as the contract allows. No
+	// engine before 4.32.0 is ever sent it: every call checks the agent
+	// speaks ContractVersion exactly first, so Foundry and its agent ship
+	// together.
+	Rows []HeldRows `json:"rows,omitempty"`
+	// Documents are the load's documents it holds.
+	Documents VisibleDocuments `json:"documents"`
+	// Sets are the document sets it holds a document of.
+	Sets []string `json:"sets"`
+	// Enrichment says it holds People enrichment's profiles.
+	Enrichment bool `json:"enrichment"`
+	// Withheld are properties decided from documents it doesn't hold.
+	Withheld []WithheldProp `json:"withheld"`
+}
+
+// VisibleDocuments is every one of a load's documents, or those of Only.
+type VisibleDocuments struct {
+	All  bool
+	Only []string
+}
+
+// MarshalJSON writes "all", or {"only": [...]}.
+func (d VisibleDocuments) MarshalJSON() ([]byte, error) {
+	if d.All {
+		return json.Marshal("all")
+	}
+	only := d.Only
+	if only == nil {
+		only = []string{}
+	}
+	return json.Marshal(map[string][]string{"only": only})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes.
+func (d *VisibleDocuments) UnmarshalJSON(raw []byte) error {
+	var all string
+	if err := json.Unmarshal(raw, &all); err == nil {
+		if all != "all" {
+			return fmt.Errorf("documents is %q; it must be \"all\" or {\"only\": [...]}", all)
+		}
+		*d = VisibleDocuments{All: true}
+		return nil
+	}
+	var only struct {
+		Only []string `json:"only"`
+	}
+	if err := json.Unmarshal(raw, &only); err != nil {
+		return err
+	}
+	*d = VisibleDocuments{Only: only.Only}
+	return nil
+}
+
+// HeldRows are the rows of one source a reader holds (the contract's
+// HeldRows): those whose row key's Field is one of Items, or, with Prefix,
+// starts with one of them.
+type HeldRows struct {
+	Source, Field string
+	Prefix        bool
+	Items         []string
+}
+
+// MarshalJSON writes {"source", "field", "values": [...]}, or "prefixes" for
+// Prefix.
+func (h HeldRows) MarshalJSON() ([]byte, error) {
+	items := h.Items
+	if items == nil {
+		items = []string{}
+	}
+	key := "values"
+	if h.Prefix {
+		key = "prefixes"
+	}
+	return json.Marshal(map[string]any{"source": h.Source, "field": h.Field, key: items})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes: exactly one of values and
+// prefixes.
+func (h *HeldRows) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		Source   string    `json:"source"`
+		Field    string    `json:"field"`
+		Values   *[]string `json:"values"`
+		Prefixes *[]string `json:"prefixes"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	switch {
+	case (fields.Values == nil) == (fields.Prefixes == nil):
+		return fmt.Errorf("rows of %q hold values or prefixes, exactly one", fields.Source)
+	case fields.Values != nil:
+		*h = HeldRows{Source: fields.Source, Field: fields.Field, Items: *fields.Values}
+	default:
+		*h = HeldRows{Source: fields.Source, Field: fields.Field, Prefix: true, Items: *fields.Prefixes}
+	}
+	return nil
+}
+
+// WithheldProp is a property a reader doesn't see at all.
+type WithheldProp struct {
+	Type string `json:"type"`
+	Prop string `json:"prop"`
+}
+
+// VisibilityOf is what the agent reads of part: its tables and table files
+// held whole as sources, and the tables it holds some rows of as rows, each
+// by the id mappings read it by (TableSourceID).
+//
+//	VisibilityOf(access.Part{Rows: []access.TableRows{{Table: access.TableRef{ConnectorID: "c", Table: "messages"},
+//		Rule: access.ItemPrefixRows("message_id", ":"), Items: []string{"C1"}}}}).Rows
+//	// [{Source: TableSourceID("c", "messages"), Field: "message_id", Prefix: true, Items: ["C1:"]}]
+func VisibilityOf(part access.Part) Visibility {
+	out := Visibility{
+		Sources: make([]string, 0, len(part.Tables)+len(part.Files)), Sets: make([]string, 0, len(part.Sets)),
+		Documents: VisibleDocuments{All: part.AllDocuments, Only: part.Documents}, Enrichment: part.Enrichment,
+		Withheld: make([]WithheldProp, 0, len(part.Withheld)),
+	}
+	for _, t := range part.Tables {
+		out.Sources = append(out.Sources, TableSourceID(t.ConnectorID, t.Table))
+	}
+	for _, r := range part.Rows {
+		field, prefix, items := r.Held()
+		out.Rows = append(out.Rows, HeldRows{Source: TableSourceID(r.Table.ConnectorID, r.Table.Table), Field: field, Prefix: prefix, Items: items})
+	}
+	out.Sources = append(out.Sources, part.Files...)
+	for _, s := range part.Sets {
+		out.Sets = append(out.Sets, s.SetID)
+	}
+	for _, w := range part.Withheld {
+		out.Withheld = append(out.Withheld, WithheldProp{Type: w.Type, Prop: w.Prop})
+	}
+	return out
+}
+
+// ReadView is the answer to a view read: the version's files as the reader
+// sees them, and what it sees only some of.
+type ReadView struct {
+	OntologyTOML string   `json:"ontology_toml"`
+	MappingsTOML string   `json:"mappings_toml"`
+	Partial      []string `json:"partial"`
 }
 
 // ReadBudget is what one read call may spend (ReadLimits); past any bound a
@@ -128,9 +312,16 @@ const (
 	ReadTooBroad ReadErrorCode = "too_broad"
 	// ReadUnknownEntity names an entity the load doesn't hold.
 	ReadUnknownEntity ReadErrorCode = "unknown_entity"
+	// ReadNotVisible would test, order, group or count what the reader sees
+	// only some of.
+	ReadNotVisible ReadErrorCode = "not_visible"
 	// ReadInvalid doesn't fit the ontology: an unknown type, predicate or
 	// constraint, a wrong number of arguments, a limit out of range.
 	ReadInvalid ReadErrorCode = "invalid"
+	// ReadCurrentOnly reads the load as it is now, so it can't answer as of
+	// the request's valid_at (contract 4.28.0): every read but view and
+	// evidence under one.
+	ReadCurrentOnly ReadErrorCode = "current_only"
 )
 
 // ReadFailure is why a read has no answer (read_result.json Failure), one
@@ -150,7 +341,7 @@ type ReadFailure struct {
 // readFailureCodes are the codes a whole read may fail with, and
 // partFailureCodes those part of an entity read may (PartFailure).
 var (
-	readFailureCodes = []ReadErrorCode{ReadBudgetExceeded, ReadHub, ReadTooBroad, ReadUnknownEntity, ReadInvalid}
+	readFailureCodes = []ReadErrorCode{ReadBudgetExceeded, ReadHub, ReadTooBroad, ReadUnknownEntity, ReadInvalid, ReadNotVisible, ReadCurrentOnly}
 	partFailureCodes = []ReadErrorCode{ReadBudgetExceeded, ReadHub, ReadInvalid}
 )
 
@@ -185,20 +376,20 @@ func decodeReadFailure(data json.RawMessage, codes []ReadErrorCode) (ReadFailure
 			return ReadFailure{}, fmt.Errorf("too_broad error lacks its limit or count")
 		}
 		f.Limit, f.Count = *raw.Limit, *raw.Count
-	case ReadInvalid:
+	case ReadInvalid, ReadNotVisible:
 		f.Pointer = raw.Pointer
 	}
 	return f, nil
 }
 
 // CheckReadResult checks a Read's result (schema/read_result.json) answers
-// reads: as_of and stats, and one result for each read, in order, either
+// reads: asked_at and stats, and one result for each read, in order, either
 // its answer, of the read's kind, or its failure, whole. An entity answer's
 // failed parts must be whole too. The result goes back to the caller as the
 // agent wrote it; fields this contract doesn't name are left alone.
 func CheckReadResult(data []byte, reads Reads) error {
 	var result struct {
-		AsOf    *string `json:"as_of"`
+		AskedAt *string `json:"asked_at"`
 		Results []struct {
 			OK    json.RawMessage `json:"ok"`
 			Error json.RawMessage `json:"error"`
@@ -212,8 +403,8 @@ func CheckReadResult(data []byte, reads Reads) error {
 		return fmt.Errorf("read read result: %w", err)
 	}
 	switch {
-	case result.AsOf == nil:
-		return errors.New("read result has no as_of")
+	case result.AskedAt == nil:
+		return errors.New("read result has no asked_at")
 	case result.Stats == nil || result.Stats.Instances == nil || result.Stats.WallMS == nil:
 		return errors.New("read result has no stats")
 	case len(result.Results) != reads.Len():
@@ -252,4 +443,23 @@ func CheckReadResult(data []byte, reads Reads) error {
 		}
 	}
 	return nil
+}
+
+// ParseReadView reads the answer to one view read out of its result.
+func ParseReadView(result string) (ReadView, error) {
+	var parsed struct {
+		Results []struct {
+			OK *struct {
+				ReadView
+				Kind string `json:"kind"`
+			} `json:"ok"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(result), &parsed); err != nil {
+		return ReadView{}, err
+	}
+	if len(parsed.Results) != 1 || parsed.Results[0].OK == nil || parsed.Results[0].OK.Kind != "view" {
+		return ReadView{}, errors.New("the result holds no view")
+	}
+	return parsed.Results[0].OK.ReadView, nil
 }

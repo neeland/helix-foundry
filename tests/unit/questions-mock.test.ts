@@ -251,6 +251,7 @@ describe("mock questions", () => {
       ["query", "recorded", "e8"],
       ["query", "recorded", "e9"],
       ["helix_query", "recorded", "e10"],
+      ["history_of", "recorded", "e11"],
       ["answer", "failed", undefined],
       ["answer", "ended", undefined],
     ]);
@@ -320,12 +321,45 @@ describe("mock questions", () => {
       "result",
       "result",
       "result",
+      "version",
     ]);
     // The answer cites what the graph query counted, as a result.
     expect(view.sources[8]!.citation).toEqual({
       marker: "c11",
       evidence_id: "e10",
       target: { result: { evidence_id: "e10" } },
+    });
+    // And the signed_on its history read shows, with when it held (4.7.0):
+    // the day a document gave it, as that day, from the next midnight UTC.
+    const built = (await call("GET", `${O}/loads/${load}`)).body.load;
+    const contract = {
+      type: "Contract",
+      id: "master services agreement",
+    };
+    expect(view.sources.at(-1)!.citation).toEqual({
+      marker: "c12",
+      evidence_id: "e11",
+      target: {
+        version: {
+          tx: load,
+          at: built.finishedAt,
+          of: { prop: { entity: contract, prop: "signed_on" } },
+          valid: {
+            from: "2026-10-02T00:00:00Z",
+            day: "2026-10-01",
+          },
+        },
+      },
+    });
+    // As the model wrote it, by handle.
+    expect(
+      (
+        stream.steps.at(-1)!.input as {
+          citations: { marker: string; target: unknown }[];
+        }
+      ).citations.find((c) => c.marker === "c12")!.target,
+    ).toMatchObject({
+      version: { of: { prop: { entity: "n2", prop: "signed_on" } } },
     });
     expect(result.answer.blocks[1]).toMatchObject({
       list: expect.arrayContaining(["The load holds 1 Contract entity [c11]"]),
@@ -478,8 +512,71 @@ describe("mock questions", () => {
     // Stored as the canonical EntityRef the worker sends the engine.
     expect(q.focusJson).toBe('{"type":"Customer","id":"cus_GLOBEX01"}');
     expect(
-      contractErrors("ask_request#/$defs/EntityRef", JSON.parse(q.focusJson)),
+      contractErrors(
+        "ask_request#/$defs/EntityLookup",
+        JSON.parse(q.focusJson),
+      ),
     ).toEqual([]);
+    // By its key's plain value or a name, the type optional (contract 4.27.0).
+    for (const [focusJson, stored] of [
+      [
+        '{"key": "cus_GLOBEX01", "type": "Customer"}',
+        '{"type":"Customer","key":"cus_GLOBEX01"}',
+      ],
+      ['{"name": "Globex"}', '{"name":"Globex"}'],
+    ]) {
+      const asked = (await ask({ focusJson, clientToken: focusJson })).body
+        .question;
+      expect(asked.focusJson).toBe(stored);
+    }
+  });
+
+  it("asks as of a day: kept, echoed, the same token only the same day", async () => {
+    await loaded();
+    const q = (await ask({ validAt: "2026-03-01", clientToken: "dated" })).body
+      .question;
+    expect(q.validAt).toBe("2026-03-01");
+    expect((await call("GET", `${Q}/${q.id}`)).body.question.validAt).toBe(
+      "2026-03-01",
+    );
+    expect(
+      (await call("GET", Q)).body.questions.find((x: any) => x.id === q.id)
+        .validAt,
+    ).toBe("2026-03-01");
+    expect(
+      (await ask({ validAt: "2026-03-01", clientToken: "dated" })).body.question
+        .id,
+    ).toBe(q.id);
+    expect(refusal(await ask({ clientToken: "dated" }))).toEqual([
+      400,
+      "client_token was already used for another question",
+    ]);
+    expect((await ask({})).body.question).not.toHaveProperty("validAt");
+    // A thread is asked as of one day.
+    expect(
+      (await ask({ validAt: "2026-03-01", threadId: q.id, clientToken: "f1" }))
+        .status,
+    ).toBe(200);
+    for (const validAt of [undefined, "2026-03-02"])
+      expect(
+        refusal(
+          await ask({ validAt, threadId: q.id, clientToken: `f-${validAt}` }),
+        ),
+      ).toEqual([
+        400,
+        "a thread is asked as of one day: give its valid_at (empty for now)",
+      ]);
+    // Today in UTC is the latest day; a day that isn't one is refused.
+    expect((await ask({ validAt: "2026-10-19" })).status).toBe(200);
+    expect(refusal(await ask({ validAt: "2026-10-20" }))).toEqual([
+      400,
+      "valid_at 2026-10-20 is after today (2026-10-19, UTC): no load records the future",
+    ]);
+    for (const day of ["2026-3-1", "2026-02-30", "soon"])
+      expect(refusal(await ask({ validAt: day }))).toEqual([
+        400,
+        `valid_at "${day}" is not a date, YYYY-MM-DD`,
+      ]);
   });
 
   it("refuses what it can't ask about", async () => {
@@ -514,7 +611,7 @@ describe("mock questions", () => {
     ).toBe(200);
     const FOCUS = [
       400,
-      'focus_json: a focus is {"type": ..., "id": ...}, both set',
+      'focus_json: a focus is {"type", "id"}, {"type"?, "key"} or {"type"?, "name"}: exactly one of id, key and name, an id with its type, a key a string, an integer or an object of them',
     ];
     for (const focusJson of [
       '{"type":"A"}',
@@ -523,6 +620,11 @@ describe("mock questions", () => {
       '{"type":"A","id":1}',
       '{"type":"A","id":"b"} {}',
       "null",
+      '{"id":"b"}',
+      '{"key":1.5}',
+      '{"key":"a","name":"b"}',
+      '{"name":"  "}',
+      '{"key":{}}',
     ])
       expect(
         await refused({
@@ -668,10 +770,16 @@ describe("mock questions", () => {
     const cannot = await end("cannot_answer");
     await fitsContract(cannot.id);
     expect(cannot.status).toBe("cannot_answer");
+    // From 4.7.0 every decline says its kind, the model's call as its result.
     expect(parseAskResult(cannot.resultJson)).toMatchObject({
       status: "cannot_answer",
       gap: expect.stringContaining("signed_by"),
+      kind: "undeclared_relation",
     });
+    const declined = (await call("GET", `${Q}/${cannot.id}/events`)).body.events
+      .map((e: { eventJson: string }) => JSON.parse(e.eventJson))
+      .find((e: { tool?: string }) => e.tool === "cannot_answer");
+    expect(declined.input).toMatchObject({ kind: "undeclared_relation" });
     const stopped = await end("budget_exhausted");
     await fitsContract(stopped.id);
     expect(stopped).toMatchObject({ status: "failed", usdMicros: "500000" });
@@ -680,7 +788,9 @@ describe("mock questions", () => {
     const failed = await end("failed");
     await fitsContract(failed.id);
     expect(failed.status).toBe("failed");
-    expect(failed.error).toBe("the model could not be reached; ask again");
+    expect(failed.error).toBe(
+      "the model provider is busy; try again in a minute",
+    );
     expect(parseAskResult(failed.resultJson)).toMatchObject({
       status: "failed",
       reason: "model_failed",
@@ -707,5 +817,121 @@ describe("mock questions", () => {
     later(10_000);
     const kept = JSON.parse((await fitsContract(stopped.id)).resultJson);
     expect(kept.queries[0].output).toMatchObject({ kind: "rows", total: 2 });
+  });
+
+  it("answers which invoices are billed, unpaid or overdue from the invoices alone", async () => {
+    const { load } = await loaded();
+    Object.assign(config, { askStepMs: 10 });
+    const q = (
+      await ask({
+        loadId: load,
+        question:
+          "Which invoices are billed to each account, and which are unpaid or overdue?",
+      })
+    ).body.question;
+    later(10_000);
+    const done = await fitsContract(q.id);
+    expect(done).toMatchObject({ status: "answered", loadId: load });
+    // It reads the load, then two queries, then answers once.
+    const stream = reduceEvents(
+      EMPTY_STREAM,
+      (await call("GET", `${Q}/${q.id}/events`)).body,
+    );
+    expect(
+      stream.steps.map((s) => [
+        s.tool,
+        s.result?.kind,
+        s.result?.kind === "recorded" ? s.result.evidenceId : undefined,
+      ]),
+    ).toEqual([
+      ["load_profile", "recorded", "e1"],
+      ["query", "recorded", "e2"],
+      ["query", "recorded", "e3"],
+      ["answer", "ended", undefined],
+    ]);
+    const result = parseAskResult(done.resultJson)!;
+    if (result.status !== "answered") throw new Error(result.status);
+    expect(result.queries.map((r) => r.evidence_id)).toEqual(["e2", "e3"]);
+    expect(queryText(result.queries[0]!.query).path).toBe(
+      "Invoice → billed_to → Customer",
+    );
+    // Unpaid or overdue: neither paid, void nor a draft, as three tests (the
+    // read contract has no `in`).
+    expect(result.queries[1]!.query.start.where).toEqual([
+      { prop: "status", op: "!=", value: "paid" },
+      { prop: "status", op: "!=", value: "void" },
+      { prop: "status", op: "!=", value: "draft" },
+    ]);
+    // Every invoice with the account it bills, by account; then the unpaid
+    // or overdue ones by status, as the engine gives groups.
+    const [rows, owing] = result.queries.map((r) => r.output);
+    if (rows?.kind !== "rows") throw new Error("no rows");
+    expect(rows.total).toBe(65);
+    expect(rows.rows[0]!.cells.slice(0, 2)).toEqual([
+      expect.objectContaining({ type: "Customer" }),
+      expect.objectContaining({ type: "Invoice" }),
+    ]);
+    const accounts = rows.rows.map(
+      (r) => (r.cells[0] as { name: string }).name,
+    );
+    expect(accounts).toEqual([...accounts].sort());
+    expect(owing).toEqual({
+      kind: "group_count",
+      groups: [
+        { value: { untrusted: "open" }, count: 9 },
+        { value: { untrusted: "uncollectible" }, count: 7 },
+      ],
+      total_groups: 2,
+    });
+    // Each after the paragraph that introduces it: a table, then bars.
+    expect(result.answer.visuals).toEqual([
+      {
+        evidence_id: "e2",
+        after: 0,
+        kind: "table",
+        title: "Invoices by account",
+      },
+      {
+        evidence_id: "e3",
+        after: 1,
+        kind: "bar",
+        title: "Unpaid or overdue invoices",
+      },
+    ]);
+    const plans = drawable(result).map((d) =>
+      visualPlan(d.output, d.query, d.visual),
+    );
+    expect(plans.map((p) => [p.kind, p.title])).toEqual([
+      ["table", "Invoices by account"],
+      ["chart", "Unpaid or overdue invoices"],
+    ]);
+    // It says how it reads the words the load has nothing for.
+    expect(result.answer.blocks[0]).toEqual({
+      para: expect.stringContaining("no subscriptions or due dates"),
+    });
+    expect(result.answer.blocks[1]).toEqual({
+      para: expect.stringMatching(/^16 of them are unpaid or overdue/),
+    });
+    const view = answerView(result.answer.blocks, result.citations);
+    expect(view.sources.map((s) => Object.keys(s.citation.target)[0])).toEqual([
+      "result",
+      "result",
+      "entity",
+    ]);
+    expect(result.citations[2]!.target).toMatchObject({
+      entity: { type: "Customer" },
+    });
+    // Without visuals, as a 3.10.0 engine: no outputs, no visuals.
+    Object.assign(config, { askVisuals: false });
+    const plain = (
+      await ask({ loadId: load, question: "How many invoices are overdue?" })
+    ).body.question;
+    later(10_000);
+    const old = JSON.parse((await fitsContract(plain.id)).resultJson);
+    expect(old.answer.visuals).toBe(undefined);
+    expect(old.queries.map((r: object) => "output" in r)).toEqual([
+      false,
+      false,
+    ]);
   });
 });

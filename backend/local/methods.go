@@ -33,12 +33,12 @@ var healthMethods = map[string]bool{
 func foundry(name string) string { return "/helix.foundry.v1.FoundryService/" + name }
 
 // methods are the methods a standalone install serves, with what is checked
-// of each: the directory, and what the Foundry site calls of Foundry's API.
+// of each: the directory, and what the Foundry site and the agents' tools
+// (package integration) call of Foundry's API.
 // The rest need what an install has not, so they are refused before a
-// handler runs (unsupported): plans and checkout, People enrichment's
-// lookups, and event sources' send tokens and batches, whose senders reach a
-// source through a door an install does not run (FoundryEventsService
-// included). It fails closed: a new method is refused until it is listed.
+// handler runs (unsupported); a test holds every method of every service to
+// being listed here or refused for a reason. It fails closed: a new method is
+// refused until it is listed.
 var methods = map[string]check{
 	directoryv1.DirectoryService_Whoami_FullMethodName:                   checkHandler,
 	directoryv1.DirectoryService_ListWorkspaces_FullMethodName:           checkHandler,
@@ -61,17 +61,32 @@ var methods = map[string]check{
 	foundry("ListConnectorSyncs"): checkWorkspace,
 	foundry("GetConnectorSync"):   checkWorkspace,
 
-	foundry("ListFoundryOntologies"):     checkWorkspace,
-	foundry("CreateFoundryOntology"):     checkTenant,
-	foundry("GetFoundryOntology"):        checkWorkspace,
-	foundry("DeleteFoundryOntology"):     checkOntology,
-	foundry("ListOntologyVersions"):      checkWorkspace,
-	foundry("GetOntologyVersion"):        checkWorkspace,
-	foundry("SetCurrentOntologyVersion"): checkWorkspace,
-	foundry("ReviseOntologyVersion"):     checkWorkspace,
-	foundry("GenerateOntology"):          checkWorkspace,
-	foundry("ListOntologyGenerations"):   checkWorkspace,
-	foundry("GetOntologyGeneration"):     checkWorkspace,
+	foundry("StartConnectorSignIn"):     checkWorkspace,
+	foundry("GetConnectorSignIn"):       checkWorkspace,
+	foundry("AuthorizeConnectorSignIn"): checkWorkspace,
+	foundry("FinishConnectorSignIn"):    checkWorkspace,
+
+	foundry("ListFoundryOntologies"):                 checkWorkspace,
+	foundry("CreateFoundryOntology"):                 checkTenant,
+	foundry("GetFoundryOntology"):                    checkWorkspace,
+	foundry("DeleteFoundryOntology"):                 checkOntology,
+	foundry("ListOntologyVersions"):                  checkWorkspace,
+	foundry("GetCurrentOntologyVersion"):             checkWorkspace,
+	foundry("CreateFoundryOntologyDocument"):         checkOntology,
+	foundry("CompleteFoundryOntologyDocumentUpload"): checkOntology,
+	foundry("CreateFoundryOntologyDocumentSet"):      checkOntology,
+	foundry("UpdateFoundryOntologyDocumentSet"):      checkOntology,
+	foundry("MoveFoundryOntologyDocument"):           checkOntology,
+	foundry("GetOntologyVersion"):                    checkWorkspace,
+	foundry("SetCurrentOntologyVersion"):             checkWorkspace,
+	foundry("ReviseOntologyVersion"):                 checkWorkspace,
+	foundry("GenerateOntology"):                      checkWorkspace,
+	foundry("ListOntologyGenerations"):               checkWorkspace,
+	foundry("GetOntologyGeneration"):                 checkWorkspace,
+	foundry("AnswerOntologyGeneration"):              checkWorkspace,
+	foundry("CancelOntologyGeneration"):              checkWorkspace,
+	foundry("ResearchFoundryCompany"):                checkWorkspace,
+	foundry("DraftFoundryGoal"):                      checkWorkspace,
 
 	foundry("ListFoundryDocuments"):          checkWorkspace,
 	foundry("CreateFoundryDocument"):         checkWorkspace,
@@ -117,6 +132,93 @@ var methods = map[string]check{
 	foundry("CancelFoundryQuestion"):     checkOntology,
 
 	foundry("SettleFoundryReview"):         checkWorkspace,
+	foundry("BatchSettleFoundryReviews"):   checkWorkspace,
 	foundry("ListFoundryReviewDecisions"):  checkOntology,
+	foundry("ListFoundryReviews"):          checkOntology,
 	foundry("DeleteFoundryReviewDecision"): checkWorkspace,
+	foundry("SettleFoundryReviewLabel"):    checkWorkspace,
+	foundry("ListFoundryReviewLabels"):     checkOntology,
+	foundry("GetFoundryReviewSummary"):     checkWorkspace,
+	foundry("ListFoundryReviewCards"):      checkOntology,
+	foundry("ListFoundryReviewSpotChecks"): checkOntology,
+	foundry("DrawFoundryReviewSpotChecks"): checkWorkspace,
+
+	foundry("ListFoundryHealFindings"):   checkOntology,
+	foundry("DismissFoundryHealFinding"): checkWorkspace,
+
+	// The Assistant: each handler reads the owner's own thread, turn or action.
+	foundry("SendFoundryAgentMessage"):    checkWorkspace,
+	foundry("ListFoundryAgentThreads"):    checkWorkspace,
+	foundry("GetFoundryAgentThread"):      checkWorkspace,
+	foundry("DeleteFoundryAgentThread"):   checkWorkspace,
+	foundry("ListFoundryAgentTurnEvents"): checkWorkspace,
+	foundry("CancelFoundryAgentTurn"):     checkWorkspace,
+	foundry("ExecuteFoundryAgentAction"):  checkWorkspace,
+	foundry("RefreshFoundryAgentAction"):  checkWorkspace,
+	foundry("DismissFoundryAgentAction"):  checkWorkspace,
+	// Where the Assistant runs, and the helpers that run it on the owner's
+	// subscription (agent_host.go).
+	foundry("GetFoundryAgentRuntime"):        checkWorkspace,
+	foundry("UpdateFoundryAgentRuntime"):     checkWorkspace,
+	foundry("CreateFoundryAgentHostPairing"): checkWorkspace,
+	foundry("RevokeFoundryAgentHost"):        checkWorkspace,
+	// The caller's source grants, which every Founder attempt reads for its
+	// Reach (agent.reachOf): the owner is never a grantee, so it answers so.
+	foundry("GetMyFoundryAccess"): checkWorkspace,
+
+	// Dashboards: each handler reads the workspace's own. An install
+	// publishes no public link (no door serves one).
+	foundry("ListFoundryDashboards"):             checkWorkspace,
+	foundry("GetFoundryDashboard"):               checkWorkspace,
+	foundry("CreateFoundryDashboard"):            checkWorkspace,
+	foundry("UpdateFoundryDashboard"):            checkWorkspace,
+	foundry("DeleteFoundryDashboard"):            checkWorkspace,
+	foundry("PinFoundryDashboard"):               checkWorkspace,
+	foundry("AddFoundryDashboardQuestionVisual"): checkWorkspace,
+	foundry("PreviewFoundryDashboardTile"):       checkWorkspace,
+	// Automations: each handler reads the workspace's own, and runs and
+	// changes only the owner's.
+	foundry("ListFoundryAutomations"):           checkWorkspace,
+	foundry("GetFoundryAutomation"):             checkWorkspace,
+	foundry("CreateFoundryAutomation"):          checkWorkspace,
+	foundry("UpdateFoundryAutomation"):          checkWorkspace,
+	foundry("DeleteFoundryAutomation"):          checkWorkspace,
+	foundry("ApproveFoundryAutomation"):         checkWorkspace,
+	foundry("PauseFoundryAutomation"):           checkWorkspace,
+	foundry("ResumeFoundryAutomation"):          checkWorkspace,
+	foundry("RunFoundryAutomation"):             checkWorkspace,
+	foundry("ListFoundryAutomationRuns"):        checkWorkspace,
+	foundry("GetFoundryAutomationRun"):          checkWorkspace,
+	foundry("CancelFoundryAutomationRun"):       checkWorkspace,
+	foundry("ListFoundryAutomationSuggestions"): checkWorkspace,
+
+	// Slack, through Helix's relay: the install's link to Helix and its
+	// Slack app's install there, the owner's own Slack account and the Slack
+	// users the owner lets ask it, read-only (each handler checks the owner,
+	// and reads the workspace's own install).
+	foundry("GetFoundrySlack"):          checkWorkspace,
+	foundry("StartFoundrySlackInstall"): checkWorkspace,
+	foundry("UpdateFoundrySlack"):       checkWorkspace,
+	foundry("ListFoundrySlackLinks"):    checkWorkspace,
+	foundry("PreviewFoundrySlackLink"):  checkWorkspace,
+	foundry("CreateFoundrySlackLink"):   checkWorkspace,
+	foundry("DeleteFoundrySlackLink"):   checkWorkspace,
+	foundry("SetFoundrySlackAccess"):    checkWorkspace,
+	foundry("GetFoundryRelay"):          checkWorkspace,
+	foundry("StartFoundryRelayLink"):    checkWorkspace,
+	foundry("CompleteFoundryRelayLink"): checkWorkspace,
+	foundry("UpdateFoundryRelay"):       checkWorkspace,
+	foundry("UnlinkFoundryRelay"):       checkWorkspace,
+
+	foundry("CreateFoundryWorkflow"):          checkOntology,
+	foundry("ListFoundryWorkflows"):           checkOntology,
+	foundry("GetFoundryWorkflow"):             checkOntology,
+	foundry("DeleteFoundryWorkflow"):          checkOntology,
+	foundry("StartFoundryWorkflowRun"):        checkOntology,
+	foundry("ListFoundryWorkflowRuns"):        checkOntology,
+	foundry("GetFoundryWorkflowRun"):          checkOntology,
+	foundry("FinishFoundryWorkflowRun"):       checkOntology,
+	foundry("ListFoundryWorkflowRunAccesses"): checkOntology,
+	foundry("GetFoundryWorkflowInsights"):     checkOntology,
+	foundry("AssessFoundryWorkflowRun"):       checkOntology,
 }

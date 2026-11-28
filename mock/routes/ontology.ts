@@ -1,5 +1,7 @@
 import type {
+  AgentDraftQuestion,
   AgentBundleDefinition,
+  AnswerOntologyGenerationRequest,
   OntologyEdit,
   ReviseOntologyVersionRequest,
   GenerateOntologyRequest,
@@ -25,6 +27,7 @@ import contractsBundle from "../fixtures/agent-bundle-contracts.json";
 import foundryDefinition from "../fixtures/foundry-definition.json";
 // The Sales graph: public.people, and version 2 enriching its people.
 import { PEOPLE, salesGraphBundle } from "../fixtures/sales-graph";
+import { viewOf } from "../graph/view";
 import { fail, id, now, ok, type MockRoute } from "../http";
 import { pruneDecisions } from "../review-decisions";
 import { config, onReset } from "../state";
@@ -91,26 +94,59 @@ import {
 // are test knobs, set with POST /__mock/config and reset with the mock, as is
 // `reviseOutcome` "budget": a revision measuring rules on a comparable load
 // is refused for its budget (./ontology-revise.ts).
+//
+// `ontologyQuestions: true` (or "time_zone", ZONE_QUESTIONS) has the agent ask before it drafts, as the
+// engine's blocking ask_user does (ENGINE_QUESTIONS, as the WFE gives
+// them): once it has run, a new generation waits (needs_input) with no
+// draft, still the ontology's one live generation, on round 1 of its
+// questions, until :answer for that round queues it again (checked as the
+// backend's agentquestion.Check checks, words included, ../agent-questions)
+// to run and draft as before from then, or :cancel ends it. Answers due `answersDueAt` (askedAt plus
+// ANSWER_DAYS) are given the agent's defaults on the next read, as the
+// worker does.
 
 import { aiModel, aiRefusal, draftFailure } from "./ai";
 import { currentLoadVersionId, liveJob, queueLoad } from "./loads";
 import { comparableSchema, reviseDefinition } from "./ontology-revise";
+import { fillFinding } from "./heal-fills";
+import { checkAnswers, type CheckedAnswer } from "../agent-questions";
+import {
+  ENGINE_QUESTIONS,
+  ZONE_QUESTIONS,
+  wfeQuestion,
+} from "../fixtures/generation-questions";
 
 type Outcome = "succeed" | "fail" | "retry" | "auth";
 type Knobs = {
   ontologyDatabaseHidden?: boolean;
+  // A new generation asks ENGINE_QUESTIONS before it drafts; "time_zone"
+  // asks ZONE_QUESTIONS instead.
+  ontologyQuestions?: boolean | "time_zone";
   ontologyStepMs?: number;
   ontologyOutcome?: Outcome;
   // "budget": measuring a revision's rules on a comparable load takes past
   // its budget.
   reviseOutcome?: "budget";
+  // Links every version declares to hold one value (`cardinality = "one"`),
+  // as a test's ontology would: what the site reads, and what loads and
+  // settles check.
+  oneValuedLinks?: string[];
 };
 const knobs = config as typeof config & Knobs;
 const STEP_MS = 1500,
   MAX_TABLES = 50,
   MAX_SETS = 20,
   MAX_GOAL = 2000,
+  ANSWER_DAYS = 7,
+  LIVE_GENERATION =
+    "an ontology generation is already queued, running or waiting for answers: answer or cancel it first",
   MODEL = "claude-opus-5-5";
+
+/** When a waiting generation's questions take the agent's defaults. */
+const answersDue = (g: OntologyGeneration) =>
+  new Date(
+    Date.parse(g.askedAt!) + ANSWER_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
 
 type StoredVersion = OntologyVersion & {
   workspaceId: string;
@@ -123,6 +159,10 @@ type StoredGeneration = OntologyGeneration & { ontologyId: string };
 type Plan = {
   stepMs: number;
   outcome: Outcome;
+  // What it asks once it has run, until answered.
+  asks?: false | AgentDraftQuestion[];
+  // When its run is timed from: its creation, else when it was answered.
+  from?: number;
   revision?: ReviseOntologyVersionRequest & { overBudget: boolean };
 };
 
@@ -409,21 +449,54 @@ function seed() {
     [RENEWALS, "ver_renewals_1"],
   ]);
   state.plans.clear();
+  delete knobs.ontologyQuestions;
   delete knobs.ontologyStepMs;
   delete knobs.ontologyOutcome;
   delete knobs.reviseOutcome;
+  delete knobs.oneValuedLinks;
 }
 onReset(seed);
 
-/** An ontology's version with its definition, for other mocks. */
+/**
+ * An ontology's version with its definition, for other mocks, with the
+ * links `oneValuedLinks` names holding one value.
+ */
 export function ontologyVersion(
   ontologyId: string,
   versionId: string,
 ): StoredVersion | undefined {
-  return state.versions.find(
+  const v = state.versions.find(
     (v) => v.ontologyId === ontologyId && v.id === versionId,
   );
+  const toml = v?.definition?.ontology_toml;
+  if (!v || !knobs.oneValuedLinks?.length || typeof toml !== "string") return v;
+  const one = knobs.oneValuedLinks.reduce(
+    (t, link) =>
+      t.replace(
+        new RegExp(
+          `(\\[links\\.${link}\\]\\n(?:[^\\[\\n][^\\n]*\\n|\\n)*?)cardinality = "many"`,
+        ),
+        '$1cardinality = "one"',
+      ),
+    toml,
+  );
+  return { ...v, definition: { ...v.definition, ontology_toml: one } };
 }
+/**
+ * For ./access.ts: what a version's generation drafted from (its tables and
+ * table files), as a load of it reads; undefined for a version without one.
+ */
+export function versionInputs(ontologyId: string, versionId: string) {
+  const v = ontologyVersion(ontologyId, versionId),
+    g = state.generations.find((x) => x.id === v?.generationId);
+  return v && g
+    ? {
+        tables: g.tables || [],
+        documents: (g.documents || []).flatMap((d) => (d.id ? [d.id] : [])),
+      }
+    : undefined;
+}
+
 /**
  * A version's scope as the WFE stores it: the sets given that are live in
  * the workspace, in their order, once each.
@@ -435,6 +508,11 @@ const liveScope = (workspaceId: string, ids: readonly string[]) =>
 /** The document sets a version of the ontology reads; none for no version. */
 export const versionScope = (ontologyId: string, versionId: string) =>
   ontologyVersion(ontologyId, versionId)?.documentSetIds || [];
+/** An ontology's versions, newest first, for other mocks. */
+export const ontologyVersions = (ontologyId: string) =>
+  state.versions
+    .filter((v) => v.ontologyId === ontologyId)
+    .sort((a, b) => b.version - a.version);
 /** An ontology's current version id, or undefined. */
 export const currentVersionOf = (ontologyId: string) =>
   state.current.get(ontologyId);
@@ -442,13 +520,44 @@ export const currentVersionOf = (ontologyId: string) =>
 const live = (g: OntologyGeneration) =>
   g.status === "ONTOLOGY_GENERATION_STATUS_QUEUED" ||
   g.status === "ONTOLOGY_GENERATION_STATUS_RUNNING";
+// The ontology's one live generation, as the backend's active key holds
+// it: live, or waiting for answers.
+const holds = (g: OntologyGeneration) =>
+  live(g) || g.status === "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT";
+
+/**
+ * An ontology's drafts (not revisions) that ended, oldest first, with how:
+ * what an automation's generation_finished trigger looks for
+ * (./automations.ts). As the backend's, a draft waiting on its questions
+ * hasn't ended, and one cancelled is no draft that finished.
+ */
+export function draftsEnded(ontologyId: string) {
+  return state.generations
+    .filter((g) => g.ontologyId === ontologyId && !g.revision)
+    .map((g) => (advance(g), g))
+    .filter(
+      (g) =>
+        (g.status === "ONTOLOGY_GENERATION_STATUS_SUCCEEDED" ||
+          g.status === "ONTOLOGY_GENERATION_STATUS_FAILED") &&
+        g.finishedAt,
+    )
+    .map((g) => ({
+      id: g.id,
+      at: Date.parse(g.finishedAt!),
+      outcome:
+        g.status === "ONTOLOGY_GENERATION_STATUS_SUCCEEDED"
+          ? "succeeded"
+          : "failed",
+    }))
+    .sort((a, b) => a.at - b.at);
+}
 
 /** An ontology is deleted: its live generation fails, as the backend ends it. */
 export function generationsEnded(ontologyId: string) {
   for (const g of state.generations)
-    if (g.ontologyId === ontologyId && live(g)) {
+    if (g.ontologyId === ontologyId && holds(g)) {
       advance(g);
-      if (live(g))
+      if (holds(g))
         Object.assign(g, {
           status: "ONTOLOGY_GENERATION_STATUS_FAILED",
           error: "the ontology was deleted",
@@ -479,19 +588,48 @@ function sampleDraft(
   return JSON.parse(text);
 }
 
+/** Keeps a waiting generation's answers and queues it to draft on from now. */
+function resume(g: StoredGeneration, answers: CheckedAnswer[]) {
+  g.questions = (g.questions || []).map((q) => {
+    const answer = answers.find((a) => a.questionId === q.id);
+    if (!answer) return q;
+    return "left" in answer ? { ...q, leftToAgent: true } : { ...q, answer };
+  });
+  Object.assign(g, {
+    status: "ONTOLOGY_GENERATION_STATUS_QUEUED",
+    attempts: 0,
+    error: "",
+    nextAttemptAt: now(),
+  });
+  Object.assign(state.plans.get(g.id)!, { asks: false, from: Date.now() });
+}
+
 // Moves a generation along its plan: queued, running, then done; a retry
-// runs a second time after waiting a step.
+// runs a second time after waiting a step. One that asks waits for answers
+// after it has run, and is answered with the defaults once they are due.
 function advance(g: StoredGeneration) {
   const plan = state.plans.get(g.id);
+  if (
+    plan &&
+    g.status === "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT" &&
+    Date.now() >= Date.parse(answersDue(g))
+  ) {
+    // Every question is left to the agent: nothing to refuse.
+    const defaults = checkAnswers(g.questions || [], [], true);
+    if (typeof defaults !== "string") resume(g, defaults);
+  }
   if (!plan || !live(g)) return;
   const step = plan.stepMs,
-    elapsed = Date.now() - Date.parse(g.createdAt!);
-  const run = (attempts: number, from: number) => {
-    if (elapsed >= from && (g.attempts || 0) < attempts)
+    from = plan.from ?? Date.parse(g.createdAt!),
+    elapsed = Date.now() - from,
+    // A time `ms` into its plan.
+    stamp = (ms: number) => new Date(from + ms).toISOString();
+  const run = (attempts: number, start: number) => {
+    if (elapsed >= start && (g.attempts || 0) < attempts)
       Object.assign(g, {
         status: "ONTOLOGY_GENERATION_STATUS_RUNNING",
         attempts,
-        startedAt: g.startedAt || at(g.createdAt!, from),
+        startedAt: g.startedAt || stamp(start),
       });
   };
   run(1, step);
@@ -506,13 +644,24 @@ function advance(g: StoredGeneration) {
         error: plan.revision
           ? "the ontology agent could not finish the revision; Helix will retry"
           : "the ontology agent is unavailable; Helix will retry",
-        nextAttemptAt: at(g.createdAt!, 3 * step),
+        nextAttemptAt: stamp(3 * step),
       });
     run(2, 3 * step);
     if (elapsed < 4 * step) return;
     end = 4 * step;
   }
-  const finishedAt = at(g.createdAt!, end);
+  const finishedAt = stamp(end);
+  // As the engine's blocking ask_user: the turn ends with questions and no
+  // draft, and the generation waits for answers.
+  if (plan.asks) {
+    Object.assign(g, {
+      status: "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT",
+      questions: plan.asks.map(wfeQuestion),
+      questionRound: (g.questionRound || 0) + 1,
+      askedAt: finishedAt,
+    });
+    return;
+  }
   if (plan.outcome === "fail" || plan.outcome === "auth") {
     Object.assign(g, {
       status: "ONTOLOGY_GENERATION_STATUS_FAILED",
@@ -691,15 +840,25 @@ const listed = (v: StoredVersion): OntologyVersion => ({
 });
 // For a caller who can't query the ontology's database (the
 // `ontologyDatabaseHidden` knob), a revised version's draft items go without
-// their cards, which Revise measured on its load, as the backend answers.
-const full = (v: StoredVersion): OntologyVersion => {
+// their cards, which Revise measured on its load, as the backend answers; a
+// grantee's (`granted`) go without any draft's cards, and its definition
+// without what drafting found and cost.
+const full = (v: StoredVersion, granted = false): OntologyVersion => {
   const definition = structuredClone(v.definition) as AgentBundleDefinition &
     Record<string, unknown>;
   const items = Object.values(definition.draft?.draft?.items || {});
   const hidden =
-    !!knobs.ontologyDatabaseHidden && !!definition.parent_version_id;
+    granted ||
+    (!!knobs.ontologyDatabaseHidden && !!definition.parent_version_id);
   const withheld = hidden && items.some((i) => i.card != null);
   if (hidden) for (const i of items) delete i.card;
+  if (granted) {
+    for (const i of items) delete (i as Record<string, unknown>).rationale;
+    delete definition.summary;
+    delete definition.usage;
+    delete definition.rules;
+    delete definition.parent_version_id;
+  }
   return {
     ...listed(v),
     definition,
@@ -729,6 +888,13 @@ const generationOut = (
   startedAt: g.startedAt || null,
   finishedAt: g.finishedAt || null,
   nextAttemptAt: g.nextAttemptAt || null,
+  questions: structuredClone(g.questions || []),
+  questionRound: g.questionRound || 0,
+  askedAt: g.askedAt || null,
+  answersDueAt:
+    g.status === "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT"
+      ? answersDue(g)
+      : null,
   documentSetIds: [...(g.documentSetIds || [])],
   documents: (g.documents || []).map((d) => ({ ...d })),
   sample: g.sample || "",
@@ -835,11 +1001,7 @@ export const ontologyRoutes: MockRoute[] = [
         return enrichmentUnavailable();
       const mine = state.generations.filter((g) => g.ontologyId === scope.o.id);
       mine.forEach(advance);
-      if (mine.some(live))
-        return fail(
-          "ALREADY_EXISTS",
-          "an ontology generation is already queued or running",
-        );
+      if (mine.some(holds)) return fail("ALREADY_EXISTS", LIVE_GENERATION);
       const createdAt = now();
       const g: StoredGeneration = {
         id: id("gen"),
@@ -893,10 +1055,31 @@ export const ontologyRoutes: MockRoute[] = [
     handle: (req) => {
       const scope = ontologyOf(req);
       if (!isScope(scope)) return scope;
+      // A grantee reads only its load's version, without what drafting it
+      // found and cost.
       const v = ontologyVersion(scope.o.id, req.params.id!);
-      return v
-        ? ok({ version: full(v) } satisfies OntologyVersionResponse)
-        : fail("NOT_FOUND", "ontology version not found");
+      if (!v || (req.grantee && v.id !== req.grantee.load?.versionId))
+        return fail("NOT_FOUND", "ontology version not found");
+      const version = full(v, !!req.grantee);
+      // Of a load it holds only some of: the version as its sources fill it,
+      // and nothing else of the definition.
+      if (req.grantee?.load?.partial) {
+        const def = version.definition as Record<string, unknown>;
+        const view = viewOf(
+          req.grantee.visibility(scope.o.id),
+          String(def.ontology_toml || ""),
+          String(def.mappings_toml || ""),
+        );
+        version.definition = {
+          format: def.format,
+          status: def.status,
+          ontology_toml: view.ontologyToml,
+          mappings_toml: view.mappingsToml,
+        };
+        version.generationId = "";
+        version.documentSetIds = [];
+      }
+      return ok({ version } satisfies OntologyVersionResponse);
     },
   },
   {
@@ -921,6 +1104,9 @@ export const ontologyRoutes: MockRoute[] = [
         );
       state.current.set(scope.o.id, v.id);
       pruneDecisions(scope.o.id, v);
+      // A finding's Add this link: the current load moves to the version.
+      if (body.fillFinding)
+        fillFinding(scope.o.id, body.fillFinding, v.id, v.version || 0);
       return ok({ version: full(v) } satisfies OntologyVersionResponse);
     },
   },
@@ -977,11 +1163,7 @@ export const ontologyRoutes: MockRoute[] = [
       // tables, then the sets.
       const mine = state.generations.filter((g) => g.ontologyId === o.id);
       mine.forEach(advance);
-      if (mine.some(live))
-        return fail(
-          "ALREADY_EXISTS",
-          "an ontology generation is already queued or running",
-        );
+      if (mine.some(holds)) return fail("ALREADY_EXISTS", LIVE_GENERATION);
       const connectors = workspaceConnectors(m.workspaceId);
       const unknown = wanted.find((w) => !connectors.some((c) => c.id === w));
       if (unknown) return fail("NOT_FOUND", `connector ${unknown} not found`);
@@ -1095,7 +1277,7 @@ export const ontologyRoutes: MockRoute[] = [
       if (!count && !textDocumentCount(m.workspaceId, documentSetIds))
         return fail(
           "FAILED_PRECONDITION",
-          "connect your data or upload documents first: a generation reads at least one synced table, one CSV, TSV, JSON, JSONL or Parquet file that has been read, or one document set holding Markdown, MDX, text or a PDF whose text has been read",
+          "connect your data or upload documents first: a generation reads at least one synced table, one CSV, TSV, JSON, JSONL or Parquet file that has been read, or one document set holding Markdown, MDX, text, a WebVTT transcript or a PDF whose text has been read",
         );
       if (count > MAX_TABLES)
         return fail(
@@ -1124,6 +1306,13 @@ export const ontologyRoutes: MockRoute[] = [
       state.plans.set(g.id, {
         stepMs: knobs.ontologyStepMs ?? STEP_MS,
         outcome: knobs.ontologyOutcome ?? "succeed",
+        // The sample's draft is ready-made: no agent asks.
+        asks:
+          !!knobs.ontologyQuestions &&
+          !sample &&
+          (knobs.ontologyQuestions === "time_zone"
+            ? ZONE_QUESTIONS
+            : ENGINE_QUESTIONS),
       });
       return ok({
         generation: generationOut(g),
@@ -1143,6 +1332,72 @@ export const ontologyRoutes: MockRoute[] = [
       return ok({
         generations: generations.map((g) => generationOut(g, { listed: true })),
       } satisfies ListOntologyGenerationsResponse);
+    },
+  },
+  {
+    method: "POST",
+    path: `${BASE}/generations/{id}:answer`,
+    handle: (req) => {
+      const scope = ontologyOf(req, true);
+      if (!isScope(scope)) return scope;
+      const body = (req.body || {}) as Partial<AnswerOntologyGenerationRequest>;
+      if (!Number.isInteger(body.round) || body.round! < 1)
+        return fail(
+          "INVALID_ARGUMENT",
+          "round is required: the generation's question_round the answers are for",
+        );
+      const g = state.generations.find(
+        (x) => x.ontologyId === scope.o.id && x.id === req.params.id,
+      );
+      if (!g) return fail("NOT_FOUND", "ontology generation not found");
+      advance(g);
+      if (g.status !== "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT")
+        return fail(
+          "FAILED_PRECONDITION",
+          "this generation isn't waiting for answers",
+        );
+      if (body.round !== g.questionRound)
+        return fail(
+          "FAILED_PRECONDITION",
+          `these answers are for round ${body.round ?? 0} of the agent's questions, and it waits on round ${g.questionRound}: read its questions again`,
+        );
+      const given = body.answers ?? [];
+      // The answers, then an AI provider, as the backend checks them.
+      const answers = checkAnswers(
+        g.questions || [],
+        given,
+        body.useDefaults === true,
+      );
+      if (typeof answers === "string") return fail("INVALID_ARGUMENT", answers);
+      const unset = aiRefusal(scope.m.workspaceId);
+      if (unset) return unset;
+      resume(g, answers);
+      return ok({
+        generation: generationOut(g),
+      } satisfies OntologyGenerationResponse);
+    },
+  },
+  {
+    method: "POST",
+    path: `${BASE}/generations/{id}:cancel`,
+    handle: (req) => {
+      const scope = ontologyOf(req, true);
+      if (!isScope(scope)) return scope;
+      const g = state.generations.find(
+        (x) => x.ontologyId === scope.o.id && x.id === req.params.id,
+      );
+      if (!g) return fail("NOT_FOUND", "ontology generation not found");
+      advance(g);
+      if (!holds(g))
+        return fail("FAILED_PRECONDITION", "this generation already ended");
+      Object.assign(g, {
+        status: "ONTOLOGY_GENERATION_STATUS_CANCELLED",
+        finishedAt: now(),
+      });
+      state.plans.delete(g.id);
+      return ok({
+        generation: generationOut(g),
+      } satisfies OntologyGenerationResponse);
     },
   },
   {

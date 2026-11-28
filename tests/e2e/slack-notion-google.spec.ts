@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { dataTree, expect, signIn, test } from "./support/mock";
+import { dataTree, expect, signIn, test, chooseKeyForm } from "./support/mock";
 
 // Slack, Notion and Google Workspace, each connected end to end: its
 // guide and form, the WFE's refusals and what the credential can't read,
@@ -50,6 +50,13 @@ async function openPicker(page: Page, kind: string) {
   await page.getByRole("button", { name: "Add data" }).first().click();
   await dialog(page).getByRole("button", { name: kind, exact: true }).click();
   await expect(dialog(page)).toHaveAttribute("aria-label", kind);
+  // Each signs in too, and Slack reads through Helix's Slack app: these are
+  // their keys' forms.
+  if (kind === "Slack")
+    await dialog(page)
+      .getByRole("radio", { name: "Use your own app’s token" })
+      .click();
+  else await chooseKeyForm(dialog(page));
 }
 
 /**
@@ -61,14 +68,17 @@ async function openInTree(
   name: string,
   tables: number,
   setName: string,
+  // Every set of the connection, in the tree's order, after its tables.
+  sets = [setName],
 ) {
   const row = connection(page, name);
   await expect(row).toBeVisible(SYNCED);
   await row.locator(":scope > .dt-row .dt-toggle").click();
   await expect(row).toHaveAttribute("aria-expanded", "true");
   const rows = row.locator(":scope > [role=group] > [role=treeitem]");
-  await expect(rows).toHaveCount(tables + 1);
-  await expect(rows.last()).toHaveAccessibleName(setName);
+  await expect(rows).toHaveCount(tables + sets.length);
+  for (const [i, s] of sets.entries())
+    await expect(rows.nth(tables + i)).toHaveAccessibleName(s);
   const own = folder(page, setName);
   await own.locator(":scope > .dt-row").click();
   await expect(own).toHaveAttribute("aria-expanded", "true");
@@ -91,7 +101,9 @@ test("connects Slack, says which scope its token lacks, and keeps a document per
     "channels:read and channels:history for public channels, groups:read and groups:history for private ones",
   );
   await expect(guide).toContainText("/invite @Helix Foundry");
-  await expect(guide).toContainText("Direct messages are never read.");
+  await expect(guide).toContainText(
+    "Direct messages are never read, nor are the answers of Helix’s own Slack app.",
+  );
   const tokenField = dialog(page).getByLabel("Bot token");
   await expect(tokenField).toHaveAttribute("placeholder", "xoxb-…");
   await expect(dialog(page).getByLabel("Days of history")).toHaveValue("90");
@@ -139,6 +151,9 @@ test("connects Slack, says which scope its token lacks, and keeps a document per
     dialog(page).getByRole("list", { name: "Warnings" }),
   ).toHaveCount(0);
   await dialog(page).getByRole("button", { name: "Connect and sync" }).click();
+  await dialog(page)
+    .getByRole("button", { name: /^Open / })
+    .click();
 
   await expect(page).toHaveURL(/\/data\/connections\/conn_/);
   await expect(
@@ -158,7 +173,7 @@ test("connects Slack, says which scope its token lacks, and keeps a document per
   const documents = conversations.getByRole("link");
   await expect(documents).toHaveCount(50);
   await expect(documents.first()).toHaveText(
-    /^#(general|sales|support|engineering), \d{4}-\d{2}-\d{2}$/,
+    /^#(general|sales|support|engineering|leadership), \d{4}-\d{2}-\d{2}$/,
   );
   // A channel day's page: its messages, from Slack.
   await documents.first().click();
@@ -186,6 +201,7 @@ test("connects Notion, shows its databases' first rows, and keeps its pages as d
   // The Helix MCP's connector link opens Notion's form.
   await page.goto("/data?add=notion");
   await expect(dialog(page)).toHaveAttribute("aria-label", "Notion");
+  await chooseKeyForm(dialog(page));
   const guide = dialog(page).locator(".connection-guide");
   await expect(
     guide.getByRole("link", { name: "Integrations in Notion" }),
@@ -236,6 +252,9 @@ test("connects Notion, shows its databases' first rows, and keeps its pages as d
   await expect(preview.locator("tbody tr")).toHaveCount(5);
   await expect(preview.locator("tbody tr").first()).toContainText("Globex");
   await dialog(page).getByRole("button", { name: "Connect and sync" }).click();
+  await dialog(page)
+    .getByRole("button", { name: /^Open / })
+    .click();
 
   await expect(
     page.getByRole("heading", { level: 1, name: "Notion" }),
@@ -270,7 +289,7 @@ test("connects Notion, shows its databases' first rows, and keeps its pages as d
   expect(await page.content()).not.toContain(secret);
 });
 
-test("connects Google Workspace, keeps its stored key on an edit, and keeps its Docs as documents", async ({
+test("connects Google Workspace, keeps its stored key on an edit, and keeps its Docs and transcripts as documents", async ({
   page,
 }) => {
   const key = (email = "foundry@acme-data.iam.gserviceaccount.com") =>
@@ -336,6 +355,9 @@ test("connects Google Workspace, keeps its stored key on an edit, and keeps its 
   await runTest(page);
   await expect(listed(objects)).toHaveCount(5);
   await dialog(page).getByRole("button", { name: "Connect and sync" }).click();
+  await dialog(page)
+    .getByRole("button", { name: /^Open / })
+    .click();
 
   await expect(
     page.getByRole("heading", { level: 1, name: "Google Workspace" }),
@@ -351,6 +373,8 @@ test("connects Google Workspace, keeps its stored key on an edit, and keeps its 
     page.getByRole("list", { name: "Synced tables" }).getByRole("listitem"),
   ).toHaveCount(5);
   await expect(set(page, "Docs")).toContainText("14 documents");
+  await expect(set(page, "Transcripts")).toContainText("4 documents");
+  await expect(set(page, "PDFs")).toContainText("3 documents");
 
   // An edit starts with the key blank and keeps the stored one when it is
   // left blank.
@@ -381,7 +405,11 @@ test("connects Google Workspace, keeps its stored key on an edit, and keeps its 
   ]);
 
   // The new days queued a sync; the Docs are the same once it ends.
-  const docs = await openInTree(page, "Google Workspace", 5, "Docs");
+  const docs = await openInTree(page, "Google Workspace", 5, "Docs", [
+    "Docs",
+    "Transcripts",
+    "PDFs",
+  ]);
   await expect(docs.locator(":scope > .dt-row .dt-count")).toHaveText("14");
   await expect(docs.getByRole("link")).toHaveCount(14);
   await docs.getByRole("link", { name: "Q4 planning" }).click();
@@ -397,6 +425,43 @@ test("connects Google Workspace, keeps its stored key on an edit, and keeps its 
   await expect(
     page.getByRole("heading", { name: "Next steps", exact: true }),
   ).toBeVisible();
+  // Its meeting transcripts, the .vtt files in Drive, show as ontologies
+  // read them: google.go's note of where each is, then a line a turn.
+  const transcripts = folder(page, "Transcripts");
+  await transcripts.locator(":scope > .dt-row").click();
+  await expect(transcripts).toHaveAttribute("aria-expanded", "true");
+  await expect(transcripts.getByRole("link")).toHaveCount(4);
+  await transcripts
+    .getByRole("link", { name: "Globex renewal call.vtt" })
+    .click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Globex renewal call.vtt" }),
+  ).toBeVisible();
+  const turns = page.getByLabel("Transcript", { exact: true });
+  await expect(turns).toContainText("Owner: ada@example.com");
+  await expect(turns.getByRole("listitem").first()).toHaveText(
+    "00:00:02Ada Lovelace: Globex wants a three year renewal starting in January.",
+  );
+  // Its PDFs are the files, read as an uploaded PDF is: a text layer's
+  // pages, or why a scan can't be read.
+  const pdfs = folder(page, "PDFs");
+  await pdfs.locator(":scope > .dt-row").click();
+  await expect(pdfs).toHaveAttribute("aria-expanded", "true");
+  await expect(pdfs.getByRole("link")).toHaveCount(3);
+  await pdfs.getByRole("link", { name: "Globex order form.pdf" }).click();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Globex order form.pdf" }),
+  ).toBeVisible();
+  const pdfText = page.getByLabel("Document text");
+  await expect(pdfText).toContainText("Customer: Globex", { timeout: 10_000 });
+  await expect(
+    pdfText.getByRole("separator", { name: "Page 2" }),
+  ).toBeVisible();
+  await pdfs.getByRole("link", { name: "Signed MSA (scan).pdf" }).click();
+  await expect(
+    page.getByText("Ontologies can’t read it", { exact: true }),
+  ).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("Scanned PDF: no text to read.")).toBeVisible();
   for (const body of bodies) expect(body).not.toContain("MIIEe2eGoogleKey");
   expect(await page.content()).not.toContain("MIIEe2eGoogleKey");
 });

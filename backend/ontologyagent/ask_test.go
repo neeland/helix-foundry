@@ -21,8 +21,9 @@ func askRequest() AskRequest {
 		DraftJSON: `{"items":{}}`, QuestionsJSON: `[]`, Goal: "track contracts",
 		Catalog:  []CatalogEntry{{ID: "src_1", Kind: CatalogTable, Name: "Stripe / customers"}},
 		Question: "Which customers?", History: []AskTurn{},
-		Helix: HelixTarget{URL: "http://127.0.0.1:1", Token: "t", MaxRequestBytes: 10, TimeoutSecs: 30},
-		AsOf:  "2026-10-19T12:00:00Z", Limits: Limits{MaxUSD: 0.5, MaxSteps: 10, MaxWallSecs: 120}, Models: houseAskModels(),
+		Helix:   HelixTarget{URL: "http://127.0.0.1:1", Token: "t", MaxRequestBytes: 10, TimeoutSecs: 30},
+		AskedAt: "2026-10-19T12:00:00Z", Models: houseAskModels(),
+		Limits: AskLimits{MaxUSD: 0.5, MaxSteps: 10, MaxWallSecs: 120, Read: AskReadLimits{WallMS: 5000, ScanEntities: 20000}},
 	}
 }
 
@@ -32,13 +33,15 @@ func TestAskRequest(t *testing.T) {
 	t.Run("builds requests the agent accepts", func(t *testing.T) {
 		schema := contracttest.Schema(t, "ask_request.json")
 		focused := askRequest()
-		focused.Focus = &EntityRef{Type: "Customer", ID: "scus_1"}
+		focused.Focus = &EntityLookup{Type: "Customer", ID: "scus_1"}
 		threaded := askRequest()
 		threaded.Catalog = append(threaded.Catalog, CatalogEntry{ID: "set_1", Kind: CatalogDocumentSet, Name: "Contracts"})
 		for range MaxAskHistory {
 			threaded.History = append(threaded.History, AskTurn{Question: "Who signed?", Answer: "Acme [c1]."})
 		}
-		for name, req := range map[string]AskRequest{"plain": askRequest(), "focused": focused, "threaded": threaded} {
+		dated := askRequest()
+		dated.ValidAt = "2026-03-01"
+		for name, req := range map[string]AskRequest{"plain": askRequest(), "focused": focused, "threaded": threaded, "dated": dated} {
 			body, err := json.Marshal(req)
 			if err != nil {
 				t.Fatal(err)
@@ -48,17 +51,59 @@ func TestAskRequest(t *testing.T) {
 			}
 		}
 		plain, _ := json.Marshal(askRequest())
-		if strings.Contains(string(plain), `"focus"`) {
-			t.Fatalf("a request without a focus sends one: %s", plain)
+		if strings.Contains(string(plain), `"focus"`) || strings.Contains(string(plain), `"valid_at"`) {
+			t.Fatalf("a request without a focus or a day sends one: %s", plain)
+		}
+		// Contract 4.28.0 took as_of's name away: a request still naming it is refused.
+		old := strings.Replace(string(plain), `"asked_at"`, `"as_of"`, 1)
+		if err := contracttest.Validate(t, schema, []byte(old)); err == nil {
+			t.Fatalf("ask_request.json accepted as_of: %s", old)
 		}
 	})
 
-	// The check has teeth: a focus is an entity by type and id, nothing else.
-	t.Run("the schema refuses a focus that isn't an entity", func(t *testing.T) {
+	// Every read cap is sent, each at least 1 and none the agent doesn't
+	// take: a request without them reads with the agent's defaults, which
+	// Foundry's config would no longer say.
+	t.Run("sends every read cap the agent takes", func(t *testing.T) {
 		body, _ := json.Marshal(askRequest())
-		loose := strings.Replace(string(body), `"question":`, `"focus":{"type":"Customer","key":"c1"},"question":`, 1)
-		if err := contracttest.Validate(t, contracttest.Schema(t, "ask_request.json"), []byte(loose)); err == nil {
-			t.Fatalf("ask_request.json accepted %s", loose)
+		const sent = `"limits":{"max_usd":0.5,"max_steps":10,"max_wall_secs":120,"read":{"wall_ms":5000,"scan_entities":20000}}`
+		if !strings.Contains(string(body), sent) {
+			t.Fatalf("limits sent as %s", body)
+		}
+		schema := contracttest.Schema(t, "ask_request.json")
+		const caps = `"max_usd":0.5,"max_steps":10,"max_wall_secs":120`
+		for name, limits := range map[string]string{
+			"no wall time":         `{` + caps + `,"read":{"wall_ms":0,"scan_entities":20000}}`,
+			"no matches":           `{` + caps + `,"read":{"wall_ms":5000,"scan_entities":0}}`,
+			"a negative cap":       `{` + caps + `,"read":{"wall_ms":-1,"scan_entities":20000}}`,
+			"a fractional cap":     `{` + caps + `,"read":{"wall_ms":5000.5,"scan_entities":20000}}`,
+			"a cap it lacks":       `{` + caps + `,"read":{"wall_ms":5000,"scan_entities":20000,"instances":1}}`,
+			"not an object":        `{` + caps + `,"read":5000}`,
+			"a read cap misplaced": `{` + caps + `,"wall_ms":5000}`,
+		} {
+			loose := strings.Replace(string(body), sent, `"limits":`+limits, 1)
+			if err := contracttest.Validate(t, schema, []byte(loose)); err == nil {
+				t.Errorf("%s: ask_request.json accepted %s", name, loose)
+			}
+		}
+	})
+
+	// The check has teeth: a focus is an entity by an id, a key or a name, never two.
+	t.Run("the schema takes a focus by key or name and refuses one by two", func(t *testing.T) {
+		body, _ := json.Marshal(askRequest())
+		schema := contracttest.Schema(t, "ask_request.json")
+		for focus, ok := range map[string]bool{
+			`{"type":"Customer","key":"c1"}`:           true,
+			`{"key":{"id":"c1","day":"2026-03-14"}}`:   true,
+			`{"name":"Acme Corp"}`:                     true,
+			`{"type":"Customer","id":"c1","key":"c1"}`: false,
+			`{"id":"c1"}`:                   false,
+			`{"type":"Customer","key":1.5}`: false,
+		} {
+			loose := strings.Replace(string(body), `"question":`, `"focus":`+focus+`,"question":`, 1)
+			if err := contracttest.Validate(t, schema, []byte(loose)); (err == nil) != ok {
+				t.Errorf("ask_request.json with focus %s: %v", focus, err)
+			}
 		}
 	})
 }
@@ -68,20 +113,53 @@ func TestParseFocus(t *testing.T) {
 	// else, so the backend refuses it when the question is asked.
 	t.Run("reads an entity by type and id", func(t *testing.T) {
 		got, err := ParseFocus(` {"type":"Customer","id":"scus_1"} `)
-		if err != nil || got != (EntityRef{Type: "Customer", ID: "scus_1"}) {
+		if err != nil || got.Type != "Customer" || got.ID != "scus_1" || got.Key != nil || got.Name != "" {
 			t.Fatalf("focus = %+v, %v", got, err)
+		}
+		// It is sent on as it was read: an id's JSON is as before 4.27.0.
+		if sent, _ := json.Marshal(got); string(sent) != `{"type":"Customer","id":"scus_1"}` {
+			t.Fatalf("sent %s", sent)
+		}
+	})
+
+	t.Run("reads an entity by its key's plain values or a name", func(t *testing.T) {
+		for raw, want := range map[string]string{
+			`{"type":"Site","key":"app.example.com"}`: `{"type":"Site","key":"app.example.com"}`,
+			`{"key":42}`: `{"key":42}`,
+			`{"key":{"flight":"AA 100","day":"2026-03-14"}}`: `{"key":{"flight":"AA 100","day":"2026-03-14"}}`,
+			`{"type":"Company","name":"Acme  Corp"}`:         `{"type":"Company","name":"Acme  Corp"}`,
+			`{"name":"Acme"}`:                                `{"name":"Acme"}`,
+		} {
+			got, err := ParseFocus(raw)
+			if err != nil {
+				t.Errorf("%s: %v", raw, err)
+				continue
+			}
+			if sent, _ := json.Marshal(got); string(sent) != want {
+				t.Errorf("%s sent as %s", raw, sent)
+			}
 		}
 	})
 
 	t.Run("refuses anything else", func(t *testing.T) {
 		for name, raw := range map[string]string{
-			"not JSON":       `{`,
-			"an array":       `["Customer","c1"]`,
-			"no id":          `{"type":"Customer"}`,
-			"an empty type":  `{"type":"","id":"c1"}`,
-			"an extra field": `{"type":"Customer","id":"c1","key":"c1"}`,
-			"two values":     `{"type":"Customer","id":"c1"}{}`,
-			"null":           `null`,
+			"not JSON":             `{`,
+			"an array":             `["Customer","c1"]`,
+			"no id":                `{"type":"Customer"}`,
+			"an empty type":        `{"type":"","id":"c1"}`,
+			"an id and a key":      `{"type":"Customer","id":"c1","key":"c1"}`,
+			"a key and a name":     `{"key":"c1","name":"Acme"}`,
+			"an id with no type":   `{"id":"scus_1"}`,
+			"a float key":          `{"key":1.5}`,
+			"a null key":           `{"key":null}`,
+			"a list key":           `{"key":["a","b"]}`,
+			"an empty key":         `{"key":{}}`,
+			"a nested key":         `{"key":{"a":{"b":1}}}`,
+			"a blank name":         `{"name":"  "}`,
+			"an empty type, a key": `{"type":"","key":"c1"}`,
+			"an extra field":       `{"type":"Customer","id":"c1","entity":"n1"}`,
+			"two values":           `{"type":"Customer","id":"c1"}{}`,
+			"null":                 `null`,
 		} {
 			if _, err := ParseFocus(raw); err == nil {
 				t.Errorf("%s: parsed %s", name, raw)
@@ -119,9 +197,10 @@ const (
 		`{"marker":"c9","evidence_id":"e6","target":{"version":{"tx":"01JDTX0000000000000000000A","at":"2026-10-20T08:30:00.123456Z",` +
 		`"of":{"entity":{"type":"Customer","id":"acme"}}}}},` +
 		`{"marker":"c10","evidence_id":"e6","target":{"version":{"tx":"01JDTX0000000000000000000B","at":"2026-10-20T09:30:00+01:00",` +
-		`"of":{"prop":{"entity":{"type":"Customer","id":"acme"},"prop":"tier"}}}}},` +
+		`"of":{"prop":{"entity":{"type":"Customer","id":"acme"},"prop":"tier"}},"valid":{"from":"2026-03-04T00:00:00Z","day":"2026-03-03"}}}},` +
 		`{"marker":"c11","evidence_id":"e6","target":{"version":{"tx":"01JDTX0000000000000000000C","at":"2026-10-20T08:30:00Z",` +
-		`"of":{"fact":{"link":"party_to","subject":{"type":"Customer","id":"acme"},"object":{"type":"Contract","id":"msa"}}}}}},` +
+		`"of":{"fact":{"link":"party_to","subject":{"type":"Customer","id":"acme"},"object":{"type":"Contract","id":"msa"}}},` +
+		`"valid":{"from":"2026-05-01T06:00:00Z","to":"2026-06-01T06:00:00Z"}}}},` +
 		`{"marker":"c12","evidence_id":"e7","target":{"version":{"tx":"01JDTX0000000000000000000D","at":"2026-10-21T00:00:00Z",` +
 		`"of":{"record":{"constraint":"credit_limit","key":"v1"}}}}}`
 )
@@ -240,7 +319,8 @@ func TestDecodeAskResult(t *testing.T) {
 	// A question that can't be answered says why and what is missing; the
 	// website offers to draft a version with the gap.
 	t.Run("reads cannot_answer's reason and gap", func(t *testing.T) {
-		raw := `{"status":"cannot_answer","reason":"No link says who signed.","gap":"A signed_by link.",` + askQueries + `,` + askUsage + `}`
+		raw := `{"status":"cannot_answer","reason":"No link says who signed.","gap":"A signed_by link.","kind":"undeclared_relation",` +
+			askQueries + `,` + askUsage + `}`
 		if err := contracttest.Validate(t, contracttest.Schema(t, "ask_result.json"), []byte(raw)); err != nil {
 			t.Fatalf("the fixture does not match ask_result.json: %v", err)
 		}
@@ -447,6 +527,10 @@ func TestDecodeAskResult(t *testing.T) {
 			"of a violation":        version(tx, at, `"of":{"violation":{"constraint":"c","key":"k"}}`),
 			"of a prop by its name": version(tx, at, `"of":{"prop":{"entity":{"type":"C","id":"c"}}}`),
 			"of a fact half":        version(tx, at, `"of":{"fact":{"link":"l","subject":{"type":"C","id":"c"}}}`),
+			// Contract 4.7.0's valid time takes from, and to and day, nothing else:
+			// a decoder of 4.6.0's schema refuses any version that has one.
+			"valid with no from":      version(tx, at, entity+`,"valid":{"to":"2026-06-01T06:00:00Z"}`),
+			"valid with another time": version(tx, at, entity+`,"valid":{"from":"2026-05-01T06:00:00Z","until":"2026-06-01T06:00:00Z"}`),
 		} {
 			if err := contracttest.Validate(t, schema, []byte(raw)); err == nil {
 				t.Errorf("%s: ask_result.json accepted %s", name, raw)
@@ -676,6 +760,52 @@ func TestWithoutOutputs(t *testing.T) {
 	})
 }
 
+func TestVisualOutputs(t *testing.T) {
+	// A view gets the outputs the answer's visuals show, as stored, and no
+	// other: e5's output and e7, which recorded none, stay out.
+	t.Run("keeps the outputs the visuals show", func(t *testing.T) {
+		got := VisualOutputs(json.RawMessage(withOutputs(everyVisual)))
+		want := map[string]string{}
+		for _, o := range recordedOutputs {
+			if o.evidence != "e5" {
+				want[o.evidence] = o.output
+			}
+		}
+		have := map[string]string{}
+		for id, output := range got {
+			have[id] = string(output)
+		}
+		if !reflect.DeepEqual(have, want) {
+			t.Fatalf("outputs = %v, want %v", have, want)
+		}
+	})
+
+	// A visual of a query with no output, a result with no visuals, a
+	// question that didn't answer and anything that isn't a result give none.
+	t.Run("has none where nothing shows one", func(t *testing.T) {
+		for _, raw := range []string{
+			withOutputs(`{"evidence_id":"e7"}`),
+			withOutputs(""),
+			answered(citeEveryTarget),
+			`{"status":"cannot_answer","reason":"r","gap":"g","queries":[],` + askUsage + `}`,
+			`not json`,
+			``,
+		} {
+			if got := VisualOutputs(json.RawMessage(raw)); got != nil {
+				t.Errorf("%s gave %v", raw, got)
+			}
+		}
+	})
+}
+
+// A visual of e2 gets e2's output; e3, which no visual shows, stays out.
+func ExampleVisualOutputs() {
+	outputs := VisualOutputs(json.RawMessage(`{"answer":{"visuals":[{"evidence_id":"e2"}]},` +
+		`"queries":[{"evidence_id":"e2","output":{"kind":"count","count":3}},{"evidence_id":"e3","output":{"kind":"count","count":4}}]}`))
+	fmt.Println(len(outputs), string(outputs["e2"]))
+	// Output: 1 {"kind":"count","count":3}
+}
+
 func TestDecodeAskEvent(t *testing.T) {
 	failed := "no type `Planet`"
 	// Each event the agent streams decodes. A tool result carries the
@@ -687,8 +817,8 @@ func TestDecodeAskEvent(t *testing.T) {
 			`{"event":"started","model":"claude-sonnet-5-5","provider":"anthropic"}`: AskStartedEvent{
 				Model: ModelRef{Provider: KindAnthropic, Name: "claude-sonnet-5-5"},
 			},
-			`{"event":"tool_call","call_id":"c1","tool":"query","input":{"start":{"type":"Customer"}}}`: AskToolCallEvent{
-				CallID: "c1", Tool: "query", Input: json.RawMessage(`{"start":{"type":"Customer"}}`),
+			`{"event":"tool_call","call_id":"c1","tool":"query","input":{"query":{"start":{"type":"Customer"}}}}`: AskToolCallEvent{
+				CallID: "c1", Tool: "query", Input: json.RawMessage(`{"query":{"start":{"type":"Customer"}}}`),
 			},
 			`{"event":"tool_result","call_id":"c1","summary":"2 rows","evidence_id":"e1"}`: AskToolResultEvent{
 				CallID: "c1", Summary: "2 rows", EvidenceID: "e1",
@@ -844,11 +974,14 @@ func ExampleWithoutOutputs() {
 func ExampleParseFocus() {
 	focus, err := ParseFocus(`{"type":"Customer","id":"scus_1"}`)
 	fmt.Println(focus.Type, focus.ID, err)
-	_, err = ParseFocus(`{"type":"Customer","key":"scus_1"}`)
+	focus, err = ParseFocus(`{"type":"Site","key":"app.example.com"}`)
+	fmt.Println(focus.Type, string(focus.Key), err)
+	_, err = ParseFocus(`{"type":"Customer","id":"scus_1","name":"Acme"}`)
 	fmt.Println(err)
 	// Output:
 	// Customer scus_1 <nil>
-	// a focus is {"type": ..., "id": ...}, both set
+	// Site "app.example.com" <nil>
+	// a focus is {"type", "id"}, {"type"?, "key"} or {"type"?, "name"}: exactly one of id, key and name, an id with its type, a key a string, an integer or an object of them
 }
 
 func ExampleAnswerText() {

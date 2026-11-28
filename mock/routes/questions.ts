@@ -15,8 +15,10 @@ import type {
   QuestionEvent,
   QuestionResponse,
   QuestionStatus,
+  QueryWhere,
+  VersionOf,
 } from "../../src/shared/wfe";
-import { entityRef, type EntityRef } from "../../src/shared/foundry-read";
+import { type EntityRef } from "../../src/shared/foundry-read";
 import {
   FOUNDRY_EDGES as E,
   FOUNDRY_LOAD,
@@ -26,10 +28,23 @@ import {
 import { ENRICHMENT_SOURCE } from "../../src/web/areas/ontology/enrichment-fields";
 import { contractErrors } from "../agent-contract";
 import { LoadGraph, type MockNode } from "../graph/store";
-import { fail, id, now, ok, type MockReply, type MockRoute } from "../http";
+import { compile, evaluate, answer as readAnswer } from "../graph/rules";
+import { viewOf, type View } from "../graph/view";
+import {
+  fail,
+  id,
+  now,
+  ok,
+  type MockReply,
+  type MockRequest,
+  type MockRoute,
+  type MockSeen,
+} from "../http";
+import { tracked } from "./workflows";
 import { PROD_STAMP, config, onReset } from "../state";
 import { tenantGraph } from "./databases";
-import { currentLoadId, ontologyLoad } from "./loads";
+import { currentLoadId, ontologyLoad, validAtRefusal } from "./loads";
+import { ontologyVersion } from "./ontology";
 import { aiModel, aiProvider, aiRefusal } from "./ai";
 import { isScope, ontologyOf, type StoredOntology } from "./ontologies";
 
@@ -42,7 +57,10 @@ import { isScope, ontologyOf, type StoredOntology } from "./ontologies";
 // question's status and last seq), and ends with the engine's result, its
 // spend settled. Ask is refused past 30 questions an hour per workspace
 // (RESOURCE_EXHAUSTED), and once what the month spent plus a question's cap
-// passes the budget (FAILED_PRECONDITION), with the WFE's messages.
+// passes the budget (FAILED_PRECONDITION), with the WFE's messages. A grantee
+// also has limits of its own (`GRANTEE_LIMITS`, its live questions counting at
+// their caps), which the list's budget gives instead of the workspace's, and
+// its refusals don't tell it what the workspace asked or spent.
 //
 // The mock's agent answers from what the load wrote, in the engine's
 // shapes exactly (contract/ontology_agent/ask_event.json and
@@ -62,15 +80,29 @@ import { isScope, ontologyOf, type StoredOntology } from "./ontologies";
 // model's first call fails (a lookup by identifier the engine can't run
 // yet); near the end it counts the subject's type with a graph query of its
 // own (`helix_query`, a Helix v3 JSON read: no query record holds it),
-// which the answer cites. As the engine's, their events carry a summary and
+// which the answer cites, then reads the subject's history (`history_of`),
+// whose signed_on version it cites with when it held by valid time (contract
+// 4.7.0's `valid`: the day the contract gives, as that `day`, `from` the
+// next midnight UTC). A grantee asks through a view, even holding
+// everything, and is offered neither: no graph query, no history. As the
+// engine's, their events carry a summary and
 // an evidence id, never what they read. Its first answer is refused (it
 // cites an entity the evidence read didn't show) and its second, the last
 // call, ends the question, its result carrying neither evidence nor error.
 // Like the model, it names entities by handle (n1, n2, n3). Each event
-// takes `askStepMs`.
+// takes `askStepMs`. A question about invoices billed, unpaid or overdue
+// (invoiceAnswer) reads the invoices alone, no document needed: each with
+// the customer it bills, as a table, then the open and uncollectible ones
+// by status, as bars; the load has no subscription or due date, so it reads
+// an account as the customer and overdue as uncollectible, and says so.
 // As the WFE will, question lists leave the queries' outputs out of
 // `resultJson`; GET of one question keeps them.
-// Test knobs through POST /__mock/config: `askOutcome` "cannot_answer",
+// Test knobs through POST /__mock/config: `askOutcome` "cannot_answer" (a
+// decline, which from 4.7.0 always says its `kind`: the missing signed_by
+// link is undeclared_relation, and an asker who reads part of the load,
+// asking about another time, is uncovered; with `askGap`
+// "undeclared_property" it lacks a property instead: Contract's
+// notice_period_days),
 // "budget_exhausted" (stops at this question's cap) or "failed" (the model
 // failed); `askMarkup` puts links, an image and HTML in the answer, as a
 // misbehaving model might; `askVisuals: false` answers as a 3.10.0 engine
@@ -81,12 +113,16 @@ type Outcome = "answered" | "cannot_answer" | "budget_exhausted" | "failed";
 type Knobs = {
   askStepMs?: number;
   askOutcome?: Outcome;
+  askGap?: "undeclared_property";
   askMarkup?: boolean;
   askVisuals?: boolean;
   askSpentUsdMicros?: number;
+  askGranteeSpentUsdMicros?: number;
 };
 const knobs = config as typeof config & Knobs;
 
+// foundry.ask's grantee_monthly_usd and grantee_per_hour.
+const GRANTEE_LIMITS = { monthlyUsdMicros: 10_000_000, hourly: 10 };
 // foundry.ask: the workspace's month (dev's $30, or prod's $15 with
 // MOCK_STAMP=prod) and a question's caps, the same on both.
 export const ASK_LIMITS = {
@@ -121,8 +157,16 @@ type StoredQuestion = {
   question: string;
   // Its EntityRef as canonical JSON, "" for none.
   focusJson: string;
+  // The day it is answered as of, YYYY-MM-DD; "" for when it was asked.
+  validAt: string;
   clientToken: string;
   askedByUserId: string;
+  // The principal a grantee asked as (./access.ts); unset for anyone else.
+  // A grantee sees only its own questions, as the backend's samePrincipal.
+  grantee?: string;
+  // What that grantee held of the load, when it wasn't all of it: its answer
+  // reads while its grants still hold that.
+  seen?: MockSeen;
   createdAt: string;
   status: QuestionStatus;
   attempts: number;
@@ -146,9 +190,11 @@ onReset(() => {
   state.questions = [];
   delete knobs.askStepMs;
   delete knobs.askOutcome;
+  delete knobs.askGap;
   delete knobs.askMarkup;
   delete knobs.askVisuals;
   delete knobs.askSpentUsdMicros;
+  delete knobs.askGranteeSpentUsdMicros;
 });
 
 const live = (q: StoredQuestion) =>
@@ -157,31 +203,84 @@ const month = () => new Date().toISOString().slice(0, 7);
 const ofWorkspace = (workspaceId: string) =>
   state.questions.filter((q) => q.workspaceId === workspaceId);
 
-/** The month's spend and the claims held back, in millionths of a dollar. */
-export function spend(workspaceId: string) {
-  const mine = ofWorkspace(workspaceId).filter((q) =>
-    q.createdAt.startsWith(month()),
+/**
+ * The month's spend and the claims held back, in millionths of a dollar: the
+ * workspace's, or one grantee's.
+ */
+export function spend(workspaceId: string, grantee?: string) {
+  const mine = ofWorkspace(workspaceId).filter(
+    (q) =>
+      q.createdAt.startsWith(month()) && (!grantee || q.grantee === grantee),
   );
   return {
     spent:
-      (knobs.askSpentUsdMicros || 0) +
+      (grantee
+        ? knobs.askGranteeSpentUsdMicros || 0
+        : knobs.askSpentUsdMicros || 0) +
       mine.reduce((n, q) => n + q.usdMicros, 0),
     reserved: mine.reduce((n, q) => n + q.reservedMicros, 0),
   };
 }
 
-function budget(workspaceId: string): QuestionBudget {
-  const { spent, reserved } = spend(workspaceId);
+/** What the list says of the budget: a grantee's own, or the workspace's. */
+function budget(workspaceId: string, grantee?: string): QuestionBudget {
+  const { spent, reserved } = spend(workspaceId, grantee);
   return {
-    monthlyUsdMicros: String(ASK_LIMITS.monthlyUsdMicros),
+    monthlyUsdMicros: String(
+      grantee ? GRANTEE_LIMITS.monthlyUsdMicros : ASK_LIMITS.monthlyUsdMicros,
+    ),
     spentUsdMicros: String(spent),
     reservedUsdMicros: String(reserved),
     questionUsdMicros: String(ASK_LIMITS.questionUsdMicros),
     maxSteps: ASK_LIMITS.maxSteps,
     maxWallSecs: ASK_LIMITS.maxWallSecs,
     concurrentLimit: ASK_LIMITS.concurrent,
-    hourlyLimit: ASK_LIMITS.hourly,
+    hourlyLimit: grantee ? GRANTEE_LIMITS.hourly : ASK_LIMITS.hourly,
   };
+}
+
+/** Why the workspace and, for a grantee, its own limits refuse a new question. */
+function askRefusal(workspaceId: string, grantee?: string) {
+  const hourAgo = Date.now() - 3_600_000,
+    asked = ofWorkspace(workspaceId).filter(
+      (q) => Date.parse(q.createdAt) >= hourAgo,
+    ),
+    fits = (spent: number, cap: number) =>
+      spent + ASK_LIMITS.questionUsdMicros <= cap;
+  if (asked.length >= ASK_LIMITS.hourly)
+    return fail(
+      "RESOURCE_EXHAUSTED",
+      grantee
+        ? "too many questions have been asked here in the last hour; try again later"
+        : `the workspace has asked ${asked.length} questions in the last hour; try again later`,
+    );
+  if (!fits(spend(workspaceId).spent, ASK_LIMITS.monthlyUsdMicros))
+    return fail(
+      "FAILED_PRECONDITION",
+      grantee
+        ? "this workspace's questions are used up for the month"
+        : SPENT_MONTH,
+    );
+  if (!grantee) return undefined;
+  const ownHour = asked.filter((q) => q.grantee === grantee).length;
+  if (ownHour >= GRANTEE_LIMITS.hourly)
+    return fail(
+      "RESOURCE_EXHAUSTED",
+      `you have asked ${ownHour} questions in the last hour; try again later`,
+    );
+  // Its live questions count at their caps.
+  const liveCaps =
+    ofWorkspace(workspaceId).filter((q) => q.grantee === grantee && live(q))
+      .length * ASK_LIMITS.questionUsdMicros;
+  return fits(
+    spend(workspaceId, grantee).spent + liveCaps,
+    GRANTEE_LIMITS.monthlyUsdMicros,
+  )
+    ? undefined
+    : fail(
+        "FAILED_PRECONDITION",
+        `you have spent this month's $${(GRANTEE_LIMITS.monthlyUsdMicros / 1e6).toFixed(2)} of questions`,
+      );
 }
 
 // ---------------------------------------------------------------- the agent
@@ -400,37 +499,34 @@ const usage = (u: Partial<AskUsage>): AskUsage => ({
   ...u,
 });
 
-function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
-  const g = new LoadGraph(tenantGraph(o.tenantId), loadId);
-  const found = outcome === "cannot_answer" ? undefined : quotedFact(g);
-  // The asking model in force, and the kind that serves it (./ai.ts).
-  const started: AskEvent = {
-    event: "started",
-    model: aiModel(o.workspaceId, "ask") || MODEL,
-    provider: aiProvider(o.workspaceId),
-  };
-  const callId = (n: number) => `toolu_${String(n).padStart(2, "0")}`;
-  const call = (n: number, tool: string, input: unknown): AskEvent => ({
-    event: "tool_call",
-    call_id: callId(n),
-    tool,
-    input,
-  });
-  const recorded = (n: number, e: number, summary: string): AskEvent => ({
-    event: "tool_result",
-    call_id: callId(n),
-    summary,
-    evidence_id: `e${e}`,
-  });
-  const ended = (n: number, tool: string): AskEvent => ({
-    event: "tool_result",
-    call_id: callId(n),
-    summary: `${tool}: ended the question`,
-  });
-  // What the load holds, which the engine reads and records as e1 before
-  // the model's first call, its summary the engine's: how many of its reads
-  // returned (here a count of each type and of each constraint's breaks,
-  // all returned); every reply follows.
+// The model's calls and the engine's replies, as the stream gives them.
+const callId = (n: number) => `toolu_${String(n).padStart(2, "0")}`;
+const call = (n: number, tool: string, input: unknown): AskEvent => ({
+  event: "tool_call",
+  call_id: callId(n),
+  tool,
+  input,
+});
+const recorded = (n: number, e: number, summary: string): AskEvent => ({
+  event: "tool_result",
+  call_id: callId(n),
+  summary,
+  evidence_id: `e${e}`,
+});
+const ended = (n: number, tool: string): AskEvent => ({
+  event: "tool_result",
+  call_id: callId(n),
+  summary: `${tool}: ended the question`,
+});
+
+/**
+ * How every question starts: the asking model in force and the kind that
+ * serves it (./ai.ts), then what the load holds, which the engine reads and
+ * records as e1 before the model's first call, its summary the engine's: how
+ * many of its reads returned (here a count of each type and of each
+ * constraint's breaks, all returned).
+ */
+function profiledOf(o: StoredOntology, g: LoadGraph): AskEvent[] {
   const profileReads =
     new Set(
       [...g.nodes()]
@@ -442,8 +538,12 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
         .filter((n) => n.label === N.Violation)
         .map((n) => String(n.props.constraint)),
     ).size;
-  const profiled: AskEvent[] = [
-    started,
+  return [
+    {
+      event: "started",
+      model: aiModel(o.workspaceId, "ask") || MODEL,
+      provider: aiProvider(o.workspaceId),
+    },
     {
       event: "tool_call",
       call_id: "load_profile",
@@ -457,6 +557,251 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
       evidence_id: "e1",
     },
   ];
+}
+
+/** Whether a question asks about invoices billed, unpaid or overdue. */
+const asksInvoices = (text: string) =>
+  /\binvoices?\b/i.test(text) && /\b(unpaid|overdue|billed)\b/i.test(text);
+
+/**
+ * The agent's answer to a question about invoices billed, unpaid or overdue,
+ * read from a load of Stripe customers and invoices alone (no document): the
+ * invoices with the customer each bills, by customer, as a table; then the
+ * unpaid or overdue ones counted by status, as bars. The load holds no
+ * subscription or due date, so an account is the customer an invoice bills,
+ * and overdue is an uncollectible invoice: the answer says so. With no
+ * invoice in the load, it can't answer.
+ */
+function invoiceAnswer(o: StoredOntology, loadId: string): Script {
+  const g = new LoadGraph(tenantGraph(o.tenantId), loadId);
+  const profiled = profiledOf(o, g);
+  // A 3.10.0 engine recorded no outputs and drew no visuals.
+  const visuals = knobs.askVisuals !== false;
+  const billed = pairs(g, "Invoice", "billed_to", "Customer");
+  if (!billed.length) {
+    const reason = "This load holds no invoice billed to a customer.",
+      gap =
+        "Invoices with the customer each bills, from a synced invoices table.",
+      kind = "absent";
+    return {
+      events: [
+        ...profiled,
+        call(1, "cannot_answer", { reason, gap, kind }),
+        ended(1, "cannot_answer"),
+        { event: "finished" },
+      ],
+      status: "cannot_answer",
+      result: {
+        status: "cannot_answer",
+        reason,
+        gap,
+        kind,
+        queries: [],
+        usage: usage({ input: 3_400, output: 140, usd: 0.0118 }),
+      },
+      error: "",
+      usdMicros: 11_800,
+    };
+  }
+  // By the customer's name, then the entities, as the engine orders rows.
+  const name = (n: MockNode) => String(n.props.name ?? "");
+  billed.sort(
+    ([a, x], [b, y]) =>
+      (name(x) < name(y) ? -1 : name(x) > name(y) ? 1 : 0) ||
+      byEntity(x, y) ||
+      byEntity(a, b),
+  );
+  const LIMIT = 100;
+  const columns = [
+    { at: 1 },
+    { at: 0 },
+    { at: 0, prop: "amount_due" },
+    { at: 0, prop: "status" },
+  ];
+  const step = { via: "billed_to", dir: "out" as const, to: "Customer" };
+  // As the model wrote them, defaults left out; as the agent ran them,
+  // written out (what a dashboard tile reuses).
+  const rowsAsked = {
+    start: { type: "Invoice" },
+    steps: [step],
+    return: {
+      rows: { columns, order_by: { at: 1, prop: "name" }, limit: LIMIT },
+    },
+  };
+  const rowsRan: OntologyQuery = {
+    start: { type: "Invoice", ids: null, text: null, where: [] },
+    steps: [{ ...step, where: [] }],
+    filters: [],
+    return: {
+      rows: {
+        columns: columns.map((c) => ({ prop: null, ...c })),
+        order_by: { at: 1, prop: "name", desc: false },
+        limit: LIMIT,
+      },
+    },
+  };
+  const rowsOutput: QueryOutput = {
+    kind: "rows",
+    rows: billed.slice(0, LIMIT).map(([invoice, customer]) => ({
+      cells: [
+        entityCell(customer),
+        entityCell(invoice),
+        valueOf(invoice, "amount_due"),
+        valueOf(invoice, "status"),
+      ],
+      edges: [factEdge(0, "billed_to", invoice, customer)],
+    })),
+    total: billed.length,
+  };
+  // Unpaid or overdue: neither paid, void nor a draft (open or
+  // uncollectible). The read contract has no `in`: three `!=` tests.
+  const settled = ["paid", "void", "draft"];
+  const where: QueryWhere[] = settled.map((value) => ({
+    prop: "status",
+    op: "!=" as const,
+    value,
+  }));
+  const owing = [...g.nodes()].filter(
+    (n) =>
+      n.label === "Invoice" &&
+      typeof n.props.status === "string" &&
+      !settled.includes(n.props.status),
+  );
+  const counts = new Map<string, number>();
+  for (const n of owing)
+    counts.set(
+      String(n.props.status),
+      (counts.get(String(n.props.status)) || 0) + 1,
+    );
+  // Most first, then by value.
+  const groups = [...counts]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  const owingAsked = {
+    start: { type: "Invoice", where },
+    return: { group_count: { at: 0, prop: "status" } },
+  };
+  const owingRan: OntologyQuery = {
+    start: { type: "Invoice", ids: null, text: null, where },
+    steps: [],
+    filters: [],
+    return: { group_count: { at: 0, prop: "status", limit: 50 } },
+  };
+  const owingOutput: QueryOutput = {
+    kind: "group_count",
+    // Every group's value as a document's text, as the engine gives it.
+    groups: groups.map(({ value, count }) => ({
+      value: { untrusted: value },
+      count,
+    })),
+    total_groups: groups.length,
+  };
+  // The customer the largest unpaid or overdue invoice bills.
+  const largest = billed
+    .filter(([invoice]) => owing.includes(invoice))
+    .sort(
+      ([a], [b]) =>
+        Number(b.props.amount_due ?? 0) - Number(a.props.amount_due ?? 0) ||
+        byEntity(a, b),
+    )[0];
+  const accounts = new Set(billed.map(([, customer]) => customer.id)).size;
+  const blocks = [
+    {
+      para: `The load holds ${billed.length} invoices billed to ${accounts} accounts; the table lists each by account, with what it bills and its status [c1]. It holds no subscriptions or due dates, so an account here is the customer an invoice bills, and an overdue invoice is an uncollectible one.`,
+    },
+    {
+      para: owing.length
+        ? `${owing.length} of them are unpaid or overdue (open or uncollectible) [c2]; the largest bills ${nameOf(largest![1])} [c3].`
+        : "None of them is unpaid or overdue [c2].",
+    },
+  ];
+  const cite = (marker: string, e: number, target: CitationTarget) =>
+    ({ marker, evidence_id: `e${e}`, target }) satisfies AskCitation;
+  const citations: AskCitation[] = [
+    cite("c1", 2, { result: { evidence_id: "e2" } }),
+    cite("c2", 3, { result: { evidence_id: "e3" } }),
+    ...(largest ? [cite("c3", 2, { entity: refOf(largest[1]) })] : []),
+  ];
+  // As the model writes them: the entity by the handle its result gave.
+  const written = citations.map((c) =>
+    "entity" in c.target ? { ...c, target: { entity: "n1" } } : c,
+  );
+  const shown: AskVisual[] = visuals
+    ? [
+        {
+          evidence_id: "e2",
+          after: 0,
+          kind: "table",
+          title: "Invoices by account",
+        },
+        {
+          evidence_id: "e3",
+          after: 1,
+          kind: "bar",
+          title: "Unpaid or overdue invoices",
+        },
+      ]
+    : [];
+  const recordOf = (
+    evidence: number,
+    query: OntologyQuery,
+    output: QueryOutput,
+  ) => ({ evidence_id: `e${evidence}`, query, ...(visuals ? { output } : {}) });
+  return {
+    events: [
+      ...profiled,
+      call(1, "query", rowsAsked),
+      recorded(
+        1,
+        2,
+        `query: ${rowsOutput.rows.length} of ${rowsOutput.total} rows`,
+      ),
+      call(2, "query", owingAsked),
+      recorded(
+        2,
+        3,
+        `query: ${owingOutput.groups.length} of ${owingOutput.total_groups} groups`,
+      ),
+      call(3, "answer", {
+        blocks,
+        citations: written,
+        ...(shown.length ? { visuals: shown } : {}),
+      }),
+      ended(3, "answer"),
+      { event: "finished" },
+    ],
+    status: "answered",
+    result: {
+      status: "answered",
+      answer: { blocks, ...(shown.length ? { visuals: shown } : {}) },
+      citations,
+      queries: [
+        recordOf(2, rowsRan, rowsOutput),
+        recordOf(3, owingRan, owingOutput),
+      ],
+      usage: usage({
+        input: 9_600,
+        cache_read: 6_000,
+        output: 620,
+        usd: 0.0362,
+      }),
+    },
+    error: "",
+    usdMicros: 36_200,
+  };
+}
+
+function answer(
+  o: StoredOntology,
+  loadId: string,
+  outcome: Outcome,
+  // A grantee who holds all of the load still asks through a view, offered
+  // no helix_query, history_of or changes.
+  viewed = false,
+): Script {
+  const g = new LoadGraph(tenantGraph(o.tenantId), loadId);
+  const found = outcome === "cannot_answer" ? undefined : quotedFact(g);
+  const profiled = profiledOf(o, g);
   // A 3.10.0 engine recorded no outputs and drew no visuals.
   const visuals = knobs.askVisuals !== false;
   const recordOf = (
@@ -474,20 +819,25 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
         queries: [],
         usage: usage({ input: 4_100, output: 0, usd: 0.0042 }),
       },
-      error: "the model could not be reached; ask again",
+      error: "the model provider is busy; try again in a minute",
       usdMicros: 4_200,
     };
   if (!found) {
     const type = [...g.nodes()].find((n) => n.props.entity_key !== undefined);
-    const reason = "No link in this ontology records who signed a contract.",
-      gap =
-        "A signed_by link from Contract to the Person who signed it, filled from the contracts.";
+    const property = knobs.askGap === "undeclared_property";
+    const reason = property
+        ? "No property in this ontology records a contract's notice period."
+        : "No link in this ontology records who signed a contract.",
+      gap = property
+        ? "A notice_period_days property on Contract, filled from the contracts' renewal terms."
+        : "A signed_by link from Contract to the Person who signed it, filled from the contracts.",
+      kind = property ? "undeclared_property" : "undeclared_relation";
     return {
       events: [
         ...profiled,
         call(1, "describe_type", { type: type?.label || "Contract" }),
         recorded(1, 2, `describe_type: ${type?.label || "Contract"}`),
-        call(2, "cannot_answer", { reason, gap }),
+        call(2, "cannot_answer", { reason, gap, kind }),
         ended(2, "cannot_answer"),
         { event: "finished" },
       ],
@@ -496,6 +846,7 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
         status: "cannot_answer",
         reason,
         gap,
+        kind,
         queries: [],
         usage: usage({
           input: 6_100,
@@ -570,7 +921,8 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
   const invoices = invoiceQueries(g);
   // The graph query the model writes itself (a Helix v3 JSON read): the
   // load's entities of the subject's type, counted.
-  const helix = invoices ? 10 : 8;
+  const helix = invoices ? 10 : 8,
+    history = helix + 1;
   const countRead = {
     count: {
       input: {
@@ -693,14 +1045,29 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
           ),
         ]
       : []),
-    // How many of the subject's type the load holds, read from the graph
-    // itself: not a typed query, so no query record holds it.
-    call(helix, "helix_query", { query: countRead, limit: 50 }),
-    // A count is one value, as the engine words it.
-    recorded(helix, helix, "helix_query: a value"),
+    // Under a view, whole or partial, the engine offers neither tool that
+    // reads the graph as stored, helix_query and history_of.
+    ...(viewed
+      ? []
+      : [
+          // How many of the subject's type the load holds, read from the
+          // graph itself: not a typed query, so no query record holds it.
+          call(helix, "helix_query", { query: countRead, limit: 50 }),
+          // A count is one value, as the engine words it.
+          recorded(helix, helix, "helix_query: a value"),
+          // What the load recorded of the subject, by transaction: its
+          // build, then the contract's extract, which stated its signed_on.
+          call(history, "history_of", { target: { entity: "n2" } }),
+          recorded(history, history, "history_of: 2 steps"),
+        ]),
   ];
   const cite = (marker: string, e: number, target: CitationTarget) =>
     ({ marker, evidence_id: `e${e}`, target }) satisfies AskCitation;
+  const built = ontologyLoad(o.id, loadId),
+    builtAt = built?.finishedAt || built?.createdAt || new Date().toISOString(),
+    signedOn = /^\d{4}-\d{2}-\d{2}$/.test(String(subject.props.signed_on))
+      ? String(subject.props.signed_on)
+      : undefined;
   const citations: AskCitation[] = [
     cite("c1", 2, { entity: objectRef }),
     cite("c2", 3, { entity: subjectRef }),
@@ -741,7 +1108,29 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
           cite("c10", 9, { result: { evidence_id: "e9" } }),
         ]
       : []),
-    cite("c11", helix, { result: { evidence_id: `e${helix}` } }),
+    ...(viewed
+      ? []
+      : [cite("c11", helix, { result: { evidence_id: `e${helix}` } })]),
+    // The signed_on the contract's extract set, with when it held by valid
+    // time (contract 4.7.0): a day with no time of day holds from the next
+    // midnight UTC, its `day` the day the source gave.
+    ...(signedOn && !viewed
+      ? [
+          cite("c12", history, {
+            version: {
+              tx: loadId,
+              at: builtAt,
+              of: { prop: { entity: subjectRef, prop: "signed_on" } },
+              valid: {
+                from: new Date(Date.parse(`${signedOn}T00:00:00Z`) + 86_400_000)
+                  .toISOString()
+                  .replace(".000Z", "Z"),
+                day: signedOn,
+              },
+            },
+          }),
+        ]
+      : []),
   ];
   const blocks = [
     {
@@ -759,7 +1148,11 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
           ? [`${broken.count} records break ${broken.constraint} [c7]`]
           : []),
         `Every ${subject.label} with who signed it [c8]`,
-        `The load holds ${ofSubject} ${subject.label} ${ofSubject === 1 ? "entity" : "entities"} [c11]`,
+        ...(viewed
+          ? []
+          : [
+              `The load holds ${ofSubject} ${subject.label} ${ofSubject === 1 ? "entity" : "entities"} [c11]`,
+            ]),
       ],
     },
     // A paragraph to introduce each visual.
@@ -774,6 +1167,9 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
               : "No invoice bills a customer [c10].",
           },
         ]
+      : []),
+    ...(signedOn && !viewed
+      ? [{ para: `It was signed on ${signedOn}, its history says [c12].` }]
       : []),
     ...(knobs.askMarkup
       ? [
@@ -791,6 +1187,21 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
     [`${subjectRef.type}\0${subjectRef.id}`, "n2"],
   ]);
   const handle = (r: EntityRef) => handles.get(`${r.type}\0${r.id}`) ?? "n3";
+  // What a version is of, named the same way.
+  const ofNamed = (of: VersionOf) =>
+    "entity" in of
+      ? { entity: handle(of.entity) }
+      : "prop" in of
+        ? { prop: { entity: handle(of.prop.entity), prop: of.prop.prop } }
+        : "fact" in of
+          ? {
+              fact: {
+                link: of.fact.link,
+                subject: handle(of.fact.subject),
+                object: handle(of.fact.object),
+              },
+            }
+          : of;
   const written = citations.map((c) => ({
     ...c,
     target:
@@ -811,7 +1222,14 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
                   args: c.target.derived.args.map(handle),
                 },
               }
-            : c.target,
+            : "version" in c.target
+              ? {
+                  version: {
+                    ...c.target.version,
+                    of: ofNamed(c.target.version.of),
+                  },
+                }
+              : c.target,
   }));
   // The invoices by status after the paragraph that counts them, as the
   // shape suits (bars); the largest after the one naming the first, asked
@@ -833,7 +1251,7 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
   const refused = written.map((c) =>
     c.marker === "c2" ? { ...c, evidence_id: "e4" } : c,
   );
-  const answering = helix + 1;
+  const answering = viewed ? helix : history + 1;
   return {
     events: [
       ...reads,
@@ -882,6 +1300,194 @@ function answer(o: StoredOntology, loadId: string, outcome: Outcome): Script {
     },
     error: "",
     usdMicros: 73_400,
+  };
+}
+
+/**
+ * What the agent does for an asker who holds only some of the load's sources:
+ * it reads what the load holds of those, and lists the first type it may read
+ * through the same typed read a page makes. It has no `helix_query`, history
+ * or changes, and is told nothing else.
+ */
+function partAnswer(
+  o: StoredOntology,
+  loadId: string,
+  view: View,
+  outcome: Outcome,
+): Script {
+  const g = new LoadGraph(tenantGraph(o.tenantId), loadId);
+  const started: AskEvent = {
+    event: "started",
+    model: aiModel(o.workspaceId, "ask") || MODEL,
+    provider: aiProvider(o.workspaceId),
+  };
+  const profiled: AskEvent[] = [
+    started,
+    {
+      event: "tool_call",
+      call_id: "load_profile",
+      tool: "load_profile",
+      input: {},
+    },
+    {
+      event: "tool_result",
+      call_id: "load_profile",
+      summary: `load_profile: ${view.types.size} of ${view.types.size} reads`,
+      evidence_id: "e1",
+    },
+  ];
+  const types = [...view.types.keys()].sort();
+  if (outcome === "failed" || !types.length)
+    return {
+      events: [...profiled, { event: "finished" }],
+      status: "failed",
+      result: {
+        status: "failed",
+        reason: "model_failed",
+        queries: [],
+        usage: usage({ input: 4_100, output: 0, usd: 0.0042 }),
+      },
+      error: "the model provider is busy; try again in a minute",
+      usdMicros: 4_200,
+    };
+  // The first type it can see anything of: what it can say.
+  const model = evaluate(g, compile(view.ontologyToml));
+  const readOf = (type: string) => {
+    const query: OntologyQuery = {
+      start: { type },
+      return: { rows: { columns: [{ at: 0 }], limit: 100 } },
+    };
+    const read = readAnswer(model, { query }, { view });
+    return {
+      type,
+      query,
+      rows:
+        "ok" in read
+          ? (read.ok.result as { rows: { cells: unknown[] }[] }).rows
+          : [],
+    };
+  };
+  const reads = types.map(readOf),
+    { type, query, rows } = reads.find((r) => r.rows.length) || reads[0]!;
+  // `askOutcome` "cannot_answer" asks about another time, which such an
+  // asker can't read (no `valid`, `past` or `as_of`): uncovered. With no
+  // rows it can see, it holds no such entity: absent.
+  const { reason, gap, kind } =
+    outcome === "cannot_answer"
+      ? {
+          reason:
+            "What held at another time isn't shared with the person asking: they read only current values.",
+          gap: "Sources shared with them, read whole, that date what they state.",
+          kind: "uncovered" as const,
+        }
+      : {
+          reason:
+            "The sources shared with the person asking hold nothing about this.",
+          gap: "Sources shared with them that state it.",
+          kind: "absent" as const,
+        };
+  if (!rows.length || outcome === "cannot_answer")
+    return {
+      events: [
+        ...profiled,
+        {
+          event: "tool_call",
+          call_id: "toolu_01",
+          tool: "cannot_answer",
+          input: { reason, gap, kind },
+        },
+        {
+          event: "tool_result",
+          call_id: "toolu_01",
+          summary: "cannot_answer: ended the question",
+        },
+        { event: "finished" },
+      ],
+      status: "cannot_answer",
+      result: {
+        status: "cannot_answer",
+        reason,
+        gap,
+        kind,
+        queries: [],
+        usage: usage({ input: 3_100, output: 120, usd: 0.0112 }),
+      },
+      error: "",
+      usdMicros: 11_200,
+    };
+  const output: QueryOutput = {
+    kind: "rows",
+    rows: rows.map((r) => ({ cells: r.cells, edges: [] })),
+    total: rows.length,
+  };
+  const blocks = [
+    {
+      para: `Of what the sources shared with you hold, these are the first ${type} records [c1].`,
+    },
+  ];
+  const citations: AskCitation[] = [
+    {
+      marker: "c1",
+      evidence_id: "e2",
+      target: { result: { evidence_id: "e2" } },
+    },
+  ];
+  return {
+    events: [
+      ...profiled,
+      {
+        event: "tool_call",
+        call_id: "toolu_01",
+        tool: "query",
+        input: { query },
+      },
+      {
+        event: "tool_result",
+        call_id: "toolu_01",
+        summary: `query: ${rows.length} rows`,
+        evidence_id: "e2",
+      },
+      {
+        event: "tool_call",
+        call_id: "toolu_02",
+        tool: "answer",
+        input: { blocks, citations },
+      },
+      {
+        event: "tool_result",
+        call_id: "toolu_02",
+        summary: "answer: ended the question",
+      },
+      { event: "finished" },
+    ],
+    status: "answered",
+    result: {
+      status: "answered",
+      answer: { blocks },
+      citations,
+      queries: [
+        {
+          evidence_id: "e2",
+          // As the engine records it, every field written out.
+          query: {
+            start: { type, where: [], ids: null, text: null },
+            steps: [],
+            filters: [],
+            return: {
+              rows: {
+                columns: [{ at: 0, prop: null }],
+                order_by: null,
+                limit: 100,
+              },
+            },
+          },
+          output,
+        },
+      ],
+      usage: usage({ input: 5_200, output: 240, usd: 0.0212 }),
+    },
+    error: "",
+    usdMicros: 21_200,
   };
 }
 
@@ -953,8 +1559,8 @@ function advance(q: StoredQuestion) {
 const advanceAll = (workspaceId: string) =>
   [...ofWorkspace(workspaceId)].reverse().forEach(advance);
 
-/** A result as lists carry it: its queries without their outputs. */
-function listed(resultJson: string): string {
+/** A result as lists carry it (and helix_foundry_get_question): no outputs. */
+export function listed(resultJson: string): string {
   if (!resultJson) return resultJson;
   const r = JSON.parse(resultJson) as AskResult;
   return JSON.stringify({
@@ -971,6 +1577,7 @@ const toQuestion = (q: StoredQuestion, list = false): FoundryQuestion => ({
   threadId: q.threadId,
   question: q.question,
   focusJson: q.focusJson,
+  ...(q.validAt ? { validAt: q.validAt } : {}),
   status: q.status,
   resultJson: list ? listed(q.resultJson) : q.resultJson,
   error: q.error,
@@ -989,11 +1596,21 @@ function scope(req: Parameters<MockRoute["handle"]>[0]) {
   const s = ontologyOf(req);
   if (
     isScope(s) &&
+    !req.grantee &&
     (config as { ontologyDatabaseHidden?: boolean }).ontologyDatabaseHidden
   )
     return fail("PERMISSION_DENIED", "permission denied");
   return s;
 }
+
+/**
+ * Whether a question is one the caller may see: any, but a grantee's own only,
+ * and only while its grants hold what it read (readableQuestions).
+ */
+const visible = (req: Parameters<MockRoute["handle"]>[0], q: StoredQuestion) =>
+  !req.grantee ||
+  (q.grantee === req.grantee.principal &&
+    (!q.seen || req.grantee.stillSees(q.seen)));
 
 function question(
   req: Parameters<MockRoute["handle"]>[0],
@@ -1002,16 +1619,40 @@ function question(
   if (!isScope(s)) return s;
   advanceAll(s.m.workspaceId);
   const q = state.questions.find(
-    (x) => x.id === req.params.id && x.ontologyId === s.o.id,
+    (x) => x.id === req.params.id && x.ontologyId === s.o.id && visible(req, x),
   );
   return q || fail("NOT_FOUND", "question not found");
 }
 const isQuestion = (x: StoredQuestion | MockReply): x is StoredQuestion =>
   "threadId" in x;
 
+/** A question of the workspace's ontology as it is now (dashboards, agent). */
+export function storedQuestion(
+  workspaceId: string,
+  ontologyId: string,
+  id: string,
+) {
+  advanceAll(workspaceId);
+  const q = state.questions.find(
+    (x) =>
+      x.id === id &&
+      x.ontologyId === ontologyId &&
+      x.workspaceId === workspaceId,
+  );
+  return (
+    q && {
+      question: q.question,
+      loadId: q.loadId,
+      status: q.status,
+      resultJson: q.resultJson,
+    }
+  );
+}
+
 /**
  * The focus a question carries as canonical JSON, or undefined unless it is
- * exactly the engine's EntityRef with both set, as the WFE checks it.
+ * the engine's EntityLookup (an id with its type, a key's plain values or a
+ * name, the type optional for those two), as the WFE checks it.
  */
 function focusOf(raw: string): string | undefined {
   let x: unknown;
@@ -1020,10 +1661,166 @@ function focusOf(raw: string): string | undefined {
   } catch {
     return undefined;
   }
-  const ref = entityRef(x);
-  return ref && !contractErrors("ask_request#/$defs/EntityRef", x).length
-    ? JSON.stringify({ type: ref.type, id: ref.id })
+  if (contractErrors("ask_request#/$defs/EntityLookup", x).length)
+    return undefined;
+  const { type, id, key, name } = x as Record<string, unknown>;
+  // As the WFE: an id and a type are never empty, nor a name blank.
+  if (id === "" || type === "" || (typeof name === "string" && !name.trim()))
+    return undefined;
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries({ type, id, key, name }).filter(
+        ([, v]) => v !== undefined,
+      ),
+    ),
+  );
+}
+
+/**
+ * Asks a question of an ontology's load as the WFE's POST does, checks and
+ * refusals in its order (./agent.ts asks through it as the person, as
+ * helix_foundry_ask does).
+ */
+export function askQuestion(req: MockRequest): MockReply {
+  const s = scope(req);
+  if (!isScope(s)) return s;
+  const unset = aiRefusal(s.m.workspaceId);
+  if (unset) return unset;
+  const body = (req.body || {}) as Partial<AskQuestionRequest>;
+  const clientToken = body.clientToken || "",
+    text = (body.question || "").trim();
+  if (!clientToken || clientToken.length > 64)
+    return fail(
+      "INVALID_ARGUMENT",
+      "client_token is required, at most 64 characters",
+    );
+  if (!text || [...text].length > 4000)
+    return fail(
+      "INVALID_ARGUMENT",
+      "question is required, at most 4000 characters",
+    );
+  if (body.focusJson && new TextEncoder().encode(body.focusJson).length > 4096)
+    return fail("INVALID_ARGUMENT", "focus_json is at most 4096 bytes");
+  const focusJson = body.focusJson ? focusOf(body.focusJson) : "";
+  if (focusJson === undefined)
+    return fail(
+      "INVALID_ARGUMENT",
+      'focus_json: a focus is {"type", "id"}, {"type"?, "key"} or {"type"?, "name"}: exactly one of id, key and name, an id with its type, a key a string, an integer or an object of them',
+    );
+  const validAt = body.validAt || "";
+  const dayRefusal = validAt ? validAtRefusal(validAt) : undefined;
+  if (dayRefusal) return fail("INVALID_ARGUMENT", dayRefusal);
+  advanceAll(s.m.workspaceId);
+  const again = state.questions.find(
+    (q) => q.ontologyId === s.o.id && q.clientToken === clientToken,
+  );
+  if (again)
+    return again.question === text &&
+      again.validAt === validAt &&
+      visible(req, again)
+      ? ok({ question: toQuestion(again) } satisfies QuestionResponse)
+      : fail(
+          "INVALID_ARGUMENT",
+          "client_token was already used for another question",
+        );
+  // A grantee asks only the load its grants were checked against.
+  const granted = req.grantee?.load?.loadId;
+  if (granted && body.loadId && body.loadId !== granted)
+    return fail("NOT_FOUND", "load not found");
+  const loadId = granted || body.loadId || currentLoadId(s.o.id);
+  if (!loadId)
+    return fail(
+      "FAILED_PRECONDITION",
+      "the ontology has no load to ask yet; load a version first",
+    );
+  const load = ontologyLoad(s.o.id, loadId);
+  if (!load) return fail("NOT_FOUND", "load not found");
+  if (load.status !== "ready" && load.status !== "partial")
+    return fail(
+      "FAILED_PRECONDITION",
+      "only a ready or partial load can be asked",
+    );
+  // A thread is named by its first question.
+  if (
+    body.threadId &&
+    !state.questions.some(
+      (q) =>
+        q.ontologyId === s.o.id &&
+        q.id === body.threadId &&
+        q.threadId === q.id &&
+        visible(req, q),
+    )
+  )
+    return fail("NOT_FOUND", "thread not found");
+  // A thread is asked as of one day, so its earlier answers are of it.
+  if (
+    body.threadId &&
+    state.questions.some(
+      (q) => q.id === body.threadId && (q.validAt || "") !== validAt,
+    )
+  )
+    return fail(
+      "INVALID_ARGUMENT",
+      "a thread is asked as of one day: give its valid_at (empty for now)",
+    );
+  // A grantee asks through its grants, which the engine reads nothing as of a date through.
+  if (validAt && req.grantee)
+    return fail(
+      "FAILED_PRECONDITION",
+      "you read this load through grants, so it can't be asked as of a date; ask without valid_at",
+    );
+  const refusal = askRefusal(s.m.workspaceId, req.grantee?.principal);
+  if (refusal) return refusal;
+  const qid = id("q"),
+    outcome = knobs.askOutcome || "answered";
+  // Of a load it holds only some of, the agent is told what it holds.
+  const def = (ontologyVersion(s.o.id, load.versionId)?.definition || {}) as {
+    ontology_toml?: unknown;
+    mappings_toml?: unknown;
+  };
+  const view = req.grantee?.load?.partial
+    ? viewOf(
+        req.grantee.visibility(s.o.id),
+        String(def.ontology_toml || ""),
+        String(def.mappings_toml || ""),
+      )
     : undefined;
+  const q: StoredQuestion = {
+    id: qid,
+    workspaceId: s.m.workspaceId,
+    ontologyId: s.o.id,
+    threadId: body.threadId || qid,
+    loadId: load.id,
+    versionId: load.versionId,
+    question: text,
+    focusJson,
+    validAt,
+    clientToken,
+    askedByUserId: req.principal.user.id,
+    ...(req.grantee ? { grantee: req.grantee.principal } : {}),
+    ...(view && req.grantee ? { seen: req.grantee.seen(s.o.id) } : {}),
+    createdAt: now(),
+    status: "queued",
+    attempts: 0,
+    claimedAt: 0,
+    heldAt: 0,
+    stepMs: knobs.askStepMs ?? STEP_MS,
+    // A question about invoices billed, unpaid or overdue reads them alone.
+    script: view
+      ? partAnswer(s.o, load.id, view, outcome)
+      : outcome === "answered" && asksInvoices(text)
+        ? invoiceAnswer(s.o, load.id)
+        : answer(s.o, load.id, outcome, !!req.grantee),
+    events: [],
+    resultJson: "",
+    error: "",
+    usdMicros: 0,
+    reservedMicros: 0,
+    startedAt: null,
+    finishedAt: null,
+  };
+  state.questions.unshift(q);
+  return ok({ question: toQuestion(q) } satisfies QuestionResponse);
 }
 
 const BASE =
@@ -1033,114 +1830,16 @@ export const questionRoutes: MockRoute[] = [
   {
     method: "POST",
     path: BASE,
-    handle: (req) => {
-      const s = scope(req);
-      if (!isScope(s)) return s;
-      const unset = aiRefusal(s.m.workspaceId);
-      if (unset) return unset;
-      const body = (req.body || {}) as Partial<AskQuestionRequest>;
-      const clientToken = body.clientToken || "",
-        text = (body.question || "").trim();
-      if (!clientToken || clientToken.length > 64)
-        return fail(
-          "INVALID_ARGUMENT",
-          "client_token is required, at most 64 characters",
-        );
-      if (!text || [...text].length > 4000)
-        return fail(
-          "INVALID_ARGUMENT",
-          "question is required, at most 4000 characters",
-        );
-      if (
-        body.focusJson &&
-        new TextEncoder().encode(body.focusJson).length > 4096
-      )
-        return fail("INVALID_ARGUMENT", "focus_json is at most 4096 bytes");
-      const focusJson = body.focusJson ? focusOf(body.focusJson) : "";
-      if (focusJson === undefined)
-        return fail(
-          "INVALID_ARGUMENT",
-          'focus_json: a focus is {"type": ..., "id": ...}, both set',
-        );
-      advanceAll(s.m.workspaceId);
-      const again = state.questions.find(
-        (q) => q.ontologyId === s.o.id && q.clientToken === clientToken,
-      );
-      if (again)
-        return again.question === text
-          ? ok({ question: toQuestion(again) } satisfies QuestionResponse)
-          : fail(
-              "INVALID_ARGUMENT",
-              "client_token was already used for another question",
-            );
-      const loadId = body.loadId || currentLoadId(s.o.id);
-      if (!loadId)
-        return fail(
-          "FAILED_PRECONDITION",
-          "the ontology has no load to ask yet; load a version first",
-        );
-      const load = ontologyLoad(s.o.id, loadId);
-      if (!load) return fail("NOT_FOUND", "load not found");
-      if (load.status !== "ready" && load.status !== "partial")
-        return fail(
-          "FAILED_PRECONDITION",
-          "only a ready or partial load can be asked",
-        );
-      // A thread is named by its first question.
-      if (
-        body.threadId &&
-        !state.questions.some(
-          (q) =>
-            q.ontologyId === s.o.id &&
-            q.id === body.threadId &&
-            q.threadId === q.id,
-        )
-      )
-        return fail("NOT_FOUND", "thread not found");
-      const hourAgo = Date.now() - 3_600_000;
-      const lastHour = ofWorkspace(s.m.workspaceId).filter(
-        (q) => Date.parse(q.createdAt) >= hourAgo,
-      ).length;
-      if (lastHour >= ASK_LIMITS.hourly)
-        return fail(
-          "RESOURCE_EXHAUSTED",
-          `the workspace has asked ${lastHour} questions in the last hour; try again later`,
-        );
-      if (
-        spend(s.m.workspaceId).spent + ASK_LIMITS.questionUsdMicros >
-        ASK_LIMITS.monthlyUsdMicros
-      )
-        return fail("FAILED_PRECONDITION", SPENT_MONTH);
-      const qid = id("q");
-      const q: StoredQuestion = {
-        id: qid,
-        workspaceId: s.m.workspaceId,
-        ontologyId: s.o.id,
-        threadId: body.threadId || qid,
-        loadId: load.id,
-        versionId: load.versionId,
-        question: text,
-        focusJson,
-        clientToken,
-        askedByUserId: req.principal.user.id,
-        createdAt: now(),
-        status: "queued",
-        attempts: 0,
-        claimedAt: 0,
-        heldAt: 0,
-        stepMs: knobs.askStepMs ?? STEP_MS,
-        script: answer(s.o, load.id, knobs.askOutcome || "answered"),
-        events: [],
-        resultJson: "",
-        error: "",
-        usdMicros: 0,
-        reservedMicros: 0,
-        startedAt: null,
-        finishedAt: null,
-      };
-      state.questions.unshift(q);
-      return ok({ question: toQuestion(q) } satisfies QuestionResponse);
-    },
+    handle: (req) =>
+      tracked(
+        req,
+        req.params.ontologyId,
+        () => askQuestion(req),
+        (body) => {
+          const q = (body as QuestionResponse).question;
+          return { question: { loadId: q.loadId || "", questionId: q.id } };
+        },
+      ),
   },
   {
     method: "GET",
@@ -1151,13 +1850,16 @@ export const questionRoutes: MockRoute[] = [
       advanceAll(s.m.workspaceId);
       const thread = req.query.get("threadId") || "";
       const all = state.questions.filter(
-        (q) => q.ontologyId === s.o.id && (!thread || q.threadId === thread),
+        (q) =>
+          q.ontologyId === s.o.id &&
+          (!thread || q.threadId === thread) &&
+          visible(req, q),
       );
       const from = Number(req.query.get("pageToken") || 0) || 0;
       return ok({
         questions: all.slice(from, from + PAGE).map((q) => toQuestion(q, true)),
         nextPageToken: from + PAGE < all.length ? String(from + PAGE) : "",
-        budget: budget(s.m.workspaceId),
+        budget: budget(s.m.workspaceId, req.grantee?.principal),
       } satisfies ListQuestionsResponse);
     },
   },

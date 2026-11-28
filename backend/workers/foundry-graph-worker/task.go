@@ -2,7 +2,10 @@
 // one graph job at a time, binds a loopback proxy to the ontology's tenant,
 // and drives the ontology agent sidecar: a load's Ingest writes an approved
 // version's tables into a new load, then Extract adds the ontology's
-// documents to it; a delete's DeleteLoad removes an old load. The sidecar
+// documents to it; a resend's Extract sends documents a load holds again, so
+// a person's approval of a held claim is written at once, and carries the
+// load's value decisions, so a value a person chose shows at once; a
+// delete's DeleteLoad removes an old load. The sidecar
 // holds only its model keys; the proxy holds the database's.
 package foundrygraphworker
 
@@ -20,7 +23,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/dig"
+	"google.golang.org/grpc/status"
 
+	"github.com/helixdb/helix-foundry/backend/agent/llm"
 	"github.com/helixdb/helix-foundry/backend/ai"
 	"github.com/helixdb/helix-foundry/backend/boost"
 	"github.com/helixdb/helix-foundry/backend/config"
@@ -48,6 +53,11 @@ const (
 	// stopMargin is what Stop allows past the drain and the finish, for the
 	// lease renewal in flight and the loop's return.
 	stopMargin = 5 * time.Second
+	// indexWait is how long a job is retried for an index still building,
+	// from the attempt that first found one (FoundryGraphJob.
+	// IndexesPendingSince). Those retries give their attempts back, so
+	// without it a build that never finishes would retry the job forever.
+	indexWait = 2 * time.Hour
 )
 
 type Deps struct {
@@ -75,7 +85,14 @@ type jobQueue interface {
 	ParkFoundryGraphJob(ctx context.Context, jobID, workerID string, until time.Time) (bool, error)
 }
 
-// Task runs queued graph jobs one at a time.
+// Task runs queued graph jobs one at a time: its agent sidecar and work
+// volume are sized for one load's snapshots. A deployment runs more jobs at
+// once with more replicas of the worker, each with its own sidecar. The
+// claim (ClaimFoundryGraphJob, FOR UPDATE SKIP LOCKED) hands each job to one
+// worker, an ontology has at most one live job, and renewLease stops an
+// attempt before its lease could lapse, so no two workers ever write one
+// load. Each job boosts only its own database (boost), and the proxy sends
+// a query the gateway rate limited (429) again with backoff.
 type Task struct {
 	deps  Deps
 	cfg   config.GraphConfig
@@ -87,6 +104,10 @@ type Task struct {
 	workerID string
 	now      func() time.Time
 	worker   tasks.Worker
+	// reviews keeps the review cards index beside the jobs, and advice
+	// asks the model about the cards the rules leave undecided.
+	reviews *indexer
+	advice  *advisor
 	// refreshLag records how long a refresh load waited for its first claim.
 	refreshLag prometheus.Observer
 }
@@ -100,6 +121,10 @@ func New(d Deps) (*Task, error) {
 		return nil, errors.New("foundry-graph-worker: foundry.graph.load_rate_limit is set, but the host has no rate-limit boosts")
 	}
 	resolver, err := ai.NewResolver(d.Cfg, d.DB, d.Plans)
+	if err != nil {
+		return nil, fmt.Errorf("foundry-graph-worker: %w", err)
+	}
+	catalog, err := ai.VendoredCatalog()
 	if err != nil {
 		return nil, fmt.Errorf("foundry-graph-worker: %w", err)
 	}
@@ -132,13 +157,22 @@ func New(d Deps) (*Task, error) {
 			MaxResponseBytes: graphproxy.MaxResponseBytes,
 		},
 	}
+	t.reviews = newIndexer(d.DB, d.Databases, t.runner.gateway, workerID)
+	t.advice = &advisor{
+		db: d.DB, dbs: d.Databases, gateway: t.runner.gateway, ai: resolver, plans: resolver.Plans, local: d.Cfg.Host.Local,
+		models: llm.NewFor, catalog: catalog, cfg: d.Cfg.Foundry.Reviews.Advise, workerID: workerID, now: time.Now,
+		readGap: reviewReadGap, retryWait: adviceRetryWait,
+	}
 	return t, nil
 }
 
 func (t *Task) Name() string { return Name }
 
-// Start claims jobs every PollInterval and, beside them, sweeps lapsed load
-// boosts every boost.SweepEvery, so a long job doesn't hold the sweep up.
+// Start claims jobs every PollInterval and, beside them, keeps the review
+// cards index every PollInterval (review_cards.go), advises review cards
+// while foundry.reviews.advise is on (review_advice.go), and sweeps lapsed load
+// boosts every boost.SweepEvery, so a long job holds neither up; Stop waits
+// for both.
 // First it removes what attempts staged under the work dir's jobs/: each
 // attempt removes its own as it ends, but one a worker that died (an OOM
 // kill) left, documents and the profiles People enrichment chose, would stay
@@ -149,6 +183,20 @@ func (t *Task) Start(ctx context.Context) error {
 	}
 	return t.worker.Run(ctx, Name, t.cfg.HTTP.Listen, t.deps.Health, t.deps.Logger, func(ctx context.Context) error {
 		var sweeping sync.WaitGroup
+		if t.reviews != nil {
+			sweeping.Add(1)
+			go func() {
+				defer sweeping.Done()
+				tasks.Tick(ctx, t.cfg.PollInterval, t.reviews.tick)
+			}()
+		}
+		if t.advice != nil && t.advice.cfg.Enabled {
+			sweeping.Add(1)
+			go func() {
+				defer sweeping.Done()
+				tasks.Tick(ctx, t.cfg.PollInterval, t.advice.tick)
+			}()
+		}
 		if t.boosts != nil {
 			sweeping.Add(1)
 			go func() {
@@ -290,7 +338,8 @@ func (t *Task) park(ctx context.Context, job *model.FoundryGraphJob, until time.
 // finish records an attempt's outcome. It runs after the attempt's context
 // may have ended, the worker's included, so it has a bound of its own. A job
 // that ends hands over what may follow it: the ids of an extract it owes
-// (queued within this month's budget), of the next delete, or of the full
+// (queued within this month's budget), of a resend of what the current load
+// owes one (a person's approvals), of the next delete, or of the full
 // refresh load an apply hands over to (in place of a failed one, or as the
 // rebuild of a load older than rebuild_every), and how many loads the
 // ontology keeps. It returns the outcome it counted, or "unrecorded" when the finish
@@ -299,7 +348,8 @@ func (t *Task) finish(ctx context.Context, job *model.FoundryGraphJob, outcome m
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer cancel()
 	outcome.Next = model.FoundryGraphNext{
-		ExtractID: id.New(), DeleteID: id.New(), RefreshID: id.New(), RetainLoads: t.cfg.RetainLoads, Budget: t.cfg.MonthBudget(t.now()),
+		ExtractID: id.New(), DeleteID: id.New(), RefreshID: id.New(), ResendID: id.New(), RetainLoads: t.cfg.RetainLoads,
+		Budget:        t.cfg.MonthBudget(t.now()),
 		RebuildBefore: t.now().Add(-t.cfg.RebuildEvery),
 	}
 	finish, err := t.queue.FinishFoundryGraphJob(finishCtx, job.ID, t.workerID, outcome)
@@ -397,9 +447,16 @@ func (t *Task) renewLease(ctx context.Context, cancel context.CancelFunc, jobID 
 // has settled before the retry reads the database. An attempt that would be
 // retried while the worker is stopping was stopped, not failed, and one that
 // found an index still building did nothing wrong: either is retried after
-// the floor and given back, whatever attempt it was.
+// the floor and given back, whatever attempt it was, until an index still
+// building indexWait after an attempt first found one fails the job. So is
+// one a new database's gateway turned away before any query of it reached
+// the database (attempt.starting), but after startingRetry: it left no write
+// to settle, and the database is taken on within minutes. The agent's
+// internal error is Helix's bug: it is logged as an error, for on-call, and
+// gets ontologyagent.InternalAttempts attempts at most.
 func (t *Task) outcome(ctx context.Context, job *model.FoundryGraphJob, a *attempt, err error, stopping bool) model.FoundryGraphJobOutcome {
-	outcome := model.FoundryGraphJobOutcome{IngestDone: a.ingestDone, Report: a.report(), Progress: a.progress}
+	outcome := model.FoundryGraphJobOutcome{IngestDone: a.ingestDone, Report: a.report(), Progress: a.progress, ReindexReviews: a.reindexReviews(),
+		MoveSent: a.moveSent}
 	if err == nil {
 		outcome.Status = model.FoundryGraphJobSucceeded
 		return outcome
@@ -408,17 +465,49 @@ func (t *Task) outcome(ctx context.Context, job *model.FoundryGraphJob, a *attem
 	if !errors.As(err, &f) {
 		f = &failure{Message: "the load failed; Helix will retry", Err: err}
 	}
-	log.From(ctx).Warn("graph job attempt failed", "job", job.ID, "ontology", job.OntologyID, "attempt", job.Attempts,
+	logger := log.From(ctx).With("job", job.ID, "ontology", job.OntologyID, "attempt", job.Attempts,
 		"permanent", f.Permanent, "budget", f.Budget, "stopping", stopping, "err", err)
+	maxAttempts := t.cfg.MaxAttempts
+	if f.Internal {
+		s := status.Convert(f.Err)
+		logger.Error("graph job attempt failed", "code", s.Code().String(), "description", s.Message())
+		maxAttempts = min(maxAttempts, ontologyagent.InternalAttempts)
+	} else {
+		logger.Warn("graph job attempt failed")
+	}
 	switch {
 	case f.Budget:
 		outcome.Status, outcome.Error, outcome.HeldSets = model.FoundryGraphJobBudgetExhausted, f.Message, a.held
+		outcome.ModelUnread = f.Model
 	case f.Permanent:
 		outcome.Status, outcome.Error = model.FoundryGraphJobFailed, f.Message
-	case stopping || f.Uncounted:
+	case stopping:
+		// Interrupted, not refused: a streak of indexes still building goes on.
 		retryAt := t.now().Add(t.cfg.RetryBackoff)
 		outcome.RetryAt, outcome.Uncounted, outcome.Error = &retryAt, true, f.Message
-	case job.Attempts < t.cfg.MaxAttempts:
+		outcome.IndexesPendingSince = job.IndexesPendingSince
+	case f.Uncounted:
+		since := t.now()
+		if job.IndexesPendingSince != nil {
+			since = *job.IndexesPendingSince
+		}
+		if t.now().Sub(since) > indexWait {
+			outcome.Status, outcome.Error = model.FoundryGraphJobFailed, fmt.Sprintf(
+				"the database's indexes were still building %d hours after Helix first found them building; start a new load",
+				int(indexWait.Hours()))
+			break
+		}
+		retryAt := t.now().Add(t.cfg.RetryBackoff)
+		outcome.RetryAt, outcome.Uncounted, outcome.Error = &retryAt, true, f.Message
+		outcome.IndexesPendingSince = &since
+	case !f.Internal && a.starting(t.now()):
+		// Nothing reached the database, so a streak of indexes still building
+		// goes on, as for a worker stopping.
+		startingRetries.Inc()
+		retryAt := t.now().Add(startingRetry)
+		outcome.RetryAt, outcome.Uncounted, outcome.Error = &retryAt, true, f.Message
+		outcome.IndexesPendingSince = job.IndexesPendingSince
+	case job.Attempts < maxAttempts:
 		retryAt := t.now().Add(t.cfg.RetryBackoff << (job.Attempts - 1))
 		outcome.RetryAt, outcome.Error = &retryAt, f.Message
 	default:

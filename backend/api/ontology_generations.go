@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"time"
 	"unicode/utf8"
 
+	"github.com/helixdb/helix-foundry/backend/agentquestion"
 	foundrymodel "github.com/helixdb/helix-foundry/backend/store/model"
 
 	"google.golang.org/grpc/codes"
@@ -23,6 +25,9 @@ import (
 
 const maxOntologyGoalChars = 2000
 
+// generationLive refuses a generation while the ontology has a live one.
+const generationLive = "an ontology generation is already queued, running or waiting for answers: answer or cancel it first"
+
 // GenerateOntology queues a draft of a version of the ontology for the
 // foundry-ontology-worker, from the synced tables of the chosen connectors
 // (all of them by default, none with no_connectors) and the chosen document
@@ -37,7 +42,8 @@ const maxOntologyGoalChars = 2000
 // together toward foundry.ontology.max_tables. A goal gets a one-line title
 // for lists. An ontology has at most one live generation, and a workspace
 // starts at most foundry.ontology.per_hour of them an hour. A local install
-// with no AI provider refuses it (FOUNDRY_AI_NOT_CONFIGURED).
+// with no AI provider refuses it (FOUNDRY_AI_NOT_CONFIGURED), except the
+// sample's, which calls no model.
 //
 // A sample generation drafts from the sample company's database (one
 // connector, each of the sample's tables synced) and its documents' set,
@@ -74,14 +80,21 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 	if req.GetNoConnectors() && len(req.GetConnectorIds()) > 0 {
 		return nil, status.Error(codes.InvalidArgument, "connector_ids must be empty with no_connectors")
 	}
-	switch name := req.GetSample(); {
-	case name == "":
-	case name != sample.Acme:
-		return nil, status.Errorf(codes.InvalidArgument, "no sample is called %q", name)
-	case len(req.GetConnectorIds()) != 1 || len(req.GetDocumentSetIds()) != 1 || len(req.GetEventSources()) > 0:
-		return nil, status.Error(codes.InvalidArgument, "a sample is drafted from its database and its documents: name its one connector and its one document set, and no event source")
-	case req.GetLoadWhenReady():
-		return nil, status.Error(codes.InvalidArgument, "load_when_ready is for a first draft of your own data, not the sample: leave it unset")
+	// The sample, when the request names one: Acme Corp, or a curated sample
+	// of this install (sample.SamplesDirEnv).
+	var drafted sample.Info
+	if name := req.GetSample(); name != "" {
+		if drafted, err = sample.Describe(name); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "no sample is called %q", name)
+		}
+		switch {
+		case drafted.Documents && (len(req.GetConnectorIds()) != 1 || len(req.GetDocumentSetIds()) != 1 || len(req.GetEventSources()) > 0):
+			return nil, status.Error(codes.InvalidArgument, "a sample is drafted from its database and its documents: name its one connector and its one document set, and no event source")
+		case !drafted.Documents && (len(req.GetConnectorIds()) != 1 || len(req.GetDocumentSetIds()) > 0 || len(req.GetEventSources()) > 0):
+			return nil, status.Error(codes.InvalidArgument, "this sample is drafted from its database alone: name its one connector, and no document set or event source")
+		case req.GetLoadWhenReady():
+			return nil, status.Error(codes.InvalidArgument, "load_when_ready is for a first draft of your own data, not the sample: leave it unset")
+		}
 	}
 	if req.GetLoadWhenReady() {
 		if _, write := actor(ctx).Scope(ws); !write.Allows(o.ProjectID) {
@@ -93,13 +106,17 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 				"this ontology already has a current version: load_when_ready is for its first draft only; generate without it, then load the draft you choose")
 		}
 	}
-	if err := s.requireAI(ctx, ws); err != nil {
-		return nil, err
+	// The sample's draft is ready-made: no model drafts or titles it, so it
+	// needs no AI provider.
+	if req.GetSample() == "" {
+		if err := s.requireAI(ctx, ws); err != nil {
+			return nil, err
+		}
 	}
 	// Refused before the tables are read; Enqueue still refuses one that races in.
 	switch _, err := s.deps.DB.GetActiveOntologyGeneration(ctx, o.ID); {
 	case err == nil:
-		return nil, status.Error(codes.AlreadyExists, "an ontology generation is already queued or running")
+		return nil, status.Error(codes.AlreadyExists, generationLive)
 	case !errors.Is(err, foundrystore.ErrNotFound):
 		return nil, status.Errorf(codes.Internal, "get live ontology generation: %v", err)
 	}
@@ -218,7 +235,7 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 		gen.Input.Documents = append(gen.Input.Documents, foundrymodel.OntologyGenerationDocument{ID: f.ID, SetID: f.SetID})
 	}
 	if name := req.GetSample(); name != "" {
-		for _, t := range sample.Tables {
+		for _, t := range drafted.Tables {
 			if !slices.ContainsFunc(gen.Input.Tables, func(g foundrymodel.OntologyGenerationTable) bool { return g.Table == t }) {
 				return nil, status.Errorf(codes.FailedPrecondition, "the sample's table %s isn't synced: wait for its database's first sync", t)
 			}
@@ -233,7 +250,7 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 		}
 		if text == 0 {
 			return nil, status.Error(codes.FailedPrecondition, "connect your data or upload documents first: a generation reads at least one synced table, "+
-				"one CSV, TSV, JSON, JSONL or Parquet file that has been read, or one document set holding Markdown, MDX, text or a PDF whose text has been read")
+				"one CSV, TSV, JSON, JSONL or Parquet file that has been read, or one document set holding Markdown, MDX, text, a WebVTT transcript or a PDF whose text has been read")
 		}
 	}
 	if limit := s.deps.Cfg.Foundry.Ontology.MaxTables; limit > 0 && tables > limit {
@@ -251,11 +268,23 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 	if userID := actor(ctx).UserID; userID != "" {
 		gen.RequestedByUserID = &userID
 	}
+	// The sample's tables never change, so a refresh would only load the same
+	// data again, unwatched, on the graph worker: the sample's ontology has
+	// refresh off, whichever path made it (the website's tour, an agent's
+	// generate_ontology).
+	if gen.Input.Sample != "" && o.AutoRefresh {
+		switch err := s.deps.DB.SetFoundryOntologyAutoRefresh(ctx, ws, o.ID, false); {
+		case errors.Is(err, foundrystore.ErrNotFound):
+			return nil, status.Error(codes.NotFound, "ontology not found")
+		case err != nil:
+			return nil, status.Errorf(codes.Internal, "turn the sample's refresh off: %v", err)
+		}
+	}
 	perHour := s.deps.Cfg.Foundry.Ontology.PerHour
 	err = s.deps.DB.EnqueueOntologyGeneration(ctx, gen, perHour)
 	switch {
 	case errors.Is(err, foundrystore.ErrConflict):
-		return nil, status.Error(codes.AlreadyExists, "an ontology generation is already queued or running")
+		return nil, status.Error(codes.AlreadyExists, generationLive)
 	case errors.Is(err, foundrystore.ErrLimitExceeded):
 		return nil, status.Errorf(codes.ResourceExhausted, "a workspace may start %d ontology generations an hour; try again later", perHour)
 	case errors.Is(err, foundrystore.ErrNotFound):
@@ -269,7 +298,7 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 	// Waits on the title model at most ontologygen.TitleTimeout, and never
 	// fails the generation. A sample's title is its draft's.
 	if gen.Input.Sample != "" {
-		if err := s.deps.DB.SetOntologyGenerationTitle(ctx, gen.ID, sample.Title); err != nil {
+		if err := s.deps.DB.SetOntologyGenerationTitle(ctx, gen.ID, drafted.Title); err != nil {
 			log.From(ctx).Warn("title ontology generation failed", "generation", gen.ID, "err", err)
 		}
 	} else if gen.Goal != nil {
@@ -310,9 +339,95 @@ func (s *Service) ListOntologyGenerations(ctx context.Context, req *foundryv1.Li
 	resp := &foundryv1.ListOntologyGenerationsResponse{}
 	for _, gen := range gens {
 		// Lists read no revision's result.
-		resp.Generations = append(resp.Generations, ontologyGenerationToProto(gen, false))
+		resp.Generations = append(resp.Generations, ontologyGenerationToProto(gen, false, s.deps.Cfg.Foundry.Ontology.AnswerWait()))
 	}
 	return resp, nil
+}
+
+// AnswerOntologyGeneration answers the round of questions a generation
+// waits on (needs_input), checked by agentquestion.Check, and queues it to carry on
+// from the agent's session where it asked. It is authorized as
+// GenerateOntology is: a first draft that loads once ready
+// (load_when_ready) writes the ontology's database, so answering it needs
+// the actor's query_write scope too. As it runs the model, it needs an AI
+// provider (FOUNDRY_AI_NOT_CONFIGURED). One that isn't waiting, or stopped waiting
+// as it was answered (answered, cancelled or answered with defaults
+// meanwhile), or waits on another round than the request's, is
+// FAILED_PRECONDITION; a request without a round is INVALID_ARGUMENT.
+func (s *Service) AnswerOntologyGeneration(ctx context.Context, req *foundryv1.AnswerOntologyGenerationRequest) (*foundryv1.OntologyGenerationResponse, error) {
+	o, err := s.liveFoundryOntology(ctx, req.GetWorkspaceId(), req.GetOntologyId())
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case req.GetId() == "":
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	case req.GetRound() < 1:
+		return nil, status.Error(codes.InvalidArgument, "round is required: the generation's question_round the answers are for")
+	}
+	gen, err := s.deps.DB.GetOntologyGeneration(ctx, o.ID, req.GetId())
+	if errors.Is(err, foundrystore.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "ontology generation not found")
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get ontology generation: %v", err)
+	}
+	switch {
+	case gen.Status != foundrymodel.OntologyGenerationNeedsInput:
+		return nil, status.Error(codes.FailedPrecondition, "this generation isn't waiting for answers")
+	case int(req.GetRound()) != gen.Questions.Round:
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"these answers are for round %d of the agent's questions, and it waits on round %d: read its questions again", req.GetRound(), gen.Questions.Round)
+	}
+	if _, write := actor(ctx).Scope(o.WorkspaceID); gen.Input.LoadWhenReady && !write.Allows(o.ProjectID) {
+		return nil, status.Error(codes.PermissionDenied,
+			"this first draft is loaded into the ontology's database once drafted, which you can't write: ask someone who can to answer, or cancel it")
+	}
+	given := make([]agentquestion.Answer, 0, len(req.GetAnswers()))
+	for _, a := range req.GetAnswers() {
+		given = append(given, agentquestion.Answer{QuestionID: a.GetQuestionId(), Options: a.GetOptions(), Text: a.GetText()})
+	}
+	answers, err := agentquestion.Check(gen.Questions.Questions(), given, req.GetUseDefaults())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := s.requireAI(ctx, o.WorkspaceID); err != nil {
+		return nil, err
+	}
+	err = s.deps.DB.AnswerOntologyGeneration(ctx, o.ID, gen.ID, gen.Questions.DraftRev, answers)
+	if errors.Is(err, foundrystore.ErrNotFound) {
+		return nil, status.Error(codes.FailedPrecondition, "this generation stopped waiting for answers: it was answered or cancelled meanwhile")
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "answer ontology generation: %v", err)
+	}
+	return s.ontologyGenerationResponse(ctx, o.ID, gen.ID, loadEvidence(ctx, o))
+}
+
+// CancelOntologyGeneration ends a live generation (queued, running or
+// waiting for answers) without a draft, so the ontology may generate again.
+// It is authorized as GenerateOntology is. One that ended is
+// FAILED_PRECONDITION.
+func (s *Service) CancelOntologyGeneration(ctx context.Context, req *foundryv1.CancelOntologyGenerationRequest) (*foundryv1.OntologyGenerationResponse, error) {
+	o, err := s.liveFoundryOntology(ctx, req.GetWorkspaceId(), req.GetOntologyId())
+	if err != nil {
+		return nil, err
+	}
+	if req.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	err = s.deps.DB.CancelOntologyGeneration(ctx, o.ID, req.GetId())
+	if err != nil && !errors.Is(err, foundrystore.ErrNotFound) {
+		return nil, status.Errorf(codes.Internal, "cancel ontology generation: %v", err)
+	}
+	response, readErr := s.ontologyGenerationResponse(ctx, o.ID, req.GetId(), loadEvidence(ctx, o))
+	if readErr != nil {
+		return nil, readErr
+	}
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, "this generation already ended")
+	}
+	return response, nil
 }
 
 func (s *Service) ontologyGenerationResponse(ctx context.Context, ontologyID, generationID string, evidence bool) (*foundryv1.OntologyGenerationResponse, error) {
@@ -323,19 +438,24 @@ func (s *Service) ontologyGenerationResponse(ctx context.Context, ontologyID, ge
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "get ontology generation: %v", err)
 	}
-	return &foundryv1.OntologyGenerationResponse{Generation: ontologyGenerationToProto(gen, evidence)}, nil
+	return &foundryv1.OntologyGenerationResponse{Generation: ontologyGenerationToProto(gen, evidence, s.deps.Cfg.Foundry.Ontology.AnswerWait())}, nil
 }
 
 var generationStatusToProto = map[foundrymodel.OntologyGenerationStatus]foundryv1.OntologyGenerationStatus{
-	foundrymodel.OntologyGenerationQueued:    foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_QUEUED,
-	foundrymodel.OntologyGenerationRunning:   foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_RUNNING,
-	foundrymodel.OntologyGenerationSucceeded: foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_SUCCEEDED,
-	foundrymodel.OntologyGenerationFailed:    foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_FAILED,
+	foundrymodel.OntologyGenerationQueued:     foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_QUEUED,
+	foundrymodel.OntologyGenerationRunning:    foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_RUNNING,
+	foundrymodel.OntologyGenerationSucceeded:  foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_SUCCEEDED,
+	foundrymodel.OntologyGenerationFailed:     foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_FAILED,
+	foundrymodel.OntologyGenerationNeedsInput: foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT,
+	foundrymodel.OntologyGenerationCancelled:  foundryv1.OntologyGenerationStatus_ONTOLOGY_GENERATION_STATUS_CANCELLED,
 }
 
 // ontologyGenerationToProto answers gen; without evidence (see loadEvidence),
-// a revision's result is withheld, as it measures the ontology's load.
-func ontologyGenerationToProto(gen *foundrymodel.OntologyGeneration, evidence bool) *foundryv1.OntologyGeneration {
+// a revision's result is withheld, as it measures the ontology's load. Its
+// questions carry their answers once given; one waiting for them is
+// answered with defaults answerWait after they were asked. The agent's
+// session state never leaves.
+func ontologyGenerationToProto(gen *foundrymodel.OntologyGeneration, evidence bool, answerWait time.Duration) *foundryv1.OntologyGeneration {
 	out := &foundryv1.OntologyGeneration{
 		Id: gen.ID, WorkspaceId: gen.WorkspaceID, OntologyId: gen.OntologyID, Status: generationStatusToProto[gen.Status],
 		Attempts:      int32(gen.Attempts),
@@ -376,5 +496,45 @@ func ontologyGenerationToProto(gen *foundrymodel.OntologyGeneration, evidence bo
 	if gen.FinishedAt != nil {
 		out.FinishedAt = timestamppb.New(*gen.FinishedAt)
 	}
+	asked := gen.Questions
+	if asked == nil {
+		return out
+	}
+	out.AskedAt, out.QuestionRound = timestamppb.New(asked.AskedAt), int32(asked.Round)
+	if gen.Status == foundrymodel.OntologyGenerationNeedsInput {
+		out.AnswersDueAt = timestamppb.New(asked.AskedAt.Add(answerWait))
+	}
+	for _, q := range asked.Asked {
+		shown := agentQuestionToProto(q.Question)
+		question := &foundryv1.OntologyGenerationQuestion{
+			Id: shown.GetId(), Header: shown.GetHeader(), Text: shown.GetText(), Options: shown.GetOptions(), Multiple: shown.GetMultiple(),
+			Recommended: shown.GetRecommended(), Blocking: shown.GetBlocking(), Items: q.Items,
+		}
+		switch i := slices.IndexFunc(asked.Answers, func(a agentquestion.Answer) bool { return a.QuestionID == q.ID }); {
+		case i < 0:
+		case asked.Answers[i].Left:
+			question.LeftToAgent = true
+		default:
+			question.Answer = agentAnswerToProto(asked.Answers[i])
+		}
+		out.Questions = append(out.Questions, question)
+	}
 	return out
+}
+
+// agentQuestionToProto is a question an agent asked, as the API shows it.
+func agentQuestionToProto(q agentquestion.Question) *foundryv1.AgentQuestion {
+	out := &foundryv1.AgentQuestion{Id: q.ID, Header: q.Header, Text: q.Text, Recommended: q.Recommended, Blocking: q.Blocking}
+	if c := q.Choice; c != nil {
+		out.Multiple = c.Multiple
+		for _, o := range c.Options {
+			out.Options = append(out.Options, &foundryv1.AgentQuestionOption{Label: o.Label, Description: o.Description})
+		}
+	}
+	return out
+}
+
+// agentAnswerToProto is a person's answer, as the API shows it.
+func agentAnswerToProto(a agentquestion.Answer) *foundryv1.AgentQuestionAnswer {
+	return &foundryv1.AgentQuestionAnswer{QuestionId: a.QuestionID, Options: a.Options, Text: a.Text}
 }

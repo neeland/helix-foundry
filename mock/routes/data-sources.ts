@@ -15,6 +15,7 @@ import type {
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { columnsOf, textFieldProblem } from "../event-pieces";
+import { textPdf } from "../pdf-text";
 import { PEOPLE, PEOPLE_COLUMNS } from "../fixtures/sales-graph";
 import { config, onReset } from "../state";
 import { layout, type Listed } from "./data-files";
@@ -30,19 +31,32 @@ import { layout, type Listed } from "./data-files";
 //   or disputes. A PostHog key containing "multi" sees two projects. A GitHub
 //   token containing "nopr" cannot read pull requests or their reviews, and
 //   a repository named missing (acme/missing) is one the token can't read.
+//   Signed in, a GitHub connector reads where Helix Foundry's GitHub App is
+//   installed: `POST /__mock/config {"githubInstalled": false}` has it
+//   installed nowhere, so one naming no repository reads none until true.
 //   A Cal.com key containing "solo" belongs to an account with no teams, so
 //   teams and team memberships can't be read, and one containing "member"
 //   is warned that it isn't a team admin; a Granola key containing
 //   "personal" cannot read spaces. A Slack token containing "noscope"
 //   lacks channels:history and groups:history (messages and channel_days
-//   can't be read, and nothing is a document), and one containing "lonely"
-//   is in no channels, so the test warns and syncs read no history. A
+//   can't be read, and nothing is a document), one containing "lonely"
+//   is in no channels, so the test warns and syncs read no history, and one
+//   containing "noemail" lacks users:read.email, so each sync's read of who
+//   its channels are shared with fails (`slackAudiences`). A
 //   Notion secret containing "nousers" can't read users, and one containing
 //   "empty" has nothing shared with it. A Google Workspace key is rejected
 //   when its JSON contains "bad"; a subject containing "member" is no
 //   admin (users can't be read), one containing "nobody" is no user, and a
 //   key whose client_email contains "nocalendar" wasn't delegated
-//   Calendar's scope (calendars and their events can't be read).
+//   Calendar's scope (calendars and their events can't be read). A
+//   Databuddy key reads the websites web_acme and web_docs; one containing
+//   "nocustom" lacks website permission, so custom_events,
+//   custom_events_daily, custom_event_occurrences and profiles can't be
+//   read, and a chosen website it doesn't read fails the test.
+//   An Attio access token is 64 characters; one containing "noscope" lacks
+//   the note:read and task:read scopes, so notes, tasks, task_assignees and
+//   task_records can't be read (each saying which scope it lacks) and
+//   nothing is a document.
 // - Databases: the password "wrong" fails authentication, a host ending in
 //   ".invalid" cannot be reached, and private or loopback hosts are refused
 //   as the connector guard refuses them. Every database holds the same small
@@ -57,8 +71,16 @@ import { layout, type Listed } from "./data-files";
 //   newest) is edited before every sync: a new version with new text. A
 //   Slack sync reads each day with messages of the channels the app is in
 //   (two of every three of the history_days before the sync's, in each of
-//   four channels) into Conversations, a Notion sync its 60 pages with a
-//   body into Pages, and a Google Workspace sync its 14 Docs into Docs.
+//   five channels, private #leadership among them) into Conversations, a Notion sync its 60 pages with a
+//   body into Pages, an Attio sync its 23 notes with a body into Notes,
+//   and a Google Workspace sync its 14 Docs into Docs and
+//   its 4 meeting transcripts (.vtt files in Drive, as WebVTT with
+//   google.go's note of where each is) into Transcripts, and 3 of its 4
+//   PDFs into PDFs, as the files themselves, which the document worker
+//   reads as it reads an upload: an order form, pricing terms edited before
+//   every sync (a new version each time, so each sync reads it again), and
+//   a scan with no text, whose read fails. The fourth, a board pack its
+//   owner keeps viewers from downloading, is left out.
 // - S3 (Pro): every bucket holds the plan's V1 fixture folder (./data-files.ts
 //   lays it out as the WFE does): tables api, customers, events, orders and
 //   products, in eu-west-2, with notes.xlsx and an archived archive/old.csv
@@ -80,7 +102,16 @@ export type Source = {
   secret: string;
   // Never from settings: the S3 kind derives its external ID from it.
   workspaceId: string;
+  // Connected by signing in at the provider (GitHub, Linear): it reads with
+  // a token the broker vends for each use, never stored, so `secret` is
+  // empty and no key format is checked.
+  signIn?: boolean;
 };
+
+// Helix Foundry's GitHub App (the dev stamp's), which a signed-in GitHub
+// connector reads private repositories through, where it is installed.
+export const GITHUB_APP_INSTALL_URL =
+  "https://github.com/apps/helix-foundry-dev/installations/new";
 
 /** Why a source was refused: a setting to fix, or the source saying no. */
 export type Refusal = { code: "INVALID_ARGUMENT" | "FAILED_PRECONDITION" };
@@ -103,6 +134,8 @@ export const kinds: MockKind[] = [
   { name: "slack", displayName: "Slack", requiresPro: false },
   { name: "notion", displayName: "Notion", requiresPro: false },
   { name: "google", displayName: "Google Workspace", requiresPro: false },
+  { name: "databuddy", displayName: "Databuddy", requiresPro: false },
+  { name: "attio", displayName: "Attio", requiresPro: false },
   { name: "postgres", displayName: "PostgreSQL", requiresPro: true },
   { name: "mysql", displayName: "MySQL", requiresPro: true },
   { name: "s3", displayName: "Amazon S3", requiresPro: true },
@@ -715,6 +748,132 @@ const calcomForeignKeys: Record<string, ConnectorForeignKey[]> = {
 // What a key of an account without teams cannot read.
 const calcomTeams = new Set(["teams", "team_memberships"]);
 
+// Databuddy's query API (api.databuddy.cc), as databuddy.go reads it: the
+// key's websites, and per website its query types over history_days. Every
+// row but a website's carries its website_id and is keyed within its website.
+const databuddyObjects = [
+  object(
+    "websites",
+    "website_id",
+    ["website_id", "name", "domain", "is_public", "created_at"],
+    2,
+  ),
+  object(
+    "daily_metrics",
+    ["website_id", "date"],
+    [
+      "website_id",
+      "date",
+      "pageviews",
+      "visitors",
+      "sessions",
+      "bounce_rate",
+      "avg_session_duration",
+    ],
+    180,
+  ),
+  object(
+    "pages",
+    ["website_id", "path"],
+    ["website_id", "path", "pageviews", "visitors", "percentage"],
+    146,
+  ),
+  object(
+    "referrers",
+    ["website_id", "referrer"],
+    ["website_id", "referrer", "pageviews", "visitors", "percentage"],
+    38,
+  ),
+  object(
+    "custom_events",
+    ["website_id", "event_name"],
+    [
+      "website_id",
+      "event_name",
+      "total_events",
+      "unique_users",
+      "unique_sessions",
+      "first_occurrence",
+      "last_occurrence",
+    ],
+    9,
+  ),
+  object(
+    "custom_events_daily",
+    ["website_id", "event_name", "date"],
+    ["website_id", "event_name", "date", "bucket_start", "total_events"],
+    640,
+  ),
+  // One row an occurrence, keyed by a hash of its fields (Databuddy gives
+  // none an id), its properties an object.
+  object(
+    "custom_event_occurrences",
+    ["website_id", "event_id"],
+    [
+      "website_id",
+      "event_id",
+      "event_name",
+      "timestamp",
+      "date",
+      "namespace",
+      "path",
+      "source",
+      "anonymous_id",
+      "session_id",
+      "properties",
+    ],
+    5210,
+  ),
+  object(
+    "sessions",
+    ["website_id", "session_id"],
+    [
+      "session_id",
+      "website_id",
+      "visitor_id",
+      "first_visit",
+      "last_visit",
+      "duration",
+      "page_views",
+      "country",
+      "referrer",
+      "device_type",
+      "browser_name",
+    ],
+    4210,
+  ),
+  object(
+    "profiles",
+    ["website_id", "visitor_id"],
+    [
+      "visitor_id",
+      "website_id",
+      "profile_id",
+      "first_visit",
+      "last_visit",
+      "session_count",
+      "total_events",
+      "country",
+    ],
+    2875,
+  ),
+];
+const databuddyForeignKeys: Record<string, ConnectorForeignKey[]> =
+  Object.fromEntries(
+    databuddyObjects
+      .slice(1)
+      .map((o) => [o.name, [fk("website_id", "websites")]]),
+  );
+// The websites every mock Databuddy key reads, and what a key without
+// website permission can't query.
+const databuddySites = ["web_acme", "web_docs"];
+const databuddyPermitted = new Set([
+  "custom_events",
+  "custom_events_daily",
+  "custom_event_occurrences",
+  "profiles",
+]);
+
 // Granola's public API (public-api.granola.ai), as granola.go reads it: the
 // notes the key's scopes read with their owner, calendar event and summary,
 // one row per person a note lists as an attendee or its event invited, the
@@ -772,6 +931,125 @@ const granolaForeignKeys: Record<string, ConnectorForeignKey[]> = {
   ],
 };
 
+const SLACK_TEAM = "T0MOCKACME",
+  // The mock app's bot user, which the no-channels warning names.
+  SLACK_BOT = "Foundry",
+  SLACK_BOT_ID = "U0MOCKBOT";
+// The workspace's people, as users.list lists them: the mock's Foundry
+// members (Ada, Alan and Eve) by the emails they sign in with, the people
+// who write its messages, a guest from a partner (is_restricted), and the
+// app's bot, which has no email.
+const slackUsers: {
+  id: string;
+  name: string;
+  email?: string;
+  guest?: true;
+}[] = [
+  { id: "U0MOCKADA", name: "Ada Lovelace", email: "ada@example.com" },
+  { id: "U0MOCKALN", name: "Alan Turing", email: "alan@example.com" },
+  { id: "U0MOCKEVE", name: "Eve Adler", email: "eve@example.com" },
+  { id: "U0MOCKHDY", name: "Hedy Lamarr", email: "hedy@example.com" },
+  { id: "U0MOCKMGT", name: "Margaret Hamilton", email: "margaret@example.com" },
+  {
+    id: "U0MOCKGST",
+    name: "Grace Hopper",
+    email: "Grace.Hopper@Partner.example",
+    guest: true,
+  },
+  { id: SLACK_BOT_ID, name: SLACK_BOT },
+];
+// The workspace's channels and their members, by user id: the app is in
+// each its bot is a member of (all but #random), unless its token contains
+// "lonely" (in none). #leadership is private, without Eve; the guest is in
+// #support only. Each channel the app is in says one of its lines a day.
+const slackChannels: {
+  id: string;
+  name: string;
+  private?: true;
+  members: string[];
+  lines: string[];
+}[] = [
+  {
+    id: "C0MOCKGEN",
+    name: "general",
+    members: [
+      "U0MOCKADA",
+      "U0MOCKALN",
+      "U0MOCKEVE",
+      "U0MOCKHDY",
+      "U0MOCKMGT",
+      SLACK_BOT_ID,
+    ],
+    lines: [
+      "Morning all: the weekly metrics are in Notion.",
+      "Reminder that the all-hands moves to Thursday this week.",
+      "Welcome Margaret, who joins the platform team today!",
+      "The office is closed on Friday for the move.",
+      "The Q4 planning doc is ready for comments.",
+    ],
+  },
+  {
+    id: "C0MOCKSAL",
+    name: "sales",
+    members: ["U0MOCKADA", "U0MOCKALN", "U0MOCKEVE", "U0MOCKMGT", SLACK_BOT_ID],
+    lines: [
+      "The Globex renewal is on track for the end of the month.",
+      "Initech asked for a revised quote for 40 seats.",
+      "Umbrella Holdings wants a call about the Enterprise plan.",
+      "Closed the Hooli expansion: 25 more seats from November.",
+      "Pipeline review moved to 3pm.",
+    ],
+  },
+  {
+    id: "C0MOCKSUP",
+    name: "support",
+    members: ["U0MOCKADA", "U0MOCKEVE", "U0MOCKHDY", "U0MOCKGST", SLACK_BOT_ID],
+    lines: [
+      "Globex reported slow CSV exports again; the ticket is with engineering.",
+      "Initech can't reset passwords for two users, looking now.",
+      "The queue is clear, nice work everyone.",
+      "Umbrella Holdings asked how to rotate their API key.",
+      "The new macro for refund requests is live.",
+    ],
+  },
+  {
+    id: "C0MOCKENG",
+    name: "engineering",
+    members: ["U0MOCKALN", "U0MOCKHDY", "U0MOCKMGT", SLACK_BOT_ID],
+    lines: [
+      "The billing webhooks fix is deployed.",
+      "The Postgres upgrade is scheduled for Saturday 06:00 UTC.",
+      "The flaky export test is quarantined until Monday.",
+      "Code freeze starts Wednesday for the release.",
+      "Error rates are back to normal after the rollback.",
+    ],
+  },
+  {
+    id: "C0MOCKRND",
+    name: "random",
+    members: ["U0MOCKADA", "U0MOCKALN", "U0MOCKEVE", "U0MOCKHDY", "U0MOCKMGT"],
+    lines: [],
+  },
+  {
+    id: "C0MOCKLDR",
+    name: "leadership",
+    private: true,
+    members: ["U0MOCKADA", "U0MOCKALN", "U0MOCKHDY", SLACK_BOT_ID],
+    lines: [
+      "The board pack for Thursday is in the shared drive.",
+      "Hiring plan: two more engineers in Q1.",
+      "The Hooli acquisition talks are paused until January.",
+      "The compensation review closes on Friday.",
+      "Next year's draft budget is ready for comments.",
+    ],
+  },
+];
+/** The channels the app is in: its bot is a member, and its token isn't "lonely". */
+const slackChannelsIn = (src: Source) =>
+  src.secret.includes("lonely")
+    ? []
+    : slackChannels.filter((c) => c.members.includes(SLACK_BOT_ID));
+
 // Slack's Web API (slack.com/api), as slack.go reads it with a bot token:
 // the workspace's people, its channels, and the members and the messages
 // of the channels the app is in, over the last history_days. A message is
@@ -796,11 +1074,13 @@ const slackObjects = [
       "is_bot",
       "is_admin",
       "is_owner",
+      "is_restricted",
+      "is_ultra_restricted",
       "deleted",
       "tz",
       "updated_at",
     ],
-    18,
+    slackUsers.length,
   ),
   object(
     "channels",
@@ -817,13 +1097,16 @@ const slackObjects = [
       "created_at",
       "num_members",
     ],
-    5,
+    slackChannels.length,
   ),
   object(
     "channel_members",
     ["channel_id", "user_id"],
     ["channel_id", "user_id"],
-    31,
+    // conversations.members of each channel the app is in.
+    slackChannels
+      .filter((c) => c.members.includes(SLACK_BOT_ID))
+      .reduce((n, c) => n + c.members.length, 0),
   ),
   object(
     "messages",
@@ -872,7 +1155,8 @@ const slackForeignKeys: Record<string, ConnectorForeignKey[]> = {
   channel_days: [fk("channel_id", "channels")],
 };
 // The scope each table needs of the mock's public channels; a token
-// containing "noscope" lacks channels:history (and groups:history).
+// containing "noscope" lacks channels:history and groups:history, so no
+// channel's history can be read.
 const slackScopes: Record<string, string> = {
   users: "users:read",
   channels: "channels:read",
@@ -880,59 +1164,6 @@ const slackScopes: Record<string, string> = {
   messages: "channels:history",
   channel_days: "channels:history",
 };
-const SLACK_TEAM = "T0MOCKACME",
-  // The mock app's bot user, which the no-channels warning names.
-  SLACK_BOT = "Foundry";
-// The workspace's public channels; the app is in all but #random, unless
-// its token contains "lonely" (in none). Each channel says one of its lines
-// a day.
-const slackChannels = [
-  {
-    id: "C0MOCKGEN",
-    name: "general",
-    lines: [
-      "Morning all: the weekly metrics are in Notion.",
-      "Reminder that the all-hands moves to Thursday this week.",
-      "Welcome Margaret, who joins the platform team today!",
-      "The office is closed on Friday for the move.",
-      "The Q4 planning doc is ready for comments.",
-    ],
-  },
-  {
-    id: "C0MOCKSAL",
-    name: "sales",
-    lines: [
-      "The Globex renewal is on track for the end of the month.",
-      "Initech asked for a revised quote for 40 seats.",
-      "Umbrella Holdings wants a call about the Enterprise plan.",
-      "Closed the Hooli expansion: 25 more seats from November.",
-      "Pipeline review moved to 3pm.",
-    ],
-  },
-  {
-    id: "C0MOCKSUP",
-    name: "support",
-    lines: [
-      "Globex reported slow CSV exports again; the ticket is with engineering.",
-      "Initech can't reset passwords for two users, looking now.",
-      "The queue is clear, nice work everyone.",
-      "Umbrella Holdings asked how to rotate their API key.",
-      "The new macro for refund requests is live.",
-    ],
-  },
-  {
-    id: "C0MOCKENG",
-    name: "engineering",
-    lines: [
-      "The billing webhooks fix is deployed.",
-      "The Postgres upgrade is scheduled for Saturday 06:00 UTC.",
-      "The flaky export test is quarantined until Monday.",
-      "Code freeze starts Wednesday for the release.",
-      "Error rates are back to normal after the rollback.",
-    ],
-  },
-  { id: "C0MOCKRND", name: "random", lines: [] },
-];
 // The mock's people in Slack, Notion and Google Workspace.
 const PEOPLE_AT_WORK = [
   "Ada Lovelace",
@@ -1271,6 +1502,95 @@ const googleDocs = GOOGLE_DOC_NAMES.map((name, i) => {
   };
 });
 
+// The meeting transcripts in Drive (.vtt files), newest first: who spoke
+// and what they said, naming Acme's Stripe customers.
+const googleTranscripts = [
+  {
+    name: "Globex renewal call.vtt",
+    turns: [
+      [
+        "Ada Lovelace",
+        "Globex wants a three year renewal starting in January.",
+      ],
+      ["Grace Hopper", "They asked for the same discount Initech has."],
+      ["Ada Lovelace", "I'll send Globex the order form today."],
+    ],
+  },
+  {
+    name: "Weekly pipeline review.vtt",
+    turns: [
+      ["Grace Hopper", "Initech signed the expansion on Monday."],
+      ["Alan Turing", "Umbrella Holdings is still waiting on legal."],
+    ],
+  },
+  {
+    name: "Initech kickoff.vtt",
+    turns: [
+      ["Katherine Johnson", "Initech's rollout starts with the finance team."],
+      ["Ada Lovelace", "Their invoices go to the new billing contact."],
+    ],
+  },
+  {
+    name: "Board prep.vtt",
+    turns: [
+      ["Ada Lovelace", "Revenue from Globex and Initech grew this quarter."],
+    ],
+  },
+].map((t, i) => {
+  const id = `1mockVtt${String(i + 1).padStart(4, "0")}aBcDeFgHiJkLmNoPq`;
+  return {
+    ...t,
+    id,
+    link: `https://drive.google.com/file/d/${id}/view?usp=drivesdk`,
+    owner: "ada@example.com",
+    modifiedAt: new Date(
+      Date.parse("2026-11-06T15:00:00.000Z") - i * 49 * 3_600_000,
+    ).toISOString(),
+    driveVersion: String(3 + i),
+  };
+});
+
+// The PDFs in Drive, newest first: pages of text naming Acme's Stripe
+// customers, a scan with none, and one its owner keeps viewers from
+// downloading, which google.go withholds, so it is never a document. The
+// pricing terms are edited before every sync: their modified time is the
+// sync's, and their text says so.
+const googlePdfs = [
+  {
+    name: "Globex order form.pdf",
+    pages: [
+      [
+        "Order form",
+        "Customer: Globex",
+        "Term: three years from 1 January 2027.",
+      ],
+      ["Signed by Ada Lovelace for Acme."],
+    ],
+  },
+  {
+    name: "Pricing terms (edited).pdf",
+    pages: [["Pricing terms", "Initech pays annually in advance."]],
+  },
+  { name: "Signed MSA (scan).pdf", pages: [[]] },
+  {
+    name: "Board pack.pdf",
+    pages: [["Board pack", "Revenue by customer."]],
+    withheld: true,
+  },
+].map((p, i) => {
+  const id = `1mockPdf${String(i + 1).padStart(4, "0")}aBcDeFgHiJkLmNoPq`;
+  return {
+    ...p,
+    id,
+    link: `https://drive.google.com/file/d/${id}/view?usp=drivesdk`,
+    owner: "ada@example.com",
+    modifiedAt: new Date(
+      Date.parse("2026-11-05T12:00:00.000Z") - i * 53 * 3_600_000,
+    ).toISOString(),
+    driveVersion: String(7 + i),
+  };
+});
+
 // ---------------------------------------------------------------- Documents
 
 /**
@@ -1283,14 +1603,17 @@ export type MockStream = {
   table: string;
   title: string;
   description: string;
-  mediaType: "text/markdown" | "text/plain";
+  mediaType: "text/markdown" | "text/plain" | "text/vtt" | "application/pdf";
   // connector.KeepNewest(n): the set never holds more than the newest n by
   // their time, at every sync, and a document offered again with the same
   // text and a newer time moves up in place. Left out, the set keeps
   // foundry.documents.max_per_stream, as a sync of everything trims it.
   keepNewest?: number;
 };
-/** The text of one row of a stream's table, as the source has it now. */
+/**
+ * The body of one row of a stream's table, as the source has it now: text,
+ * or a PDF stream's file (connector.Document.Text).
+ */
 export type MockSourceDocument = {
   externalId: string;
   version: string;
@@ -1298,7 +1621,7 @@ export type MockSourceDocument = {
   at: string;
   title: string;
   url: string;
-  text: string;
+  text: string | Buffer;
 };
 
 const granolaStreams: MockStream[] = [
@@ -1386,6 +1709,26 @@ const googleStream: MockStream = {
     "images are left out, keeping their alt text, and a Doc whose export is over Drive's 10 MB limit is its plain text.",
   mediaType: "text/markdown",
 };
+const googleTranscriptStream: MockStream = {
+  name: "transcripts",
+  table: "files",
+  title: "Transcripts",
+  description:
+    "Each WebVTT transcript (.vtt file) of a meeting or call that the connection's user can open and download in " +
+    "Drive, as its recording exported it: a note of its file name, owner, last modified time and file id, then its cues, " +
+    "which are read as one line per turn with its start, its speaker when the file names them, and the words said.",
+  mediaType: "text/vtt",
+};
+const googlePdfStream: MockStream = {
+  name: "pdfs",
+  table: "files",
+  title: "PDFs",
+  description:
+    "Each PDF of at most 3 MiB that the connection's user can open and download in Drive, as the file itself: " +
+    "its text is read once, page by page, as an uploaded PDF's is (up to 150 pages). A scan with no text layer, or an " +
+    "encrypted or damaged PDF, is kept but has no text to read.",
+  mediaType: "application/pdf",
+};
 
 const clock = (at: number) => new Date(at).toISOString().slice(11, 16);
 /** The first `digits` hex digits of `text`'s SHA-256. */
@@ -1402,59 +1745,666 @@ const sha = (text: string, digits: number) =>
  * thread's latest reply when later.
  */
 function slackDays(src: Source, syncedAt: string) {
-  if (!("slack" in src.settings) || src.secret.includes("lonely")) return [];
+  if (!("slack" in src.settings)) return [];
   const days = src.settings.slack.historyDays || 90,
+    channels = slackChannelsIn(src),
     today = Date.parse(syncedAt.slice(0, 10));
+  // Through Helix's Slack app, the messages Slack sent today
+  // (POST /__mock/slack/feed): a day of their own per channel.
+  const fed = src.settings.slack.helixApp
+    ? slackChannels.flatMap((channel) => {
+        const messages = (slackFeed.get(src.workspaceId) || [])
+          .filter(
+            (m) =>
+              m.channel === channel.id &&
+              m.at >= today &&
+              m.at <= Date.parse(syncedAt),
+          )
+          .map((m) => ({ ...m, replies: [] }));
+        return messages.length
+          ? [
+              {
+                channel,
+                day: syncedAt.slice(0, 10),
+                messages,
+                active: Math.max(...messages.map((m) => m.at)),
+              },
+            ]
+          : [];
+      })
+    : [];
   return Array.from({ length: days }, (_, i) => today - (i + 1) * 86_400_000)
     .flatMap((midnight) => {
       const n = midnight / 86_400_000;
-      return slackChannels
-        .filter((c) => c.lines.length)
-        .flatMap((c, j) => {
-          if ((n + j) % 3 === 0) return [];
-          const minute = ((n * 7 + j * 11) % 40) + 5,
-            at = (h: number, m: number) => midnight + (h * 60 + m) * 60_000,
-            who = (k: number) =>
-              PEOPLE_AT_WORK[(n + j + k) % PEOPLE_AT_WORK.length]!;
-          const first = {
-            at: at(9, minute),
-            who: who(0),
-            text: c.lines[n % c.lines.length]!,
-            replies: [
-              {
-                at: at((n + j) % 2 ? 16 : 9, minute + 12),
-                who: who(1),
-                text: SLACK_REPLIES[(n + j) % SLACK_REPLIES.length]!,
-              },
-            ],
-          };
-          const second = {
-            at: at(14, ((n * 5 + j * 13) % 50) + 5),
-            who: who(2),
-            text: c.lines[(n + 3) % c.lines.length]!,
-            replies: [],
-          };
-          const messages = [first, second];
-          return [
+      return channels.flatMap((c, j) => {
+        if ((n + j) % 3 === 0) return [];
+        const minute = ((n * 7 + j * 11) % 40) + 5,
+          at = (h: number, m: number) => midnight + (h * 60 + m) * 60_000,
+          who = (k: number) =>
+            PEOPLE_AT_WORK[(n + j + k) % PEOPLE_AT_WORK.length]!;
+        const first = {
+          at: at(9, minute),
+          who: who(0),
+          text: c.lines[n % c.lines.length]!,
+          replies: [
             {
-              channel: c,
-              day: new Date(midnight).toISOString().slice(0, 10),
-              messages,
-              active: Math.max(
-                ...messages.flatMap((m) => [
-                  m.at,
-                  ...m.replies.map((r) => r.at),
-                ]),
-              ),
+              at: at((n + j) % 2 ? 16 : 9, minute + 12),
+              who: who(1),
+              text: SLACK_REPLIES[(n + j) % SLACK_REPLIES.length]!,
             },
-          ];
-        });
+          ],
+        };
+        const second = {
+          at: at(14, ((n * 5 + j * 13) % 50) + 5),
+          who: who(2),
+          text: c.lines[(n + 3) % c.lines.length]!,
+          replies: [],
+        };
+        const messages = [first, second];
+        return [
+          {
+            channel: c,
+            day: new Date(midnight).toISOString().slice(0, 10),
+            messages,
+            active: Math.max(
+              ...messages.flatMap((m) => [m.at, ...m.replies.map((r) => r.at)]),
+            ),
+          },
+        ];
+      });
     })
+    .concat(fed)
     .sort(
       (a, b) =>
         b.active - a.active ||
         `${a.channel.id}:${a.day}`.localeCompare(`${b.channel.id}:${b.day}`),
     );
+}
+
+/**
+ * The rows a Slack sync at `syncedAt` writes of each of its tables, as
+ * slack.go writes them (keyed as `slackObjects` says): the people, the
+ * channels, the members of each channel the app is in, each day a channel
+ * has messages on, and each message history lists, keyed "<channel>:<ts>"
+ * (a day "<channel>:<day>"), its author the user of that name.
+ */
+export function slackTableRows(
+  src: Source,
+  syncedAt: string,
+): Record<string, Record<string, unknown>[]> {
+  const userOf = (name: string) => slackUsers.find((u) => u.name === name)?.id;
+  const days = slackDays(src, syncedAt);
+  return {
+    users: slackUsers.map((u) => ({
+      user_id: u.id,
+      team_id: SLACK_TEAM,
+      name: u.name.split(" ")[0]!.toLowerCase(),
+      real_name: u.name,
+      email: u.email ?? null,
+      is_bot: u.id === SLACK_BOT_ID,
+      is_restricted: !!u.guest,
+    })),
+    channels: slackChannels.map((c) => ({
+      channel_id: c.id,
+      name: c.name,
+      is_private: !!c.private,
+      is_member: c.members.includes(SLACK_BOT_ID),
+    })),
+    channel_members: slackChannelsIn(src).flatMap((c) =>
+      c.members.map((user_id) => ({ channel_id: c.id, user_id })),
+    ),
+    channel_days: days.map((d) => ({
+      channel_day_id: `${d.channel.id}:${d.day}`,
+      channel_id: d.channel.id,
+      day: d.day,
+      message_count: d.messages.length,
+    })),
+    messages: days.flatMap((d) =>
+      d.messages.map((m) => {
+        const ts = (m.at / 1000).toFixed(6);
+        return {
+          message_id: `${d.channel.id}:${ts}`,
+          channel_id: d.channel.id,
+          day: d.day,
+          channel_day_id: `${d.channel.id}:${d.day}`,
+          ts,
+          user_id: userOf(m.who) ?? null,
+          text: m.text,
+          sent_at: new Date(m.at).toISOString(),
+        };
+      }),
+    ),
+  };
+}
+
+// Messages Slack sent Helix's Slack app, by Foundry workspace
+// (POST /__mock/slack/feed): a Slack connection through the app reads
+// them at its next sync, as the feed's change read does.
+const slackFeed = new Map<
+  string,
+  { channel: string; who: string; text: string; at: number }[]
+>();
+
+/**
+ * A message posted in a channel the app is in (by its id or name), which
+ * Slack sends the workspace's app: its id, or null for no such channel.
+ */
+export function addSlackFeedMessage(
+  workspaceId: string,
+  channel: string,
+  text: string,
+): string | null {
+  const found = slackChannels.find(
+    (c) => c.lines.length && (c.id === channel || c.name === channel),
+  );
+  if (!found) return null;
+  slackFeed.set(workspaceId, [
+    ...(slackFeed.get(workspaceId) || []),
+    { channel: found.id, who: PEOPLE_AT_WORK[0]!, text, at: Date.now() },
+  ]);
+  return found.id;
+}
+
+// Attio's REST API (api.attio.com/v2), as attio.go reads it with an access
+// token: the workspace's members, its objects and lists, a table per object
+// of its records and per list of its entries, its notes and its tasks with
+// their assignees and the records they link. An object's table is named by
+// its api_slug in snake_case, a list's by "list_" and its api_slug, keyed by
+// record_id or entry_id, with record_id, created_at and web_url (a list's
+// entry_id, parent_object, parent_record_id and created_at), then a column
+// per attribute but created_at, which those hold (created_by, who made it,
+// is one), holding its active value flattened as attio.go flattens it:
+// a multiselect attribute a JSON array, never null, a currency's code in
+// <slug>_currency, a single record reference's object in <slug>_object, a
+// personal name's parts in <slug>_first_name and <slug>_last_name, an
+// interaction's type in <slug>_type and a location the JSON object of its
+// fields. Each table needs the scopes Attio's endpoints ask for; a token
+// without them can't read it, and the table says which it lacks. A test
+// shows the first rows of each object's and list's table. Each note with a
+// body is a document in Notes, linking its record's page at the path the
+// record's web_url gives its object (person, company, deal). Attio's API
+// reads nothing changed since a time, so every sync reads every table in
+// full.
+type AttioTable = {
+  name: string;
+  key: string[];
+  // As attio.go types them: "" for a column of no one JSON type.
+  columns: [name: string, type: string, nullable?: true][];
+  // The token scopes the table's reads need, as Attio's endpoints list them.
+  scopes: string[];
+  preview: Record<string, unknown>[];
+  rows: number;
+};
+const ATTIO_WORKSPACE = "acme";
+/** A UUID-shaped Attio id, one series per prefix (four hex digits). */
+const attioId = (prefix: string, n: number) =>
+  `${prefix}${String(n).padStart(4, "0")}-5e6f-4a7b-8c9d-0e1f2a3b4c5d`;
+const attioAt = (n: number) =>
+  new Date(Date.parse("2026-03-02T09:00:00.000Z") + n * 86_400_000)
+    .toISOString()
+    .replace(/Z$/, "000000Z");
+const ATTIO_MEMBERS = [
+  ["Ada", "Lovelace", "ada@example.com", "admin"],
+  ["Alan", "Turing", "alan@example.com", "member"],
+  ["Hedy", "Lamarr", "hedy@example.com", "member"],
+  ["Margaret", "Hamilton", "margaret@example.com", "member"],
+] as const;
+const attioMember = (n: number) => attioId("3e3b", n + 1);
+const ATTIO_COMPANIES = [
+  ["Globex", "globex.example.com", "51-250", "London", "GB"],
+  ["Initech", "initech.example.com", "251-1K", "Austin", "US"],
+  ["Umbrella Holdings", "umbrella.example.com", "1K-5K", "Raccoon City", "US"],
+  ["Hooli", "hooli.example.com", "5K-10K", "Palo Alto", "US"],
+  ["Vandelay Industries", "vandelay.example.com", "11-50", "New York", "US"],
+] as const;
+const ATTIO_PEOPLE = [
+  ["Grace", "Hopper", "Head of Operations", 0, "email"],
+  ["Katherine", "Johnson", "VP Engineering", 1, "meeting"],
+  ["Barbara", "Liskov", "CTO", 2, "calendar-event"],
+  ["Frances", "Allen", "Procurement lead", 3, "email"],
+  ["Radia", "Perlman", "Founder", 4, "meeting"],
+] as const;
+const attioCompany = (n: number) => attioId("c0a1", n + 1);
+const attioPerson = (n: number) => attioId("a771", n + 1);
+const attioDeal = (n: number) => attioId("dea1", n + 1);
+const attioRecord = (
+  prefix: string,
+  noun: string,
+  n: number,
+  values: Record<string, unknown>,
+) => {
+  const id = attioId(prefix, n + 1);
+  return {
+    record_id: id,
+    created_at: attioAt(n),
+    web_url: `https://app.attio.com/${ATTIO_WORKSPACE}/${noun}/${id}`,
+    ...values,
+  };
+};
+const attioRecordColumns: AttioTable["columns"] = [
+  ["record_id", "string"],
+  ["created_at", "string", true],
+  ["web_url", "string", true],
+];
+const attioEntryColumns: AttioTable["columns"] = [
+  ["entry_id", "string"],
+  ["parent_object", "string", true],
+  ["parent_record_id", "string", true],
+  ["created_at", "string", true],
+];
+const ATTIO_RECORDS = ["record_permission:read", "object_configuration:read"];
+const ATTIO_TASKS = [
+  "task:read",
+  "object_configuration:read",
+  "record_permission:read",
+  "user_management:read",
+];
+const attioTables: AttioTable[] = [
+  {
+    name: "workspace_members",
+    key: ["workspace_member_id"],
+    columns: [
+      ["workspace_member_id", "string"],
+      ["first_name", "string", true],
+      ["last_name", "string", true],
+      ["email_address", "string", true],
+      ["access_level", "string", true],
+      ["created_at", "string", true],
+    ],
+    scopes: ["user_management:read"],
+    preview: [],
+    rows: ATTIO_MEMBERS.length,
+  },
+  {
+    name: "objects",
+    key: ["object_id"],
+    columns: [
+      ["object_id", "string"],
+      ["api_slug", "string", true],
+      ["singular_noun", "string", true],
+      ["plural_noun", "string", true],
+      ["created_at", "string", true],
+    ],
+    scopes: ["object_configuration:read"],
+    preview: [],
+    rows: 3,
+  },
+  {
+    // The standard People object: Name (personal-name), Email addresses
+    // (email-address, multiselect), Job title (text), Company
+    // (record-reference), Primary location (location) and Last interaction
+    // (interaction).
+    name: "people",
+    key: ["record_id"],
+    columns: [
+      ...attioRecordColumns,
+      ["name", "string", true],
+      ["name_first_name", "string", true],
+      ["name_last_name", "string", true],
+      ["email_addresses", "array"],
+      ["job_title", "string", true],
+      ["company", "string", true],
+      ["company_object", "string", true],
+      ["primary_location", "object", true],
+      ["last_interaction", "string", true],
+      ["last_interaction_type", "string", true],
+      ["created_by", "string", true],
+    ],
+    scopes: ATTIO_RECORDS,
+    preview: ATTIO_PEOPLE.map(([first, last, title, company, met], i) =>
+      attioRecord("a771", "person", i, {
+        name: `${first} ${last}`,
+        name_first_name: first,
+        name_last_name: last,
+        email_addresses: [
+          `${first.toLowerCase()}@${ATTIO_COMPANIES[company][1]}`,
+        ],
+        job_title: title,
+        company: attioCompany(company),
+        company_object: "companies",
+        primary_location: {
+          locality: ATTIO_COMPANIES[company][3],
+          country_code: ATTIO_COMPANIES[company][4],
+        },
+        last_interaction: attioAt(220 - i * 3),
+        last_interaction_type: met,
+        created_by: attioMember(i % ATTIO_MEMBERS.length),
+      }),
+    ),
+    rows: 240,
+  },
+  {
+    // The standard Companies object: Name (text), Domains (domain,
+    // multiselect), Description (text), Categories (select, multiselect),
+    // Employee range (select), Primary location (location) and Team
+    // (record-reference to people, multiselect).
+    name: "companies",
+    key: ["record_id"],
+    columns: [
+      ...attioRecordColumns,
+      ["name", "string", true],
+      ["domains", "array"],
+      ["description", "string", true],
+      ["categories", "array"],
+      ["employee_range", "string", true],
+      ["primary_location", "object", true],
+      ["team", "array"],
+      ["created_by", "string", true],
+    ],
+    scopes: ATTIO_RECORDS,
+    preview: ATTIO_COMPANIES.map(([name, domain, range, city, country], i) =>
+      attioRecord("c0a1", "company", i, {
+        name,
+        domains: [domain],
+        description: i === 4 ? null : `${name} buys from Acme.`,
+        categories: i % 2 ? ["SaaS"] : ["B2B", "Enterprise"],
+        employee_range: range,
+        primary_location: { locality: city, country_code: country },
+        team: i === 4 ? [] : [attioPerson(i)],
+        created_by: attioMember(0),
+      }),
+    ),
+    rows: 85,
+  },
+  {
+    // The standard Deals object: Deal name (text), Deal stage (status),
+    // Deal owner (actor-reference), Deal value (currency), Associated
+    // company (record-reference) and Associated people (record-reference,
+    // multiselect).
+    name: "deals",
+    key: ["record_id"],
+    columns: [
+      ...attioRecordColumns,
+      ["name", "string", true],
+      ["stage", "string", true],
+      ["owner", "string", true],
+      ["value", "number", true],
+      ["value_currency", "string", true],
+      ["associated_company", "string", true],
+      ["associated_company_object", "string", true],
+      ["associated_people", "array"],
+      ["created_by", "string", true],
+    ],
+    scopes: ATTIO_RECORDS,
+    preview: (
+      [
+        ["Globex renewal", "Won", 48000, 0],
+        ["Initech expansion", "In progress", 31200, 1],
+        ["Umbrella pilot", "Lead", null, 2],
+        ["Hooli platform deal", "In progress", 60000, 3],
+        ["Vandelay win-back", "Lost", 0, 4],
+      ] as const
+    ).map(([name, stage, value, company], i) =>
+      attioRecord("dea1", "deal", i, {
+        name,
+        stage,
+        owner: attioMember(i % ATTIO_MEMBERS.length),
+        value,
+        value_currency: value === null ? null : "USD",
+        associated_company: attioCompany(company),
+        associated_company_object: "companies",
+        associated_people: [attioPerson(company)],
+        created_by: attioMember(i % ATTIO_MEMBERS.length),
+      }),
+    ),
+    rows: 64,
+  },
+  {
+    name: "lists",
+    key: ["list_id"],
+    columns: [
+      ["list_id", "string"],
+      ["api_slug", "string", true],
+      ["name", "string", true],
+      ["parent_object", "", true],
+      ["created_at", "string", true],
+    ],
+    scopes: ["list_configuration:read"],
+    preview: [],
+    rows: 1,
+  },
+  {
+    // The "Sales pipeline" list of companies: Stage (status), Owner
+    // (actor-reference), Priority (select), Deal value (currency) and Next
+    // step (text).
+    name: "list_sales_pipeline",
+    key: ["entry_id"],
+    columns: [
+      ...attioEntryColumns,
+      ["stage", "string", true],
+      ["owner", "string", true],
+      ["priority", "string", true],
+      ["deal_value", "number", true],
+      ["deal_value_currency", "string", true],
+      ["next_step", "string", true],
+      ["created_by", "string", true],
+    ],
+    scopes: ["list_entry:read", "list_configuration:read"],
+    preview: (
+      [
+        ["Closed won", "High", 48000, "Send the renewal order form"],
+        ["Negotiation", "High", 31200, "Security review with their CTO"],
+        ["Qualification", "Medium", null, null],
+        ["Proposal", "Medium", 60000, "Pricing call on Thursday"],
+        ["Closed lost", "Low", 0, null],
+      ] as const
+    ).map(([stage, priority, value, next], i) => ({
+      entry_id: attioId("e471", i + 1),
+      parent_object: "companies",
+      parent_record_id: attioCompany(i),
+      created_at: attioAt(40 + i),
+      stage,
+      owner: attioMember((i + 1) % ATTIO_MEMBERS.length),
+      priority,
+      deal_value: value,
+      deal_value_currency: value === null ? null : "USD",
+      next_step: next,
+      created_by: attioMember((i + 1) % ATTIO_MEMBERS.length),
+    })),
+    rows: 48,
+  },
+  {
+    // A note's body is its document, not a column.
+    name: "notes",
+    key: ["note_id"],
+    columns: [
+      ["note_id", "string"],
+      ["parent_object", "string", true],
+      ["parent_record_id", "string", true],
+      ["title", "string", true],
+      ["meeting_id", "string", true],
+      ["created_by_type", "string", true],
+      ["created_by_id", "string", true],
+      ["created_at", "string"],
+    ],
+    scopes: [
+      "note:read",
+      "object_configuration:read",
+      "record_permission:read",
+    ],
+    preview: [],
+    rows: 24,
+  },
+  {
+    name: "tasks",
+    key: ["task_id"],
+    columns: [
+      ["task_id", "string"],
+      ["content", "string", true],
+      ["deadline_at", "string", true],
+      ["is_completed", "boolean"],
+      ["completed_at", "string", true],
+      ["created_by_type", "string", true],
+      ["created_by_id", "string", true],
+      ["created_at", "string", true],
+    ],
+    scopes: ATTIO_TASKS,
+    preview: [],
+    rows: 37,
+  },
+  {
+    // One row per person or team a task is assigned to.
+    name: "task_assignees",
+    key: ["task_id", "assignee_type", "assignee_id"],
+    columns: [
+      ["task_id", "string"],
+      ["assignee_type", "string"],
+      ["assignee_id", "string"],
+    ],
+    scopes: ATTIO_TASKS,
+    preview: [],
+    rows: 41,
+  },
+  {
+    // One row per record a task links, its object by api_slug.
+    name: "task_records",
+    key: ["task_id", "target_object", "target_record_id"],
+    columns: [
+      ["task_id", "string"],
+      ["target_object", "string"],
+      ["target_record_id", "string"],
+    ],
+    scopes: ATTIO_TASKS,
+    preview: [],
+    rows: 52,
+  },
+];
+// A task's assignees and linked records hang off it; record references are
+// polymorphic (any object), so nothing else links.
+const attioForeignKeys: Record<string, ConnectorForeignKey[]> = {
+  task_assignees: [fk("task_id", "tasks")],
+  task_records: [fk("task_id", "tasks")],
+};
+/**
+ * The scopes a mock Attio token holds: every read scope, but one containing
+ * "noscope" lacks note:read and task:read.
+ */
+const attioScopes = (secret: string) =>
+  new Set(
+    [
+      "user_management:read",
+      "object_configuration:read",
+      "record_permission:read",
+      "list_configuration:read",
+      "list_entry:read",
+      "note:read",
+      "task:read",
+    ].filter(
+      (s) =>
+        !secret.includes("noscope") || (s !== "note:read" && s !== "task:read"),
+    ),
+  );
+
+const attioNotesStream: MockStream = {
+  name: "notes",
+  table: "notes",
+  title: "Notes",
+  description:
+    "Notes written in Attio on its records, one document each: the note's title as a heading, then its " +
+    "Markdown body. The notes table names the record each is on (parent_object, parent_record_id), its meeting " +
+    "and who wrote it.",
+  mediaType: "text/markdown",
+};
+const ATTIO_NOTES = [
+  [
+    "Discovery call",
+    "## Context\n\n- {who} runs operations and owns the budget.\n- They track renewals in spreadsheets today.\n\n## Next steps\n\n1. Send the **security overview**.\n2. Book a demo with the wider team.",
+  ],
+  [
+    "Pricing follow-up",
+    "{who} asked for annual pricing with a *volume discount*. We offered 12% off for a two-year term.",
+  ],
+  [
+    "Renewal check-in",
+    "## Summary\n\n- Renewal is on track for next quarter.\n- {who} wants SSO before signing.\n\nSee [the renewal terms](https://example.com/terms).",
+  ],
+  [
+    "Security review",
+    "- SOC 2 report sent to {who}.\n- ~~Pen test summary~~ replaced by the 2026 report.\n- Open question: data residency in the EU.",
+  ],
+  ["", "Quick note: {who} is out until Monday; follow up then."],
+  [
+    "QBR prep",
+    "### Agenda\n\n- Usage this quarter\n- ==Expansion== into the support team\n- Roadmap preview",
+  ],
+] as const;
+const ATTIO_PARENTS = ["people", "companies", "deals"] as const;
+/** Each object's segment of its records' web_url paths. */
+const ATTIO_PATHS = { people: "person", companies: "company", deals: "deal" };
+// The workspace's notes, newest first: one on each object in turn, the
+// fifth of each six without a title, and the last with no body, which is
+// no document.
+const attioNotes = Array.from({ length: 24 }, (_, i) => {
+  const [title, body] = ATTIO_NOTES[i % ATTIO_NOTES.length]!,
+    parent = ATTIO_PARENTS[i % ATTIO_PARENTS.length]!,
+    n = i % 5,
+    who = `${ATTIO_PEOPLE[n][0]} ${ATTIO_PEOPLE[n][1]}`;
+  return {
+    id: attioId("a0be", i + 1),
+    title,
+    parentObject: parent,
+    parentRecordId:
+      parent === "people"
+        ? attioPerson(n)
+        : parent === "companies"
+          ? attioCompany(n)
+          : attioDeal(n),
+    createdAt: new Date(
+      Date.parse("2026-10-21T09:30:00.000Z") - i * 31 * 3_600_000,
+    ).toISOString(),
+    markdown: i === 23 ? "" : body.replaceAll("{who}", who),
+  };
+});
+
+/**
+ * A source's permissions at one read (connector.Audiences): its people by
+ * email, trimmed and lowercased, with its guests, and each item by key with
+ * the emails it is shared with, or `everyone` (any reader but a guest).
+ */
+export type MockAudiences = {
+  people: { email: string; guest: boolean }[];
+  items: { key: string; members: string[] | "everyone" }[];
+};
+
+/**
+ * Who a Slack connection's channels are shared with, as slack.go's
+ * Audiences reads them, or why it can't: the people of users.list with an
+ * email (the bot left out), each public channel shared with everyone, and
+ * each private one the app is in with its members that have an email. A
+ * token containing "noemail" lacks users:read.email, so no one can be
+ * matched and the read is refused with the scope to add.
+ */
+export function slackAudiences(src: Source): MockAudiences | string {
+  if (src.secret.includes("noemail"))
+    return "add the users:read.email scope to the app and reinstall it, so Foundry can follow who each channel is shared with";
+  const emails = new Map(
+    slackUsers.flatMap((u) =>
+      u.email ? [[u.id, u.email.trim().toLowerCase()] as const] : [],
+    ),
+  );
+  const inChannel = new Set(slackChannelsIn(src).map((c) => c.id));
+  return {
+    people: slackUsers
+      .flatMap((u) =>
+        u.email ? [{ email: emails.get(u.id)!, guest: !!u.guest }] : [],
+      )
+      .sort((a, b) => a.email.localeCompare(b.email)),
+    items: slackChannels.flatMap((c): MockAudiences["items"] =>
+      !c.private
+        ? [{ key: c.id, members: "everyone" }]
+        : inChannel.has(c.id)
+          ? [
+              {
+                key: c.id,
+                members: c.members.flatMap((id) => {
+                  const email = emails.get(id);
+                  return email ? [email] : [];
+                }),
+              },
+            ]
+          : [],
+    ),
+  };
 }
 
 /**
@@ -1465,8 +2415,10 @@ function slackDays(src: Source, syncedAt: string) {
  * source, as the kinds write it: a Granola note's "1|" and updated_at (an
  * edited one's is the sync's time), a channel day's "2|" and hashes of its
  * messages and of the names they show, a Notion page's "2|", last edit and
- * week of its weekly re-read, and a Doc's "1|", modified time, Drive's
- * version and a hash of its name, owner and link.
+ * week of its weekly re-read, an Attio note's "1|" and 32 hex digits of
+ * a hash of its title and body, and a Drive file's (a Doc, a transcript or a
+ * PDF) "1|", modified time, Drive's version and a hash of its name, owner
+ * and link. A PDF's body is the file itself.
  */
 export function documentStreams(
   src: Source,
@@ -1594,7 +2546,87 @@ export function documentStreams(
           ].join("\n"),
         })),
       },
+      {
+        stream: googleTranscriptStream,
+        documents: googleTranscripts.map((t) => ({
+          externalId: t.id,
+          // As a Doc's: "1|", the file's modified time, Drive's version and
+          // a hash of its name, owner and link.
+          version: `1|${t.modifiedAt}|${t.driveVersion}|${sha(`${t.name}\0${t.owner}\0${t.link}`, 16)}`,
+          at: t.modifiedAt,
+          title: t.name,
+          url: t.link,
+          // The file as Drive holds it, with google.go's note
+          // (transcript.WithNote) after its header.
+          text: [
+            "WEBVTT",
+            "",
+            "NOTE",
+            t.name,
+            `Owner: ${t.owner}`,
+            `Last modified: ${t.modifiedAt.slice(0, 16).replace("T", " ")} UTC`,
+            `File id: ${t.id}`,
+            "",
+            ...t.turns.flatMap(([speaker, words], j) => [
+              `${j + 1}`,
+              `00:00:${String(j * 7 + 2).padStart(2, "0")}.000 --> 00:00:${String(j * 7 + 8).padStart(2, "0")}.000`,
+              `<v ${speaker}>${words}</v>`,
+              "",
+            ]),
+          ].join("\n"),
+        })),
+      },
+      {
+        stream: googlePdfStream,
+        documents: googlePdfs
+          .filter((p) => !p.withheld)
+          .map((p) => {
+            const edited = p.name.includes("edited"),
+              at = edited ? syncedAt : p.modifiedAt;
+            return {
+              externalId: p.id,
+              // As a Doc's: "1|", the file's modified time, Drive's version
+              // and a hash of its name, owner and link.
+              version: `1|${at}|${p.driveVersion}|${sha(`${p.name}\0${p.owner}\0${p.link}`, 16)}`,
+              at,
+              title: p.name,
+              url: p.link,
+              // The file as Drive holds it.
+              text: textPdf(
+                edited
+                  ? p.pages.map((page) => [...page, `Edited at ${at}.`])
+                  : p.pages,
+              ),
+            };
+          }),
+      },
     ];
+  if ("attio" in s) {
+    const held = attioScopes(src.secret);
+    return [
+      {
+        stream: attioNotesStream,
+        documents: attioTables
+          .find((t) => t.name === attioNotesStream.table)!
+          .scopes.every((scope) => held.has(scope))
+          ? attioNotes
+              .filter((n) => n.markdown)
+              .map((n) => ({
+                externalId: n.id,
+                // attio.go's version: "1|" and 32 hex digits of the SHA-256
+                // of the title and body, which Attio dates no edit of.
+                version: `1|${sha(`${n.title}\0${n.markdown}`, 32)}`,
+                at: n.createdAt,
+                title: n.title || "Untitled note",
+                // attio.go's link: the path the object's records' web_url
+                // give it, then the record's id.
+                url: `https://app.attio.com/${ATTIO_WORKSPACE}/${ATTIO_PATHS[n.parentObject]}/${n.parentRecordId}`,
+                text: `# ${n.title || "Untitled note"}\n\n${n.markdown}`,
+              }))
+          : null,
+      },
+    ];
+  }
   if (!("granola" in s)) return [];
   const transcripts = !!s.granola.transcripts;
   return granolaStreams.map((stream) => ({
@@ -1904,9 +2936,14 @@ const S3_REGION = "eu-west-2";
 // foundry.sync.max_connector_bytes: 20 GiB.
 const S3_MAX_BYTES = 20 * 2 ** 30;
 
-const knobs = config as typeof config & { s3RoleAccess?: boolean };
+const knobs = config as typeof config & {
+  s3RoleAccess?: boolean;
+  githubInstalled?: boolean;
+};
 onReset(() => {
   delete knobs.s3RoleAccess;
+  delete knobs.githubInstalled;
+  slackFeed.clear();
 });
 
 /** What a customer's role must trust; undefined where role access is off. */
@@ -2310,6 +3347,13 @@ export function keyHint(key: string, prefixParts: number) {
   return prefix + "…" + key.slice(-4);
 }
 
+/** A signed-in source of `kind`: its settings, and no stored credential. */
+const signedIn = (
+  kind: ConnectorKindName,
+  settings: ConnectorConfig,
+  workspaceId: string,
+): Source => ({ kind, settings, secret: "", workspaceId, signIn: true });
+
 /**
  * Splits a request's config into kind, settings and credential, then checks
  * the settings as the kind's Prepare does. API keys and S3 secrets are
@@ -2318,6 +3362,10 @@ export function keyHint(key: string, prefixParts: number) {
 export function prepare(
   config: unknown,
   workspaceId: string,
+  // As a signed-in connector: a kind that signs in, without its credential
+  // (the broker's token stands for it), and only with the settings a
+  // sign-in has (no Google subject; PostHog US Cloud only).
+  signIn = false,
 ): Source | SourceError {
   const c = (config || {}) as Partial<Record<ConnectorKindName, any>>;
   const set = kinds.map((k) => k.name).filter((k) => c[k] !== undefined);
@@ -2326,6 +3374,7 @@ export function prepare(
     raw = c[kind] || {};
   switch (kind) {
     case "stripe": {
+      if (signIn) return signedIn(kind, { stripe: {} }, workspaceId);
       const key = String(raw.apiKey || "").trim();
       if (!/^(sk|rk)_(test|live)_[A-Za-z0-9]+$/.test(key))
         return invalid(
@@ -2340,11 +3389,16 @@ export function prepare(
       return { kind, settings: { workos: {} }, secret: key, workspaceId };
     }
     case "posthog": {
-      const key = String(raw.apiKey || "").trim(),
+      const key = signIn ? "" : String(raw.apiKey || "").trim(),
         p = raw as PostHogConnectorConfig;
-      if (!/^phx_[A-Za-z0-9_]+$/.test(key))
+      if (!signIn && !/^phx_[A-Za-z0-9_]+$/.test(key))
         return invalid("enter a PostHog personal API key (phx_…)");
       const region = p.region || "us";
+      // Pipes' PostHog has no region: signing in reaches US Cloud only.
+      if (signIn && region !== "us")
+        return invalid(
+          "PostHog signs in to US Cloud only; EU Cloud and self-hosted PostHog connect with a personal API key",
+        );
       let host = "";
       if (region === "custom") {
         let url: URL | undefined;
@@ -2382,12 +3436,14 @@ export function prepare(
         },
         secret: key,
         workspaceId,
+        ...(signIn ? { signIn } : {}),
       };
     }
     case "github": {
-      const token = String(raw.token || "").trim(),
+      const token = signIn ? "" : String(raw.token || "").trim(),
         g = raw as GitHubConnectorConfig;
       if (
+        !signIn &&
         !/^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$/.test(
           token,
         )
@@ -2414,15 +3470,18 @@ export function prepare(
         },
         secret: token,
         workspaceId,
+        ...(signIn ? { signIn } : {}),
       };
     }
     case "linear": {
+      if (signIn) return signedIn(kind, { linear: {} }, workspaceId);
       const key = String(raw.apiKey || "").trim();
       if (!/^lin_api_[A-Za-z0-9]+$/.test(key))
         return invalid("enter a Linear personal API key (lin_api_…)");
       return { kind, settings: { linear: {} }, secret: key, workspaceId };
     }
     case "calcom": {
+      if (signIn) return signedIn(kind, { calcom: {} }, workspaceId);
       const key = String(raw.apiKey || "").trim();
       if (!/^cal_[A-Za-z0-9_]+$/.test(key))
         return invalid("enter a Cal.com API key (cal_live_… or cal_…)");
@@ -2440,26 +3499,91 @@ export function prepare(
       };
     }
     case "slack": {
-      const token = String(raw.botToken || "").trim();
-      if (!/^xoxb-[A-Za-z0-9-]+$/.test(token))
+      // Through Helix's Slack app (helixApp), the workspace's install reads
+      // it: no token, and at most 90 days. ./data.ts binds it.
+      const app = !!raw.helixApp && typeof raw.helixApp === "object";
+      const token = signIn || app ? "" : String(raw.botToken || "").trim();
+      if (!signIn && !app && !/^xoxb-[A-Za-z0-9-]+$/.test(token))
         return invalid("enter a Slack bot token (xoxb-…)");
+      const historyDays = raw.historyDays || 90;
+      if (historyDays < 1 || historyDays > (app ? 90 : 365))
+        return invalid(
+          app
+            ? "keep 1 to 90 days of history through Helix Foundry's Slack app"
+            : "keep 1 to 365 days of history",
+        );
+      return {
+        kind,
+        settings: {
+          slack: {
+            historyDays,
+            ...(app && {
+              helixApp: {
+                noticeVersion: Number(raw.helixApp.noticeVersion) || 0,
+              },
+            }),
+          },
+        },
+        secret: token,
+        workspaceId,
+        ...(signIn ? { signIn } : {}),
+      };
+    }
+    case "databuddy": {
+      const key = String(raw.apiKey || "").trim();
+      if (!/^dbdy_[A-Za-z0-9_-]+$/.test(key))
+        return invalid("enter a Databuddy API key (dbdy_…)");
       const historyDays = raw.historyDays || 90;
       if (historyDays < 1 || historyDays > 365)
         return invalid("keep 1 to 365 days of history");
+      const websiteIds: string[] = [];
+      for (const id of ((raw.websiteIds || []) as string[]).map((id) =>
+        String(id).trim(),
+      )) {
+        if (!id) return invalid("a website id is empty");
+        if (!websiteIds.includes(id)) websiteIds.push(id);
+      }
       return {
         kind,
-        settings: { slack: { historyDays } },
-        secret: token,
+        settings: {
+          databuddy: {
+            ...(websiteIds.length ? { websiteIds } : {}),
+            historyDays,
+          },
+        },
+        secret: key,
         workspaceId,
       };
     }
+    case "attio": {
+      if (signIn) return signedIn(kind, { attio: {} }, workspaceId);
+      // attio.go's check: Attio's tokens are 64 characters (bytes, as Go
+      // counts them), with no space or control character.
+      const token = String(raw.apiKey || "").trim();
+      if (Buffer.byteLength(token) !== 64 || /[\s\p{Cc}]/u.test(token))
+        return invalid("enter an Attio access token (64 characters)");
+      return { kind, settings: { attio: {} }, secret: token, workspaceId };
+    }
     case "notion": {
+      if (signIn) return signedIn(kind, { notion: {} }, workspaceId);
       const token = String(raw.token || "").trim();
       if (!/^(ntn|secret)_[A-Za-z0-9]+$/.test(token))
         return invalid("enter a Notion integration secret (ntn_…)");
       return { kind, settings: { notion: {} }, secret: token, workspaceId };
     }
     case "google": {
+      // Signed in, it reads as the person who signed in: no service account,
+      // and a subject is refused (a blank one is none).
+      if (signIn) {
+        if (String(raw.subject || "").trim())
+          return invalid(
+            "a signed-in Google Workspace connector reads as the user who signed in, and acts as no other",
+          );
+        const eventDays = raw.eventDays || 90;
+        if (eventDays < 1 || eventDays > 365)
+          return invalid("keep 1 to 365 days of past events");
+        return signedIn(kind, { google: { eventDays } }, workspaceId);
+      }
       const key = String(raw.serviceAccountKey || "").trim();
       if (!serviceAccount(key))
         return invalid("paste the service account's JSON key");
@@ -2566,6 +3690,8 @@ export function discover(
           notion: "Notion rejected this secret; check it and enter it again",
           google:
             "Google rejected this service account key; check it and paste it again",
+          databuddy: "Databuddy rejected this key; check it and enter it again",
+          attio: "Attio rejected this token; check it and enter it again",
         } as Partial<Record<ConnectorKindName, string>>
       )[src.kind]!,
     );
@@ -2585,6 +3711,22 @@ export function discover(
     };
   if ("github" in s) {
     const missing = (s.github.repos || []).find((r) => /\/missing$/i.test(r));
+    // Signed in, it reads where Helix Foundry is installed: a repository it
+    // can't see is the app's install to make, not a credential to change.
+    // The backend's words (connector/github.go), which the site's install
+    // step knows by their opening.
+    if (missing && src.signIn)
+      return refused(
+        `Helix Foundry can't see the GitHub repository ${missing}: install Helix Foundry's GitHub App on ${missing.split("/")[0]} (${GITHUB_APP_INSTALL_URL}), then Sync now`,
+      );
+    if (
+      src.signIn &&
+      !s.github.repos?.length &&
+      knobs.githubInstalled === false
+    )
+      return invalid(
+        `Helix Foundry can't see any repository this GitHub sign-in reads: install Helix Foundry's GitHub App on an account or organization (${GITHUB_APP_INSTALL_URL}), then Sync now`,
+      );
     if (missing)
       return invalid(
         `GitHub has no repository ${missing} that this token can read`,
@@ -2710,6 +3852,66 @@ export function discover(
       settings: s,
     };
   }
+  if ("attio" in s) {
+    // attio.go reads the token's scopes from /v2/self: a table whose
+    // endpoints need a scope the token lacks is unavailable, naming them.
+    const held = attioScopes(src.secret),
+      lacks = (t: AttioTable) => t.scopes.filter((scope) => !held.has(scope)),
+      readable = attioTables.filter((t) => !lacks(t).length),
+      names = new Set(readable.map((t) => t.name));
+    const tables = readable.map(
+      (t): ConnectorTable => ({
+        name: t.name,
+        // A column of no one type (a list's parent_object) has none.
+        columns: t.columns.map(([name, type, nullable]) => ({
+          name,
+          ...(type ? { type } : {}),
+          ...(nullable ? { nullable } : {}),
+        })),
+        primaryKey: t.key,
+        foreignKeys: (attioForeignKeys[t.name] || []).filter((f) =>
+          names.has(f.referencedTable),
+        ),
+        ...(t.preview.length
+          ? { preview: t.preview.map((row) => JSON.stringify(row)) }
+          : {}),
+      }),
+    );
+    const unavailable = attioTables
+      .filter((t) => lacks(t).length)
+      .map((t) => {
+        const missing = lacks(t);
+        return `${t.name}: the token lacks the ${
+          missing.length === 1
+            ? `${missing[0]} scope`
+            : `${missing.slice(0, -1).join(", ")} and ${missing.at(-1)} scopes`
+        }`;
+      });
+    return {
+      discovery: unavailable.length ? { tables, unavailable } : { tables },
+      settings: s,
+    };
+  }
+  if ("databuddy" in s) {
+    const lost = (s.databuddy.websiteIds || []).find(
+      (id) => !databuddySites.includes(id),
+    );
+    if (lost)
+      return refused(
+        `this Databuddy key cannot read the website ${lost}; choose another or give the key access to it`,
+      );
+    const noPermission = (name: string) =>
+      src.secret.includes("nocustom") && databuddyPermitted.has(name);
+    return {
+      discovery: apiDiscovery(
+        databuddyObjects,
+        databuddyForeignKeys,
+        (name) => !noPermission(name),
+        () => "Website permission required",
+      ),
+      settings: s,
+    };
+  }
   const p = (s as { posthog: PostHogConnectorConfig }).posthog;
   let projectId = p.projectId;
   if (!projectId) {
@@ -2734,6 +3936,8 @@ export function hint(src: Source) {
     return src.secret.length < 12 ? "…" : "xoxb…" + src.secret.slice(-4);
   if (src.kind === "s3")
     return src.secret ? "secret …" + src.secret.slice(-4) : "IAM role";
+  // An Attio token has no prefix: only its last four characters.
+  if (src.kind === "attio") return keyHint(src.secret, 0);
   return src.kind === "postgres" || src.kind === "mysql"
     ? "password set"
     : keyHint(
@@ -2741,6 +3945,7 @@ export function hint(src: Source) {
         src.kind === "posthog" ||
           src.kind === "granola" ||
           src.kind === "notion" ||
+          src.kind === "databuddy" ||
           (src.kind === "github" && !src.secret.startsWith("github_pat_"))
           ? 1
           : 2,
@@ -2780,16 +3985,19 @@ export function syncTables(src: Source): SyncedSnapshot[] | string {
           slack: slackObjects,
           notion: notionTables.map((t) => object(t.name, [], [], t.rows)),
           google: googleObjects,
+          databuddy: databuddyObjects,
+          attio: attioTables.map((t) => object(t.name, [], [], t.rows)),
         } as Partial<Record<ConnectorKindName, ApiObject[]>>
       )[src.kind]!;
-  // Slack's history is what its days hold: two messages each, as history
-  // lists them (a thread's reply is no row), and none (nor members) where
+  // Slack's history is what its days hold: two messages each (a fed day
+  // its own), as history lists them (a thread's reply is no row), and none
+  // (nor members) where
   // the app is in no channel.
   const days = "slack" in s ? slackDays(src, new Date().toISOString()) : [],
     counted: Record<string, number> =
       "slack" in s
         ? {
-            messages: days.length * 2,
+            messages: days.reduce((n, d) => n + d.messages.length, 0),
             channel_days: days.length,
             ...(src.secret.includes("lonely") ? { channel_members: 0 } : {}),
           }

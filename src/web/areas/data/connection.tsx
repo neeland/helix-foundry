@@ -1,19 +1,27 @@
 import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Cable,
   Folder,
+  KeyRound,
   MoreHorizontal,
   Pencil,
   RefreshCw,
   Table2,
   Trash2,
 } from "lucide-react";
+import { LOCAL } from "../../../shared/deployment";
 import type { Connector, ConnectorSync } from "../../../shared/wfe";
 import { ApiError } from "../../api";
 import { paths } from "../../paths";
-import { Loading, RefreshFailed, useAction, useWorkspace } from "../../ui";
+import {
+  Loading,
+  RefreshFailed,
+  canManage,
+  useAction,
+  useWorkspace,
+} from "../../ui";
 import {
   Button,
   ButtonLink,
@@ -45,6 +53,13 @@ import { ProGate } from "../workspace/pro-gate";
 import { Modal } from "./connect-data";
 import { ConnectionForm } from "./connection-form";
 import { EventSourcePage } from "./event-source-page";
+import { GitHubInstallStep } from "./github-install-step";
+import {
+  inWorkspace,
+  installStorage,
+  needsGitHubInstall,
+  rememberInstall,
+} from "./github-install";
 import {
   connectorKindsQuery,
   connectorQuery,
@@ -54,15 +69,24 @@ import {
   syncConnector,
 } from "./data-api";
 import {
-  canManage,
+  connectorBadge,
   isEventSource,
   isKnownKind,
   isLiveSync,
   keyLabel,
   lastSyncedAt,
+  readsThroughApp,
   sourceSummary,
   syncBadge,
 } from "./model";
+import { SlackNotices, SlackStatusLine } from "./slack-status";
+import { useAccessCheck } from "../workspace/access-guard";
+import {
+  AccountNotices,
+  useSignInStart,
+  type SignedInArrival,
+} from "./sign-in";
+import { accountLine, needsSignIn } from "./sign-ins";
 
 const crumbs = [{ label: "Connectors", to: paths.data() }];
 // The kit's grid widens every column to its widest one, so the sync history
@@ -82,13 +106,49 @@ function duration(s: ConnectorSync) {
       : `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
 }
 
-// What a connector's settings say, never its credential.
-function details(c: Connector): KeyValueItem[] {
+// What a connector's settings say, never its credential: one connected by
+// signing in says whose access it reads with instead, and for GitHub where
+// Helix Foundry reads (`installUrl`, the app's install page). `onInstall`
+// (owners and admins) installs it in this tab, coming back here to sync;
+// anyone else's link opens GitHub beside the page.
+function details(
+  c: Connector,
+  installUrl?: string,
+  onInstall?: () => void,
+): KeyValueItem[] {
   const config = c.config,
     items: KeyValueItem[] = [
       { label: "Connector", value: connectorLabel(c.kind) },
-      { label: "Credential", value: c.secretHint, mono: true },
+      c.account
+        ? { label: "Access", value: accountLine(c) }
+        : readsThroughApp(c)
+          ? {
+              label: "Access",
+              value: `Helix Foundry’s Slack app in ${c.slackStatus!.teamName || "Slack"}`,
+            }
+          : { label: "Credential", value: c.secretHint, mono: true },
     ];
+  if (c.account && c.kind === "github")
+    items.push({
+      label: "GitHub App",
+      value: installUrl ? (
+        <>
+          Reads where Helix Foundry is installed, and only the repositories
+          chosen there.{" "}
+          {onInstall ? (
+            <a href={installUrl} onClick={onInstall}>
+              Install it or change its repositories
+            </a>
+          ) : (
+            <a href={installUrl} target="_blank" rel="noopener noreferrer">
+              Install it on an organization
+            </a>
+          )}
+        </>
+      ) : (
+        "Reads where Helix Foundry is installed"
+      ),
+    });
   if (config && "posthog" in config) {
     const p = config.posthog;
     items.push(
@@ -111,13 +171,41 @@ function details(c: Connector): KeyValueItem[] {
       value: config.granola.transcripts ? "Notes and transcripts" : "Notes",
     });
   if (config && "slack" in config)
-    items.push({
-      label: "Message history",
-      value: plural(config.slack.historyDays || 90, "day"),
-    });
+    items.push(
+      {
+        label: "Message history",
+        value: plural(config.slack.historyDays || 90, "day"),
+      },
+      // Hosted, a grant of it gives someone restricted only the channels
+      // they're in (Settings › Access › Source permissions).
+      ...(LOCAL
+        ? []
+        : [
+            {
+              label: "Permissions",
+              value: "Follows channel membership in Slack",
+            },
+          ]),
+    );
+  if (config && "databuddy" in config)
+    items.push(
+      {
+        label: "Websites",
+        value:
+          (config.databuddy.websiteIds || []).join(", ") || "Every website",
+        mono: !!config.databuddy.websiteIds?.length,
+      },
+      {
+        label: "History",
+        value: plural(config.databuddy.historyDays || 90, "day"),
+      },
+    );
   if (config && "google" in config)
     items.push(
-      { label: "Acts as", value: config.google.subject, mono: true },
+      // Signed in, it reads as the person who signed in (Access).
+      ...(c.account
+        ? []
+        : [{ label: "Acts as", value: config.google.subject, mono: true }]),
       {
         label: "Event history",
         value: plural(config.google.eventDays || 90, "day"),
@@ -130,7 +218,9 @@ function details(c: Connector): KeyValueItem[] {
         label: "Repositories",
         value: g.repos?.length
           ? g.repos.join(", ")
-          : "Every repository the token reads",
+          : c.account
+            ? "Every repository Helix Foundry is installed on that it can see"
+            : "Every repository the token reads",
       },
       { label: "Review history", value: plural(g.reviewDays || 90, "day") },
     );
@@ -206,8 +296,15 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
     action = useAction(),
     qc = useQueryClient(),
     navigate = useNavigate(),
+    arrival = (useLocation().state || {}) as SignedInArrival,
+    signIn = useSignInStart(),
     manage = canManage(role);
-  const connector = useQuery(connectorQuery(id, connectorId)),
+  const connector = useQuery({
+      ...connectorQuery(id, connectorId),
+      // Through Helix's Slack app, its backfill moves on by itself.
+      refetchInterval: (q) =>
+        q.state.data?.connector.slackStatus?.backfill ? 15_000 : false,
+    }),
     syncs = useQuery(connectorSyncsQuery(id, connectorId)),
     kinds = useQuery(connectorKindsQuery(id)),
     sets = useQuery(documentSetQueries.list(id)),
@@ -236,9 +333,16 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
   }, [polledStatus]);
   const [editing, setEditing] = useState(false),
     [deleting, setDeleting] = useState<"confirm" | "pending" | null>(null);
+  // Who would stop reading through source grants, asked before it goes.
+  const access = useAccessCheck();
+  useEffect(() => {
+    if (signIn.error) notify(signIn.error.message, true);
+  }, [signIn.error]);
   // Leaves the page before the deleted connection is refetched as missing.
   const remove = async () => {
     setDeleting("pending");
+    if (!(await access.check({ deleteConnector: connectorId })))
+      return setDeleting("confirm");
     try {
       await deleteConnector(id, connectorId);
       navigate(paths.data());
@@ -288,19 +392,45 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
   const c = connector.data.connector;
   if (isEventSource(c.kind)) return <EventSourcePage source={c} />;
   const name = c.name || connectorLabel(c.kind),
-    badge = syncBadge(current),
+    // Nothing syncs while its account needs signing in again.
+    broken = needsSignIn(c),
+    // Through Helix's Slack app, Slack sends its messages: no Sync.
+    pushed = readsThroughApp(c),
+    badge =
+      broken || pushed
+        ? connectorBadge({ ...c, lastSync: current })
+        : syncBadge(current),
     refreshed = lastSyncedAt(c),
     tables = c.tables || [],
     own = (sets.data || []).filter((s) => s.connector?.connectorId === c.id),
     kind = kinds.data?.kinds?.find((k) => k.kind === c.kind),
     // A Pro connection on a workspace that left Pro: the WFE refuses its
     // syncs until it upgrades again.
-    gated = kind?.available === false;
+    gated = kind?.available === false,
+    installUrl = kind?.github?.installUrl,
+    // Installing Helix Foundry's GitHub App from here comes back here.
+    install = {
+      workspaceId: id,
+      connectorId: c.id,
+      to: inWorkspace(paths.connection(c.id), id),
+    },
+    // A signed-in GitHub connector's last sync read nothing for want of
+    // the app's install: owners and admins get the install step, unless
+    // the sign-in that just made it shows it already.
+    installAfterSync =
+      manage &&
+      !!installUrl &&
+      c.kind === "github" &&
+      !!c.account &&
+      current?.status === "CONNECTOR_SYNC_STATUS_FAILED" &&
+      needsGitHubInstall(current.error),
+    installShown =
+      installAfterSync && needsGitHubInstall(arrival.discoveryProblem);
   return (
     <Page>
       <PageHeader
         breadcrumbs={[...crumbs, { label: name }]}
-        icon={<SourceLogo source={c.kind} size={28} />}
+        icon={<SourceLogo source={c.kind} size={42} />}
         title={name}
         subtitle={[connectorLabel(c.kind), sourceSummary(c)]
           .filter(Boolean)
@@ -308,6 +438,7 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
         meta={
           <>
             <StatusBadge status={badge.status} label={badge.label} />
+            <SlackStatusLine connector={c} />
             {refreshed && <span>Synced {formatRelative(refreshed)}</span>}
             {current?.status === "CONNECTOR_SYNC_STATUS_FAILED" &&
               current.finishedAt && (
@@ -318,16 +449,21 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
         actions={
           manage && (
             <>
-              <Button
-                icon={RefreshCw}
-                pending={action.pending}
-                disabled={live || gated}
-                onClick={() =>
-                  action.run(() => syncConnector(id, c.id), "Sync queued")
-                }
-              >
-                {live ? "Syncing…" : "Sync now"}
-              </Button>
+              {!pushed && (
+                <Button
+                  icon={RefreshCw}
+                  pending={action.pending}
+                  disabled={live || gated || broken}
+                  onClick={() =>
+                    action.run(
+                      () => syncConnector(id, c.id, "connection"),
+                      "Sync queued",
+                    )
+                  }
+                >
+                  {live ? "Syncing…" : "Sync now"}
+                </Button>
+              )}
               <DropdownMenu
                 label="Connection actions"
                 align="end"
@@ -336,6 +472,19 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
                 {isKnownKind(c.kind) && !isEventSource(c.kind) && (
                   <MenuItem icon={Pencil} onSelect={() => setEditing(true)}>
                     Edit connection
+                  </MenuItem>
+                )}
+                {/* Signed in: anyone who manages it may sign it in again
+                    as themselves. */}
+                {c.account && (
+                  <MenuItem
+                    icon={KeyRound}
+                    disabled={signIn.pending}
+                    onSelect={() =>
+                      void signIn.go({ kind: c.kind, connectorId: c.id })
+                    }
+                  >
+                    Sign in again
                   </MenuItem>
                 )}
                 <MenuItem
@@ -351,17 +500,35 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
         }
       />
       <RefreshFailed query={connector} />
+      <AccountNotices
+        connector={c}
+        arrival={arrival}
+        installUrl={kind?.github?.installUrl}
+      />
+      <SlackNotices connector={c} current={current} setup={kind?.slack} />
       {gated && (
         <ProGate
           feature={`${connectorLabel(c.kind)} connections`}
           className="dc-pro-gate"
         />
       )}
-      {current?.status === "CONNECTOR_SYNC_STATUS_FAILED" && current.error && (
-        <p role="alert" className="error-box dc-sync-error">
-          <strong>The last sync failed.</strong> {current.error}
-        </p>
+      {installAfterSync && !installShown && (
+        <GitHubInstallStep
+          problem={current!.error!}
+          installUrl={installUrl!}
+          install={install}
+        />
       )}
+      {current?.status === "CONNECTOR_SYNC_STATUS_FAILED" &&
+        current.error &&
+        !broken &&
+        !installAfterSync &&
+        // What keeps Slack's app from reading says it already.
+        !(pushed && c.slackStatus?.state !== "SLACK_FEED_STATE_LIVE") && (
+          <p role="alert" className="error-box dc-sync-error">
+            <strong>The last sync failed.</strong> {current.error}
+          </p>
+        )}
       <div className="dc-connection-grid">
         <Panel title="Recent syncs" padded={false}>
           <DataGrid
@@ -431,7 +598,15 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
           />
         </Panel>
         <Panel title="Details">
-          <KeyValue items={details(c)} />
+          <KeyValue
+            items={details(
+              c,
+              installUrl,
+              manage
+                ? () => rememberInstall(installStorage(), install)
+                : undefined,
+            )}
+          />
         </Panel>
       </div>
       <Section
@@ -524,13 +699,15 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
       {editing && isKnownKind(c.kind) && !isEventSource(c.kind) && (
         <Modal title={`Edit ${name}`} onClose={() => setEditing(false)}>
           <div className="pad connection-dialog">
-            {/* The kind's S3 setup decides the form's access choices, so
-                an S3 form waits for the kinds. */}
-            {c.kind !== "s3" || kinds.data ? (
+            {/* The kind's S3 setup decides the form's access choices, and
+                Slack's whether it may read through Helix's app, so those
+                forms wait for the kinds. */}
+            {(c.kind !== "s3" && c.kind !== "slack") || kinds.data ? (
               <ConnectionForm
                 kind={c.kind}
                 connector={c}
                 setup={kind?.s3}
+                slack={kind?.slack}
                 onDone={async (_, message) => {
                   await qc.invalidateQueries({ queryKey: [id, "connectors"] });
                   setEditing(false);
@@ -558,6 +735,7 @@ export function ConnectionDetail({ connectorId }: { connectorId: string }) {
           onConfirm={remove}
         />
       )}
+      {access.dialog}
     </Page>
   );
 }

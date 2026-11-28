@@ -7,6 +7,7 @@ import {
 import { LOCAL } from "../shared/deployment";
 import { signInPath } from "../shared/return-path";
 import { SESSION_EXPIRES_HEADER } from "../shared/session-contract";
+import { signedOut, type Refusal } from "./analytics";
 
 // Every WFE call goes through the same-origin /papi BFF, which adds the
 // session's bearer token: `api("/v1/whoami")` reaches the WFE's /v1/whoami.
@@ -27,6 +28,22 @@ export class ApiError extends Error {
     super(message);
   }
 }
+
+/**
+ * How a call failed, in a word for analytics: too many (429), refused as
+ * asked (any other 4xx), or an error (5xx, the network).
+ *
+ * @example
+ * refusalOf(new ApiError("slow down", 429)); // "rate_limit"
+ * refusalOf(new ApiError("over budget", 400)); // "refused"
+ * refusalOf(new TypeError("Failed to fetch")); // "error"
+ */
+export const refusalOf = (e: unknown): Refusal =>
+  !(e instanceof ApiError) || e.status >= 500
+    ? "error"
+    : e.status === 429
+      ? "rate_limit"
+      : "refused";
 
 // When the session's access token is out, or nearly, or not known yet, calls
 // take turns under a Web Lock (shared by this origin's tabs) until one reports
@@ -121,8 +138,19 @@ async function send(url: string, init: RequestInit, unsafe: boolean) {
   return attempt(await csrfToken());
 }
 
+// Set once signing out starts: the page then leaves for sign-in itself, and
+// a call refused meanwhile (the session already ended) must not race it there
+// with a way back to this page. A page the back button restores from the
+// browser's cache is signed out, and its refused calls go to sign-in again.
+let signingOut = false;
+if (typeof window !== "undefined")
+  window.addEventListener?.("pageshow", (e) => {
+    if (e.persisted) signingOut = false;
+  });
+
 /** Sends the browser to sign-in, coming back to the current page. */
 export function goToSignIn() {
+  if (signingOut) return;
   clearCsrfToken();
   const { pathname, search, hash } = window.location;
   window.location.assign(signInPath(pathname + search + hash));
@@ -203,6 +231,7 @@ export const sentence = (message: string) =>
 
 /** Ends the session here and at WorkOS, then lands on the sign-in page. */
 export async function signOut() {
+  signingOut = true;
   let target = "/login";
   try {
     const res = await send(
@@ -216,5 +245,7 @@ export async function signOut() {
     // Without a session there is nothing to end: go to sign-in anyway.
   }
   clearCsrfToken();
+  // Its analytics never keep the page from leaving.
+  await signedOut().catch(() => undefined);
   window.location.assign(target);
 }

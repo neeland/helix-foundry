@@ -1,11 +1,12 @@
 import type { Page } from "@playwright/test";
 import {
-  createdOntology,
   expect,
-  finishOntology,
+  loadContracts,
+  makeContractsCurrent,
   mock,
+  postToWfe,
   signIn,
-  startOntology,
+  startContractsLoad,
   test,
 } from "./support/mock";
 
@@ -13,26 +14,33 @@ import {
 // rate_limit_unavailable for its first minutes. Within 15 minutes of its
 // ontology's creation the pages say it is starting and read it again by
 // themselves until it answers; an older ontology's database answering so
-// keeps the error card.
+// keeps the error card. A database of any age still building its indexes
+// holds a load, which the pages say is building them, never a failure.
 
 /**
  * Creates "Billing" on the empty sandbox database, as new as the ontology,
- * with a draft of the Stripe account as its current version 1; the
+ * with a draft of the Stripe account as its current version 1, not loaded
+ * (made through the WFE: the wizard's first draft loads by itself); the
  * overview's path.
  */
 async function newBillingOntology(page: Page): Promise<string> {
   await signIn(page);
-  await startOntology(page, "Billing");
-  await page.getByRole("radio", { name: /sandbox/ }).check();
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page
-    .getByRole("list", { name: "Connectors" })
-    .getByRole("checkbox", { name: /Shop/ })
-    .uncheck();
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByRole("button", { name: "Skip" }).click();
-  await page.getByRole("button", { name: "Create and generate" }).click();
-  const overview = await createdOntology(page);
+  const path = "/v1/workspaces/ws_acme/foundry/ontologies";
+  const { ontology } = await postToWfe(page, path, {
+    name: "Billing",
+    tenantId: "ten_acme_sandbox",
+    clientToken: "billing",
+  });
+  const { generation } = await postToWfe(
+    page,
+    `${path}/${ontology.id}:generate`,
+    {
+      connectorIds: ["conn_acme_stripe"],
+      documentSetIds: [],
+    },
+  );
+  const overview = `/ontology/${ontology.id}`;
+  await page.goto(`${overview}/generations/${generation.id}`);
   await page
     .getByRole("link", { name: "Review version 1" })
     .click({ timeout: 15_000 });
@@ -67,34 +75,24 @@ async function loadVersion1(page: Page, overview: string): Promise<string> {
 test("says a new database is starting, and shows what it holds once it answers", async ({
   page,
 }) => {
-  // The database refuses its first two reads.
-  await mock.configure({ startingQueries: { orders: 2 } });
-  await signIn(page);
-  await startOntology(page, "Orders");
-  await page.getByRole("radio", { name: "orders in Production" }).check();
-  await finishOntology(page);
-  await createdOntology(page);
-  await page
-    .getByRole("navigation", { name: "Main navigation" })
-    .getByRole("link", { name: "Explorer" })
-    .click();
-  // Nothing is loaded, so nothing is read; the database's own data is
-  // Other data.
-  await page
-    .getByRole("main")
-    .getByRole("link", { name: "Finish setting up" })
-    .waitFor();
-  await page.goto(`${new URL(page.url()).pathname}?load=other`);
+  await mock.configure({ ontologyStepMs: 300, loadStepMs: 100 });
+  const overview = await newBillingOntology(page);
+  await loadVersion1(page, overview);
+  // The database refuses its next two reads, from a page that reads none of
+  // its own first.
+  await page.goto("/settings");
+  await mock.configure({ startingQueries: { sandbox: 2 } });
+  await page.goto(overview.replace("/ontology/", "/explore/"));
 
   const starting = page
     .getByRole("status")
     .filter({ hasText: "Your new database is starting" });
   await expect(starting).toBeVisible();
-  await expect(starting).toContainText("reads it again by itself");
+  await expect(starting).toContainText("The page updates automatically.");
   // Retry reads now: refused again, the card stays, not an error.
   await starting.getByRole("button", { name: "Retry" }).click();
   await expect
-    .poll(async () => (await mock.settings()).startingQueries?.orders)
+    .poll(async () => (await mock.settings()).startingQueries?.sandbox)
     .toBe(0);
   await expect(starting).toBeVisible();
   await expect(page.getByText(/refusing queries/)).toHaveCount(0);
@@ -102,9 +100,7 @@ test("says a new database is starting, and shows what it holds once it answers",
 
   // It reads again by itself, 5 s later, and shows what the database holds.
   await expect(
-    page.getByRole("application", {
-      name: "Graph of orders: 7 nodes, 4 edges",
-    }),
+    page.getByRole("application", { name: /^Graph of sandbox: \d+ nodes/ }),
   ).toBeVisible({ timeout: 15_000 });
   await expect(starting).toHaveCount(0);
 });
@@ -114,9 +110,11 @@ test("keeps the error card for an older ontology's database", async ({
 }) => {
   // Customer contracts was created long ago: its database refusing a read
   // is the platform failure it is, with a Retry and no reading by itself.
-  await mock.configure({ startingQueries: { contracts: 1 } });
   await signIn(page);
-  await page.goto("/explore/ont_acme_contracts/records?load=other");
+  await loadContracts(page);
+  await page.goto("/settings");
+  await mock.configure({ startingQueries: { contracts: 1 } });
+  await page.goto("/explore/ont_acme_contracts/records");
   await expect(
     page.getByText("The database's gateway is refusing queries"),
   ).toBeVisible();
@@ -126,7 +124,7 @@ test("keeps the error card for an older ontology's database", async ({
     page.getByText("The database's gateway is refusing queries"),
   ).toBeVisible();
   await page.getByRole("button", { name: "Retry" }).click();
-  await expect(page.getByText("Nothing loaded yet")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Types" })).toBeVisible();
 });
 
 test("says a load waits for a new database to start, then reads its records once it answers", async ({
@@ -153,9 +151,9 @@ test("says a load waits for a new database to start, then reads its records once
   // overview's list of loads has read the new load's counts already.
   await mock.configure({ startingQueries: { sandbox: 1 } });
   await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "The new database is still starting" }),
+    page.getByRole("status").filter({
+      hasText: "The load tries again automatically once it’s ready.",
+    }),
   ).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText(/refused a write/)).toHaveCount(0);
   // So do the overview and the Loads page's Jobs column, while it waits.
@@ -165,7 +163,7 @@ test("says a load waits for a new database to start, then reads its records once
     page
       .getByRole("status")
       .filter({ hasText: "A load is waiting for the new database" }),
-  ).toContainText("The load tries again by itself once it takes writes.");
+  ).toContainText("The load tries again automatically once it’s ready.");
   await expect(
     page
       .getByRole("grid", { name: "Loads" })
@@ -180,7 +178,7 @@ test("says a load waits for a new database to start, then reads its records once
     page.getByRole("status").filter({ hasText: "Loaded" }).first(),
   ).toBeVisible({ timeout: 30_000 });
   await expect(
-    page.getByText("The new database is still starting"),
+    page.getByText("The load tries again automatically once it’s ready."),
   ).toHaveCount(0);
 
   // Records of a database refusing its first reads say it is starting.
@@ -242,7 +240,7 @@ test("says the Loads page's counts and a compare wait for a new database, then s
   const first = await loadVersion1(page, overview);
   const second = await loadVersion1(page, overview);
   const STARTING =
-    "The new database is still starting; this reads it again by itself.";
+    "Your new database is starting. The page updates automatically.";
   const waiting = page.getByRole("status").filter({ hasText: STARTING });
 
   // The Loads page's counts: each load's is refused once, says the database
@@ -324,4 +322,55 @@ test("says the Loads page's counts and a compare wait for a new database, then s
   await expect(keys).toContainText("Added in v1 · 0", { timeout: 20_000 });
   await expect(keys).toContainText("Removed since v1 · 0");
   await expect(waiting).toHaveCount(0);
+});
+
+test("says a load waits while the database builds its indexes, then loads", async ({
+  page,
+}) => {
+  // Customer contracts was created long ago: its database building its
+  // indexes is no start and no failure. Two ingests find one still
+  // building, each waiting three steps (4.5 s) to try again.
+  await mock.configure({ loadStepMs: 1500 });
+  await signIn(page);
+  await makeContractsCurrent(page);
+  await mock.configure({ indexesPending: 2 });
+  await startContractsLoad(page);
+  await expect(page).toHaveURL(/\/loads\/load_/);
+  const loadPage = page.url();
+  const building = page
+    .getByRole("status")
+    .filter({ hasText: "Building the database’s indexes" });
+  await expect(building).toContainText(
+    "The load carries on by itself once they’re ready.",
+    { timeout: 10_000 },
+  );
+  await expect(
+    page.getByRole("grid", { name: "Jobs" }).getByText("Building indexes"),
+  ).toBeVisible();
+  await expect(page.getByText(/still indexing/)).toHaveCount(0);
+  await expect(page.getByText("An attempt failed")).toHaveCount(0);
+  // So do the overview and its list of loads.
+  await page
+    .getByRole("complementary", { name: "Ontologies" })
+    .getByRole("link", { name: "Overview" })
+    .click();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "A load is waiting for the database’s indexes" }),
+  ).toContainText("The load carries on by itself once they’re ready.");
+  await expect(
+    page
+      .getByRole("grid", { name: "Loads" })
+      .getByRole("row")
+      .filter({
+        has: page.locator(`a[href$="${new URL(loadPage).pathname}"]`),
+      }),
+  ).toContainText("Tables and documents: building indexes");
+  await expect(page.getByText(/still indexing/)).toHaveCount(0);
+  await page.goto(loadPage);
+  await expect(
+    page.getByRole("status").filter({ hasText: "Loaded" }).first(),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(building).toHaveCount(0);
 });

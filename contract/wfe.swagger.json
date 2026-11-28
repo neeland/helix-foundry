@@ -80,6 +80,168 @@
         ]
       }
     },
+    "/v1/auth/password:forgot": {
+      "post": {
+        "operationId": "WfeService_RequestPasswordReset",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RequestPasswordResetRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/auth/password:reset": {
+      "post": {
+        "operationId": "WfeService_ResetPassword",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ResetPasswordRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/auth/password:sign-in": {
+      "post": {
+        "operationId": "WfeService_SignInWithPassword",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PasswordAuthResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SignInWithPasswordRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/auth/password:sign-up": {
+      "post": {
+        "operationId": "WfeService_SignUpWithPassword",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PasswordAuthResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SignUpWithPasswordRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/auth/verify-email": {
+      "post": {
+        "operationId": "WfeService_VerifyEmail",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1VerifyEmailResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1VerifyEmailRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
     "/v1/billing/portal": {
       "post": {
         "operationId": "WfeService_OpenBillingPortal",
@@ -138,6 +300,88 @@
             "schema": {
               "$ref": "#/definitions/helixwfev1ExecuteDatabaseQueryRequest"
             }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/feedback": {
+      "post": {
+        "operationId": "WfeService_SendFeedback",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SendFeedbackResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "Feedback the signed-in user sends Helix's team from a website, stored under\ntheir account with the feedback agents send through the MCP. The message is\nuntrusted text, stored and relayed as plain text only. Each user's feedback,\nfrom here and the MCP together, is capped per hour: past the cap it is\nRESOURCE_EXHAUSTED.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SendFeedbackRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/partner-apps/authorization": {
+      "get": {
+        "operationId": "WfeService_GetPartnerAppAuthorization",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetPartnerAppAuthorizationResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "clientId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "redirectUri",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "scope",
+            "description": "Space-delimited; empty asks for every scope the app holds.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "type": "string"
           }
         ],
         "tags": [
@@ -449,6 +693,112 @@
         ]
       }
     },
+    "/v1/workspaces/{workspaceId}/directory": {
+      "get": {
+        "operationId": "WfeService_GetWorkspaceDirectory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1WorkspaceDirectory"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspaceId}/directory/portal-link": {
+      "post": {
+        "operationId": "WfeService_CreateDirectoryPortalLink",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/helixwfev1CreateDirectoryPortalLinkResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1WfeServiceCreateDirectoryPortalLinkBody"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspaceId}/directory:sync": {
+      "post": {
+        "operationId": "WfeService_SyncWorkspaceDirectory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1WorkspaceDirectory"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1WfeServiceSyncWorkspaceDirectoryBody"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
     "/v1/workspaces/{workspaceId}/members": {
       "get": {
         "operationId": "WfeService_ListWorkspaceMembers",
@@ -530,9 +880,263 @@
           "WfeService"
         ]
       }
+    },
+    "/v1/workspaces/{workspaceId}/partner-apps/authorization:approve": {
+      "post": {
+        "operationId": "WfeService_ApprovePartnerAppAuthorization",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ApprovePartnerAppAuthorizationResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/WfeServiceApprovePartnerAppAuthorizationBody"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspaceId}/partner-apps/installs": {
+      "get": {
+        "operationId": "WfeService_ListPartnerAppInstalls",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/helixwfev1ListPartnerAppInstallsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspaceId}/partner-apps/installs/{installId}": {
+      "delete": {
+        "operationId": "WfeService_RevokePartnerAppInstall",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "installId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspaceId}/service-credentials": {
+      "get": {
+        "operationId": "WfeService_ListServiceCredentials",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/helixwfev1ListServiceCredentialsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      },
+      "post": {
+        "operationId": "WfeService_CreateServiceCredential",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/helixwfev1CreateServiceCredentialResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1WfeServiceCreateServiceCredentialBody"
+            }
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspaceId}/service-credentials/{id}": {
+      "delete": {
+        "operationId": "WfeService_RevokeServiceCredential",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WfeService"
+        ]
+      }
     }
   },
   "definitions": {
+    "FoundrySourceTargetKind": {
+      "type": "string",
+      "enum": [
+        "KIND_UNSPECIFIED",
+        "KIND_CONNECTOR",
+        "KIND_TABLE",
+        "KIND_DOCUMENT_SET",
+        "KIND_ENRICHMENT",
+        "KIND_WORKSPACE"
+      ],
+      "default": "KIND_UNSPECIFIED",
+      "description": " - KIND_CONNECTOR: A connector: every table it syncs, now and later, and every document\nset it owns. connector_id.\n - KIND_TABLE: One table of a connector. connector_id and table.\n - KIND_DOCUMENT_SET: One document set. document_set_id.\n - KIND_ENRICHMENT: The People enrichment profiles a load applies. Nothing else.\n - KIND_WORKSPACE: Everything in the workspace: every connector (its tables and its\ndocument sets), every table and every document set, now and later,\neach as far as its source shares; never People enrichment. Names\nnothing."
+    },
+    "WfeServiceApprovePartnerAppAuthorizationBody": {
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string"
+        },
+        "redirectUri": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "codeChallenge": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What the person allowed: a non-empty subset of the app's."
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1FoundrySourceTarget"
+          },
+          "description": "The sources it reads, 1 to 1000; everything in the workspace\n(KIND_WORKSPACE) counts as one."
+        }
+      },
+      "description": "An owner or admin allows the app to read the workspace: the response is\nwhere to send the browser, the redirect URI with the code, state and iss."
+    },
     "WfeServiceInviteWorkspaceMemberBody": {
       "type": "object",
       "properties": {
@@ -541,6 +1145,15 @@
         },
         "role": {
           "$ref": "#/definitions/v1WorkspaceRole"
+        }
+      }
+    },
+    "helixwfev1CreateDirectoryPortalLinkResponse": {
+      "type": "object",
+      "properties": {
+        "link": {
+          "type": "string",
+          "description": "Single-use Admin Portal link for directory setup, valid for minutes."
         }
       }
     },
@@ -554,6 +1167,17 @@
           "type": "string"
         },
         "displayName": {
+          "type": "string"
+        }
+      }
+    },
+    "helixwfev1CreateServiceCredentialResponse": {
+      "type": "object",
+      "properties": {
+        "credential": {
+          "$ref": "#/definitions/v1ServiceCredential"
+        },
+        "token": {
           "type": "string"
         }
       }
@@ -609,6 +1233,10 @@
         },
         "displayName": {
           "type": "string"
+        },
+        "attribution": {
+          "$ref": "#/definitions/v1SignupAttribution",
+          "description": "Where the person first came from, kept as their signup source when this is the first\nworkspace they own."
         }
       }
     },
@@ -640,6 +1268,18 @@
         }
       }
     },
+    "helixwfev1ListPartnerAppInstallsResponse": {
+      "type": "object",
+      "properties": {
+        "installs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1PartnerAppInstallView"
+          }
+        }
+      }
+    },
     "helixwfev1ListProjectsResponse": {
       "type": "object",
       "properties": {
@@ -652,6 +1292,18 @@
         },
         "nextPageToken": {
           "type": "string"
+        }
+      }
+    },
+    "helixwfev1ListServiceCredentialsResponse": {
+      "type": "object",
+      "properties": {
+        "credentials": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1ServiceCredential"
+          }
         }
       }
     },
@@ -814,6 +1466,14 @@
       ],
       "default": "API_KEY_TYPE_UNSPECIFIED"
     },
+    "v1ApprovePartnerAppAuthorizationResponse": {
+      "type": "object",
+      "properties": {
+        "redirectUrl": {
+          "type": "string"
+        }
+      }
+    },
     "v1AuthApplication": {
       "type": "string",
       "enum": [
@@ -848,6 +1508,110 @@
         }
       },
       "description": "DatabaseReference makes the logical database boundary explicit. A dedicated\ncluster and a tenant are distinct authorization and routing variants."
+    },
+    "v1DirectoryConnection": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "description": "WorkOS's directory type, for example \"okta scim v2.0\"."
+        },
+        "provider": {
+          "type": "string",
+          "description": "The provider as people know it, for example \"Okta\"."
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/v1DirectoryState"
+        }
+      }
+    },
+    "v1DirectoryGroup": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "memberCount": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "role": {
+          "$ref": "#/definitions/v1WorkspaceRole"
+        },
+        "foundryTeamId": {
+          "type": "string"
+        }
+      },
+      "description": "DirectoryGroup's role is the owner's mapping: unspecified maps to no role."
+    },
+    "v1DirectoryIssue": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/v1DirectoryIssueKind"
+        },
+        "email": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "groupId": {
+          "type": "string"
+        },
+        "groupName": {
+          "type": "string"
+        }
+      },
+      "description": "DirectoryIssue is something the sync could not do as the directory asks:\na person (email, user_id, display_name) or a group (group_id, group_name)."
+    },
+    "v1DirectoryIssueKind": {
+      "type": "string",
+      "enum": [
+        "DIRECTORY_ISSUE_KIND_UNSPECIFIED",
+        "DIRECTORY_ISSUE_KIND_NO_EMAIL",
+        "DIRECTORY_ISSUE_KIND_NOT_PROVISIONED",
+        "DIRECTORY_ISSUE_KIND_PENDING_INVITATION",
+        "DIRECTORY_ISSUE_KIND_OWNER_KEPT",
+        "DIRECTORY_ISSUE_KIND_TOO_MANY_GROUPS",
+        "DIRECTORY_ISSUE_KIND_GROUP_TOO_LARGE",
+        "DIRECTORY_ISSUE_KIND_LEFT_OUT_RAW_ACCESS"
+      ],
+      "default": "DIRECTORY_ISSUE_KIND_UNSPECIFIED"
+    },
+    "v1DirectoryState": {
+      "type": "string",
+      "enum": [
+        "DIRECTORY_STATE_UNSPECIFIED",
+        "DIRECTORY_STATE_LINKED",
+        "DIRECTORY_STATE_VALIDATING",
+        "DIRECTORY_STATE_INVALID_CREDENTIALS",
+        "DIRECTORY_STATE_UNLINKED",
+        "DIRECTORY_STATE_DELETING"
+      ],
+      "default": "DIRECTORY_STATE_UNSPECIFIED"
+    },
+    "v1DirectorySyncState": {
+      "type": "string",
+      "enum": [
+        "DIRECTORY_SYNC_STATE_UNSPECIFIED",
+        "DIRECTORY_SYNC_STATE_IDLE",
+        "DIRECTORY_SYNC_STATE_PENDING",
+        "DIRECTORY_SYNC_STATE_FAILED"
+      ],
+      "default": "DIRECTORY_SYNC_STATE_UNSPECIFIED"
     },
     "v1ExchangeAuthCodeRequest": {
       "type": "object",
@@ -899,6 +1663,154 @@
         }
       }
     },
+    "v1FeedbackCategory": {
+      "type": "string",
+      "enum": [
+        "FEEDBACK_CATEGORY_UNSPECIFIED",
+        "FEEDBACK_CATEGORY_BUG",
+        "FEEDBACK_CATEGORY_MISSING_CAPABILITY",
+        "FEEDBACK_CATEGORY_CONFUSING_RESULT",
+        "FEEDBACK_CATEGORY_OTHER",
+        "FEEDBACK_CATEGORY_CONNECTOR_REQUEST"
+      ],
+      "default": "FEEDBACK_CATEGORY_UNSPECIFIED",
+      "description": "FeedbackCategory names what feedback is about.\n\n - FEEDBACK_CATEGORY_BUG: Something doesn't work as it should.\n - FEEDBACK_CATEGORY_MISSING_CAPABILITY: Something the person needed isn't there.\n - FEEDBACK_CATEGORY_CONFUSING_RESULT: A result, answer or page didn't make sense.\n - FEEDBACK_CATEGORY_CONNECTOR_REQUEST: A data source the person wants a connector for, which the message names."
+    },
+    "v1FoundrySourceTarget": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/FoundrySourceTargetKind"
+        },
+        "connectorId": {
+          "type": "string"
+        },
+        "table": {
+          "type": "string"
+        },
+        "documentSetId": {
+          "type": "string"
+        }
+      },
+      "description": "FoundrySourceTarget is one source a partner app's install reads, as\nFoundry's FoundryAccessTarget names it (the same JSON), so the Foundry site\nsends its access targets as they are. Each kind names what it needs and\nleaves the rest empty."
+    },
+    "v1GetPartnerAppAuthorizationResponse": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/definitions/v1PublicPartnerApp"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What the app asks for, canonical order: foundry.read, foundry.ask."
+        },
+        "redirectOrigin": {
+          "type": "string",
+          "description": "Where the browser goes after: the redirect URI's scheme and host."
+        },
+        "denyUrl": {
+          "type": "string",
+          "description": "The redirect URI with error=access_denied, state and iss: Cancel. Denying\nrecords nothing, so it has no RPC."
+        }
+      }
+    },
+    "v1LegacyReportServiceCredentialOwner": {
+      "type": "object",
+      "properties": {
+        "createdBy": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1ReportKeyScope"
+          }
+        }
+      },
+      "description": "LegacyReportServiceCredentialOwner describes old multi-workspace report\ntokens. No API may mint this owner variant or expand its read-only scopes."
+    },
+    "v1PartnerAppInstallView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "app": {
+          "$ref": "#/definitions/v1PublicPartnerApp"
+        },
+        "credentialId": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "approvedByUserId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "approvedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastUsedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "appDisabled": {
+          "type": "boolean",
+          "description": "Helix suspended the app: it reads nothing until Helix turns it on again."
+        }
+      }
+    },
+    "v1PasswordAuthResponse": {
+      "type": "object",
+      "properties": {
+        "accessToken": {
+          "type": "string"
+        },
+        "refreshToken": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "int64"
+        },
+        "email": {
+          "type": "string"
+        },
+        "emailVerificationRequired": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        },
+        "agentSandboxDestination": {
+          "$ref": "#/definitions/v1AgentSandboxLoginDestination"
+        },
+        "invitationOnboarding": {
+          "type": "boolean",
+          "description": "True when the call completed an invitation."
+        },
+        "ssoRequired": {
+          "type": "boolean",
+          "description": "True when the email's company requires single sign-on. Tokens are empty;\nthe client starts a login with AUTH_PROVIDER_SSO and `email`."
+        }
+      },
+      "description": "Shared by SignInWithPassword and SignUpWithPassword. When\nemail_verification_required is true the tokens are empty and session_id\nmust be passed to VerifyEmail with the emailed code."
+    },
     "v1Project": {
       "type": "object",
       "properties": {
@@ -944,6 +1856,63 @@
       },
       "description": "ProjectAccess is the canonical workspace-member project policy persisted as\nprotobuf JSON. Version 2 keeps resource management and database query scopes\nindependent so project visibility never implies database-data access."
     },
+    "v1PublicPartnerApp": {
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "publisher": {
+          "type": "string"
+        },
+        "homepageUrl": {
+          "type": "string"
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Helix checked who publishes it."
+        }
+      },
+      "description": "What the consent page shows of an app."
+    },
+    "v1ReportKeyScope": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      },
+      "description": "ReportKeyScope is one grant on a report API key. An empty project_id\nmeans every project in the workspace."
+    },
+    "v1RequestPasswordResetRequest": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string"
+        },
+        "application": {
+          "$ref": "#/definitions/v1AuthApplication",
+          "description": "Selects the reset page WorkOS links to."
+        }
+      }
+    },
+    "v1ResetPasswordRequest": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "newPassword": {
+          "type": "string"
+        }
+      }
+    },
     "v1ResourceScope": {
       "type": "object",
       "properties": {
@@ -971,6 +1940,158 @@
         "RESOURCE_STATUS_FAILED"
       ],
       "default": "RESOURCE_STATUS_UNSPECIFIED"
+    },
+    "v1SendFeedbackRequest": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "$ref": "#/definitions/v1FeedbackCategory"
+        },
+        "message": {
+          "type": "string",
+          "description": "1 to 4096 bytes of UTF-8, not blank."
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "The workspace it is about, which the caller must belong to (else\nNOT_FOUND); empty for none."
+        },
+        "page": {
+          "type": "string",
+          "description": "The website path the person was on, such as \"/ontology/abc\": a path,\nwithout a query or fragment, starting with \"/\", of at most 255 bytes and\nwithout control characters; empty for none."
+        }
+      },
+      "description": "Feedback the signed-in user sends Helix's team from a website, stored under\ntheir account with the feedback agents send through the MCP. The message is\nuntrusted text, stored and relayed as plain text only. Each user's feedback,\nfrom here and the MCP together, is capped per hour: past the cap it is\nRESOURCE_EXHAUSTED."
+    },
+    "v1SendFeedbackResponse": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The stored feedback's id."
+        }
+      }
+    },
+    "v1ServiceCredential": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tokenPrefix": {
+          "type": "string"
+        },
+        "workspaceOwner": {
+          "$ref": "#/definitions/v1WorkspaceServiceCredentialOwner"
+        },
+        "legacyReportOwner": {
+          "$ref": "#/definitions/v1LegacyReportServiceCredentialOwner"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1ServiceCredentialGrant"
+          }
+        },
+        "createdBy": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revokedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastUsedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "timestamps": {
+          "$ref": "#/definitions/v1Timestamps"
+        }
+      }
+    },
+    "v1ServiceCredentialGrant": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/v1ServiceCredentialPermission"
+          }
+        }
+      }
+    },
+    "v1ServiceCredentialPermission": {
+      "type": "string",
+      "enum": [
+        "SERVICE_CREDENTIAL_PERMISSION_UNSPECIFIED",
+        "SERVICE_CREDENTIAL_PERMISSION_PROJECT_READ",
+        "SERVICE_CREDENTIAL_PERMISSION_PROJECT_WRITE",
+        "SERVICE_CREDENTIAL_PERMISSION_DATABASE_QUERY_READ",
+        "SERVICE_CREDENTIAL_PERMISSION_DATABASE_QUERY_WRITE"
+      ],
+      "default": "SERVICE_CREDENTIAL_PERMISSION_UNSPECIFIED"
+    },
+    "v1SignInWithPasswordRequest": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        },
+        "application": {
+          "$ref": "#/definitions/v1AuthApplication"
+        }
+      }
+    },
+    "v1SignUpWithPasswordRequest": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        },
+        "firstName": {
+          "type": "string"
+        },
+        "lastName": {
+          "type": "string"
+        },
+        "application": {
+          "$ref": "#/definitions/v1AuthApplication"
+        }
+      }
+    },
+    "v1SignupAttribution": {
+      "type": "object",
+      "properties": {
+        "utmSource": {
+          "type": "string"
+        },
+        "utmMedium": {
+          "type": "string"
+        },
+        "utmCampaign": {
+          "type": "string"
+        },
+        "referrerDomain": {
+          "type": "string"
+        }
+      },
+      "description": "SignupAttribution is where a person signing up on a Helix website first came from: the site's\nfirst touch, its utm_ tags and the host that referred it. Each is a tag of lowercase letters,\ndigits and ._-, at most 40 characters, or empty; the backend keeps only that much of any value."
     },
     "v1StartLoginRequest": {
       "type": "object",
@@ -1100,6 +2221,78 @@
         }
       }
     },
+    "v1VerifyEmailRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "v1VerifyEmailResponse": {
+      "type": "object",
+      "properties": {
+        "accessToken": {
+          "type": "string"
+        },
+        "refreshToken": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "int64"
+        },
+        "email": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        },
+        "invitationOnboarding": {
+          "type": "boolean"
+        },
+        "agentSandboxDestination": {
+          "$ref": "#/definitions/v1AgentSandboxLoginDestination"
+        },
+        "ssoRequired": {
+          "type": "boolean",
+          "description": "True when the email's company requires single sign-on. Tokens are empty;\nthe client starts a login with AUTH_PROVIDER_SSO and `email`."
+        }
+      }
+    },
+    "v1WfeServiceCreateDirectoryPortalLinkBody": {
+      "type": "object",
+      "properties": {
+        "returnUrl": {
+          "type": "string"
+        }
+      }
+    },
+    "v1WfeServiceCreateServiceCredentialBody": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1ServiceCredentialGrant"
+          }
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "v1WfeServiceSyncWorkspaceDirectoryBody": {
+      "type": "object"
+    },
     "v1WhoamiResponse": {
       "type": "object",
       "properties": {
@@ -1168,6 +2361,57 @@
         }
       }
     },
+    "v1WorkspaceDirectory": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string"
+        },
+        "entitled": {
+          "type": "boolean"
+        },
+        "directory": {
+          "$ref": "#/definitions/v1DirectoryConnection",
+          "description": "Unset until the IdP admin connects a directory in the Admin Portal."
+        },
+        "rolesFromDirectory": {
+          "type": "boolean"
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1DirectoryGroup"
+          }
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1DirectoryIssue"
+          }
+        },
+        "syncState": {
+          "$ref": "#/definitions/v1DirectorySyncState"
+        },
+        "syncError": {
+          "type": "string"
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "userCount": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "managedMemberCount": {
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "description": "WorkspaceDirectory is the workspace's WorkOS directory (SCIM) as its last\nsync saw it. Entitlement is the SSO entitlement."
+    },
     "v1WorkspaceGateReason": {
       "type": "string",
       "enum": [
@@ -1202,6 +2446,14 @@
         "projectAccess": {
           "$ref": "#/definitions/v1ProjectAccess",
           "description": "Effective access after applying built-in role precedence and any\nmember-specific persisted policy."
+        },
+        "directoryProvider": {
+          "type": "string",
+          "description": "The directory managing the member, for example \"Okta\"; empty when none does."
+        },
+        "directoryRole": {
+          "type": "boolean",
+          "description": "The member's role comes from their directory groups."
         }
       }
     },
@@ -1214,6 +2466,14 @@
         "WORKSPACE_ROLE_OWNER"
       ],
       "default": "WORKSPACE_ROLE_UNSPECIFIED"
+    },
+    "v1WorkspaceServiceCredentialOwner": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string"
+        }
+      }
     },
     "v1WorkspaceSettings": {
       "type": "object",

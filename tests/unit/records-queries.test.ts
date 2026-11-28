@@ -5,7 +5,7 @@ import { MockGraph } from "../../mock/graph/store";
 import { namingOf } from "@/web/areas/explore/naming";
 import type { QueryExecutor } from "@/web/areas/explore/database-query";
 import type { Scope } from "@/web/areas/explore/load-scope";
-import { ReadFailed } from "@/web/areas/explore/reads";
+import { ReadFailed, type GraphReader } from "@/web/areas/explore/reads";
 import type { RecordsView } from "@/web/areas/records/model";
 import { recordQueries } from "@/web/areas/records/queries";
 
@@ -15,7 +15,7 @@ import { recordQueries } from "@/web/areas/records/queries";
 
 let graph: MockGraph, calls: number, fail: boolean;
 // The database's shared reads, over the mock graph.
-const read: QueryExecutor = async (request) => {
+const execute: QueryExecutor = async (request) => {
   calls += 1;
   if (fail)
     return {
@@ -36,8 +36,9 @@ const read: QueryExecutor = async (request) => {
     elapsedMs: 0,
   };
 };
+const read: GraphReader = { kind: "database", read: execute };
 const LOAD = "load_1";
-const SCOPE: Scope = { kind: "load", id: LOAD };
+const SCOPE: Scope = { id: LOAD };
 
 const naming = namingOf({
   id: "ver_2",
@@ -138,24 +139,9 @@ describe("recordQueries", () => {
   });
 });
 
-describe("recordQueries in Other data", () => {
-  it("counts a type's nodes no load wrote: its count less the loads'", async () => {
-    // The team's own sales channel, beside the load's two.
-    graph.addNode("SalesChannel", { entity_key: "99", code: 99 });
-    const other: Scope = {
-      kind: "other",
-      loads: [LOAD],
-      shared: { nodes: new Set(["SalesChannel"]), edges: new Set() },
-    };
-    const counts = await recordQueries
-      .counts("ws", "o", read, other, naming)
-      .queryFn({});
-    expect(counts.get("SalesChannel")).toBe(1);
-    const page = await recordQueries
-      .page("ws", "o", read, other, naming, channel, view())
-      .queryFn({});
-    expect(page.rows.map((r) => r.name)).toEqual(["99"]);
-    // Keys differ per load, so the views cache apart.
+describe("recordQueries across loads", () => {
+  it("caches each load's views apart", () => {
+    const other: Scope = { id: "load_other" };
     expect(
       recordQueries.page("ws", "o", read, other, naming, channel, view())
         .queryKey,

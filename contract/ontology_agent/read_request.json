@@ -4,9 +4,9 @@
   "description": "A request to read a load with its version's rules applied.",
   "type": "object",
   "properties": {
-    "as_of": {
-      "description": "The day the read is as of, which value rules compare `today` with.",
-      "$ref": "#/$defs/AsOf"
+    "asked_at": {
+      "description": "The day the read was asked, which value rules compare `today` with.",
+      "$ref": "#/$defs/Day"
     },
     "budget": {
       "description": "What the request may spend.",
@@ -32,6 +32,13 @@
       "description": "The load read: the id of the job that created it.",
       "$ref": "#/$defs/LoadId"
     },
+    "mappings_toml": {
+      "description": "The load's version's `mappings.toml`, which says what `visibility`'s sources fill.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "ontology_toml": {
       "description": "The load's version's `ontology.toml`, whose rules apply.",
       "type": "string"
@@ -41,7 +48,7 @@
       "type": "string"
     },
     "reads": {
-      "description": "The reads, at most [`MAX_READS`]; each has its own result, in order.",
+      "description": "The reads, at most [`MAX_READS`]; each has its own result, in order. A datetime is an\ninstant kept to the millisecond (an RFC 3339 time, its offset and finer digits read\naway), compared and ordered as one.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ReadItem"
@@ -50,6 +57,28 @@
     "request_id": {
       "description": "The idempotency key; a read writes nothing, so a retry simply reads again.",
       "type": "string"
+    },
+    "valid_at": {
+      "description": "The day to answer as of, from its midnight UTC, not after `asked_at`: evidence then\nleaves out quotes of documents dated after it, or whose dates couldn't be read, and rows\nthe load didn't know by then, and flags each undated document's quote; every other read\nbut `view` shows the load as it is now, so it is refused (`current_only`). Absent, reads\nare as of now.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Day"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "visibility": {
+      "description": "What the reader holds of the load, when it isn't everything: the reads see the version\nand the load as those sources fill them. Needs `mappings_toml`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Visibility"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -60,12 +89,12 @@
     "ontology_toml",
     "ontology_version",
     "helix",
-    "as_of",
+    "asked_at",
     "reads"
   ],
   "$defs": {
     "Aggregate": {
-      "description": "An aggregate of a numeric property, over all of a position's entities or by groups.",
+      "description": "An aggregate of a number of each entity, over all of a position's entities or by groups.",
       "type": "object",
       "properties": {
         "at": {
@@ -96,26 +125,42 @@
           "format": "uint",
           "default": 50,
           "minimum": 0
-        },
-        "prop": {
-          "description": "The property: an integer or float.",
-          "type": "string"
         }
       },
-      "additionalProperties": false,
+      "oneOf": [
+        {
+          "description": "A property.",
+          "type": "object",
+          "properties": {
+            "prop": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prop"
+          ]
+        },
+        {
+          "description": "A number from two properties.",
+          "type": "object",
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "required": [
+            "expr"
+          ]
+        }
+      ],
       "required": [
         "fn",
-        "at",
-        "prop"
-      ]
-    },
-    "AsOf": {
-      "description": "A calendar date, YYYY-MM-DD.",
-      "type": "string",
-      "format": "date"
+        "at"
+      ],
+      "unevaluatedProperties": false
     },
     "Column": {
-      "description": "One column of rows.",
+      "description": "One column of rows: a position's entity, a property of it (`prop`), or a number from two\n(`expr`).",
       "type": "object",
       "properties": {
         "at": {
@@ -124,8 +169,19 @@
           "format": "uint",
           "minimum": 0
         },
+        "expr": {
+          "description": "A number from two properties.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "prop": {
-          "description": "A property, or `name`; the entity itself if `null`.",
+          "description": "A property, or `name`; the entity if neither.",
           "type": [
             "string",
             "null"
@@ -134,6 +190,20 @@
         }
       },
       "additionalProperties": false,
+      "not": {
+        "properties": {
+          "expr": {
+            "type": "object"
+          },
+          "prop": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prop",
+          "expr"
+        ]
+      },
       "required": [
         "at"
       ]
@@ -151,7 +221,7 @@
           "type": "string"
         },
         "value": {
-          "description": "A value of the property's type: a string, number or boolean; for a date or datetime\nalso `today`, `today-30d` or `today+7d` (days from the read's `as_of`). None for\n`is_null` and `not_null`.",
+          "description": "A value of the property's type: a string, number or boolean; for a date or datetime\nalso `today`, `today-30d` or `today+7d` (days from today; a datetime's at its midnight\nUTC); for a datetime also a UTC period (`2026`, `2026-03`, `2026-03-14`), as its span\n(`!=` refused). None for `is_null` and `not_null`.",
           "default": null
         }
       },
@@ -178,6 +248,11 @@
       },
       "additionalProperties": false
     },
+    "Day": {
+      "description": "A calendar date, YYYY-MM-DD.",
+      "type": "string",
+      "format": "date"
+    },
     "Direction": {
       "description": "Which way a step goes.",
       "oneOf": [
@@ -193,12 +268,46 @@
         }
       ]
     },
-    "EntityRef": {
-      "description": "An entity: its type and its identity within the type, as the load stores it (a named\ntype's normalized name, a keyed type's key encoding).",
+    "DocumentAccess": {
+      "description": "Which of a load's documents a reader holds.",
+      "oneOf": [
+        {
+          "description": "Every one.",
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "description": "These, by id.",
+          "type": "object",
+          "properties": {
+            "only": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "only"
+          ]
+        }
+      ]
+    },
+    "EntityLookup": {
+      "description": "An entity: its type and exactly one of its stored `id` (as reads return it), its `key`'s plain values, or a `name`. With `key` or `name` the type may be left out: the entity is then the one any type holds, and a value several entities share is refused, naming them.",
       "type": "object",
       "properties": {
         "id": {
-          "description": "`norm_name` or `entity_key`.",
+          "description": "Its stored id, as reads return it: a named type's normalized name, a keyed type's key encoding (each value tagged by its type, such as `sapp.example.com` for the string `app.example.com`). For a key's plain value use `key`.",
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/KeyValues"
+        },
+        "name": {
+          "description": "A name in any spelling: a named type's name, or one of a keyed type's names.",
           "type": "string"
         },
         "type": {
@@ -207,9 +316,47 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "type",
-        "id"
+      "oneOf": [
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "key"
+                ]
+              },
+              {
+                "required": [
+                  "name"
+                ]
+              }
+            ]
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "id"
+            ]
+          },
+          "required": [
+            "key"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "id"
+            ]
+          },
+          "required": [
+            "name"
+          ]
+        }
       ]
     },
     "EvidenceRead": {
@@ -242,7 +389,7 @@
           "properties": {
             "entity": {
               "description": "The entity.",
-              "$ref": "#/$defs/EntityRef"
+              "$ref": "#/$defs/EntityLookup"
             },
             "limit": {
               "description": "The most pieces, 1 to 100.",
@@ -275,7 +422,7 @@
           "description": "Every argument.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/EntityRef"
+            "$ref": "#/$defs/EntityLookup"
           }
         },
         "pred": {
@@ -289,6 +436,65 @@
         "args"
       ]
     },
+    "Expr": {
+      "description": "A number from two properties of the entity: none where either has none, a date isn't to the\nday, or it isn't finite (a ratio by zero). A column shows none as `null`, an order puts it\nwith the absent, and an aggregate skips it and counts it in `skipped`.",
+      "oneOf": [
+        {
+          "description": "Days from the first date or datetime to the second (a date from its midnight UTC). Either\nmay be a time: `today`, `today-30d`, an ISO date or an RFC 3339 instant.",
+          "type": "object",
+          "properties": {
+            "days_between": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "days_between"
+          ]
+        },
+        {
+          "description": "The first minus the second: an integer of two integers, else a float.",
+          "type": "object",
+          "properties": {
+            "diff": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "diff"
+          ]
+        },
+        {
+          "description": "The first divided by the second.",
+          "type": "object",
+          "properties": {
+            "ratio": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ratio"
+          ]
+        }
+      ]
+    },
     "FactRef": {
       "description": "A fact by its link and ends.",
       "type": "object",
@@ -299,11 +505,11 @@
         },
         "object": {
           "description": "The object.",
-          "$ref": "#/$defs/EntityRef"
+          "$ref": "#/$defs/EntityLookup"
         },
         "subject": {
           "description": "The subject.",
-          "$ref": "#/$defs/EntityRef"
+          "$ref": "#/$defs/EntityLookup"
         }
       },
       "additionalProperties": false,
@@ -441,6 +647,54 @@
         "prop"
       ]
     },
+    "HeldRows": {
+      "description": "Some rows of one source a reader holds: those whose row key's `field` is one of the items.\n\nA row is told by its key as the load stored it, the mapping's `row_key` fields' key texts\nescaped and joined by `|` (a nested mapping's after its parent's and a `/`), so nothing a\nload writes changes for it. The component at `field`'s place in the `row_key` of the mapping\nthat read the row (of its root mapping, for a nested one: the source's row its records come\nfrom) is held when it is one of `values`, each read as the field is read (trimmed), or starts\nwith one of `prefixes`, as given. A mapping whose `row_key` doesn't name `field`, or names\nnone, holds none of the source's rows, and neither does a key of another shape. The\n`row_key` read is the request's `mappings_toml`'s, the load's own version's, which wrote\nevery row of the load.\n\nIn JSON, `{\"source\", \"field\", \"values\": [...]}` or `{\"source\", \"field\", \"prefixes\": [...]}`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "The row-key field that tells a row's item, as a mapping's `row_key` names it: a row is\nheld by the component of its key at that field's place (for a nested mapping, in its\nroot mapping's part of the key). A mapping of the source whose `row_key` lacks it holds\nnone of its rows.",
+          "type": "string"
+        },
+        "prefixes": {
+          "description": "Rows whose field starts with one of these, as given, each ending with the separator\nthat ends the item (`C1:`); never empty text, which would hold every row. Empty: none.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "source": {
+          "description": "The source, by the id mappings read it by; not in `sources`, and named once among\n`rows`.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Rows whose field is one of these, each trimmed and read as the field is before it is\ncompared. Empty: none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "values"
+          ]
+        },
+        {
+          "required": [
+            "prefixes"
+          ]
+        }
+      ],
+      "required": [
+        "source",
+        "field"
+      ]
+    },
     "HelixTarget": {
       "description": "Where the graph is written: the backend's proxy for one Helix database.",
       "type": "object",
@@ -472,6 +726,27 @@
         "token",
         "max_request_bytes",
         "timeout_secs"
+      ]
+    },
+    "KeyValues": {
+      "description": "A key's plain values: the value, or an object of each key property's value.",
+      "anyOf": [
+        {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "minProperties": 1
+        }
       ]
     },
     "LoadId": {
@@ -530,17 +805,38 @@
           "description": "Greatest first.",
           "type": "boolean",
           "default": false
-        },
-        "prop": {
-          "description": "The property, or `name`.",
-          "type": "string"
         }
       },
-      "additionalProperties": false,
+      "oneOf": [
+        {
+          "description": "A property.",
+          "type": "object",
+          "properties": {
+            "prop": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prop"
+          ]
+        },
+        {
+          "description": "A number from two properties.",
+          "type": "object",
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "required": [
+            "expr"
+          ]
+        }
+      ],
       "required": [
-        "at",
-        "prop"
-      ]
+        "at"
+      ],
+      "unevaluatedProperties": false
     },
     "PatternRead": {
       "description": "The facts of `pred` whose bound arguments are these entities.",
@@ -552,7 +848,7 @@
           "items": {
             "anyOf": [
               {
-                "$ref": "#/$defs/EntityRef"
+                "$ref": "#/$defs/EntityLookup"
               },
               {
                 "type": "null"
@@ -616,7 +912,7 @@
           "type": "object",
           "properties": {
             "entity": {
-              "$ref": "#/$defs/EntityRef"
+              "$ref": "#/$defs/EntityLookup"
             }
           },
           "additionalProperties": false,
@@ -674,6 +970,19 @@
           "additionalProperties": false,
           "required": [
             "evidence"
+          ]
+        },
+        {
+          "description": "The version as the reader sees it: for a reader that holds only some of the load's\nsources, its files without what they don't fill.",
+          "type": "object",
+          "properties": {
+            "view": {
+              "$ref": "#/$defs/ViewRead"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "view"
           ]
         },
         {
@@ -816,8 +1125,14 @@
           "default": 50,
           "minimum": 0
         },
+        "offset": {
+          "description": "How many rows, in order, to pass over first: the next page's is this page's plus its\n`limit`. At most 10,000.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
         "order_by": {
-          "description": "The order: a property of a position the columns name, then the entities; by the\nentities alone if `null`.",
+          "description": "The order: a property of a position the columns name, then a text start's rank, then\nthe entities.",
           "anyOf": [
             {
               "$ref": "#/$defs/OrderBy"
@@ -839,7 +1154,7 @@
       "type": "object",
       "properties": {
         "ids": {
-          "description": "Only these entities, by their stored identity (a named type's normalized name, a\nkeyed type's key encoding), at most 1,000; every entity of the type if `null`.",
+          "description": "Only these entities, by their ids as reads return them, at most 1,000; every entity of\nthe type if `null`.",
           "type": [
             "array",
             "null"
@@ -849,8 +1164,19 @@
             "type": "string"
           }
         },
+        "keys": {
+          "description": "Only these, by their keys' plain values, at most 1,000.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/KeyValues"
+          },
+          "maxItems": 1000
+        },
         "text": {
-          "description": "A text search of the type's names, over what rows and documents created alike: the\nquery starts from its best 100 matches by score, so it finds names that share words\nwith the text rather than testing them (use `where` with `contains` for that). At most\n256 bytes, with a word to search for; not with `ids`, and only for a type with names.",
+          "description": "A search of the type's names, key and identifiers, over rows and documents alike: the\nquery starts from its best 100 matches, exact ones first, then names it begins, then\nshared words; rows keep that order unless `order_by`. It finds rather than tests (use\n`where` with `contains` for that). At most 256 bytes; not with `ids` or `keys`.",
           "type": [
             "string",
             "null"
@@ -909,6 +1235,11 @@
         "to"
       ]
     },
+    "ViewRead": {
+      "description": "A read of the version as the reader sees it.",
+      "type": "object",
+      "additionalProperties": false
+    },
     "ViolationsRead": {
       "description": "A page of stored violation records, in key order.",
       "type": "object",
@@ -933,7 +1264,7 @@
           "description": "Only those naming this entity.",
           "anyOf": [
             {
-              "$ref": "#/$defs/EntityRef"
+              "$ref": "#/$defs/EntityLookup"
             },
             {
               "type": "null"
@@ -950,6 +1281,76 @@
         }
       },
       "additionalProperties": false
+    },
+    "Visibility": {
+      "description": "What a reader holds of a load, as whoever serves it works out from its grants.",
+      "type": "object",
+      "properties": {
+        "documents": {
+          "description": "The load's documents it holds.",
+          "$ref": "#/$defs/DocumentAccess",
+          "default": "all"
+        },
+        "enrichment": {
+          "description": "Whether it holds People enrichment's profiles.",
+          "type": "boolean",
+          "default": false
+        },
+        "rows": {
+          "description": "The tables it holds only some rows of, each told by a field of their row key\n([`HeldRows`]). A source is held whole (`sources`) or by its rows, never both, and is\nnamed here once.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HeldRows"
+          }
+        },
+        "sets": {
+          "description": "The document sets it holds a document of: a route that reads only other sets reads\nnothing it holds.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "sources": {
+          "description": "The tables and table files it holds, by the ids mappings read them by.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "withheld": {
+          "description": "Properties someone decided from documents it doesn't hold.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/WithheldProp"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WithheldProp": {
+      "description": "A property a reader doesn't see at all.",
+      "type": "object",
+      "properties": {
+        "prop": {
+          "description": "The property.",
+          "type": "string"
+        },
+        "type": {
+          "description": "The type.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "prop"
+      ]
     }
   }
 }

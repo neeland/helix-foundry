@@ -60,18 +60,52 @@ type AskRequest struct {
 	// Focus is the entity the user asked it about, if any. The agent reads it
 	// before the first step; one the load doesn't hold is said so in the
 	// question, which still runs.
-	Focus *EntityRef `json:"focus,omitempty"`
+	Focus *EntityLookup `json:"focus,omitempty"`
 	// History is the thread's earlier answered turns, oldest first, at most
 	// MaxAskHistory. Never nil: the schema needs an array.
 	History []AskTurn `json:"history"`
 	// Helix is the question's read-only proxy.
 	Helix HelixTarget `json:"helix"`
-	// AsOf is when the question was asked (RFC 3339), the `today` its rules see.
-	AsOf   string `json:"as_of"`
-	Limits Limits `json:"limits"`
+	// Visibility is what the asker holds of the load, when it isn't everything.
+	Visibility *Visibility `json:"visibility,omitempty"`
+	// AskedAt is when the question was asked (RFC 3339), the `today` its rules see.
+	AskedAt string `json:"asked_at"`
+	// ValidAt is the day the question is answered as of (YYYY-MM-DD, not after
+	// AskedAt), empty for now (contract 4.28.0): the engine reads entities as
+	// they were then and refuses the reads that can only show the load now.
+	ValidAt string    `json:"valid_at,omitempty"`
+	Limits  AskLimits `json:"limits"`
 	// Models is the question's model, resolved for the workspace; the key
 	// goes in the call's metadata.
 	Models AskModels `json:"models"`
+}
+
+// AskLimits are the hard caps on one question: its spend, model calls and
+// wall time, as a turn's Limits, and what each of its reads of the graph may
+// spend.
+type AskLimits struct {
+	MaxUSD      float64 `json:"max_usd"`
+	MaxSteps    uint32  `json:"max_steps"`
+	MaxWallSecs uint64  `json:"max_wall_secs"`
+	// Read is always sent: the agent reads with the caps Foundry is
+	// configured with, never defaults of its own.
+	Read AskReadLimits `json:"read"`
+}
+
+// AskReadLimits cap each read of the graph a question makes: a tool call's
+// read and each of the load profile's. Both are at least 1. A read stopped
+// at one fails its step, its error naming the field and its value. A
+// helix_query read runs inside Helix, past both: HelixTarget.TimeoutSecs and
+// the question's wall time bound it.
+type AskReadLimits struct {
+	// WallMS is one read's wall time, in milliseconds, at most the
+	// question's MaxWallSecs, which the agent refuses past. Each Helix
+	// request of the read also ends at HelixTarget.TimeoutSecs.
+	WallMS uint64 `json:"wall_ms"`
+	// ScanEntities is how many matches a query read may read into memory
+	// before it is too broad. What runs inside Helix (a count, a group count,
+	// an ungrouped aggregate) reads none.
+	ScanEntities uint64 `json:"scan_entities"`
 }
 
 // EntityRef is one entity of a load: its type, and its identity in the load,
@@ -84,16 +118,90 @@ type EntityRef struct {
 
 func (e EntityRef) whole() bool { return e.Type != "" && e.ID != "" }
 
-// ParseFocus reads what a question is asked about: exactly
-// {"type": ..., "id": ...}, both set.
-func ParseFocus(raw string) (EntityRef, error) {
+// EntityLookup is an entity as a request names one (contract 4.27.0): its type
+// and exactly one of its id as reads return it, its key's plain values (Key: the
+// value alone, a string or an integer, for a key of one property, or an object
+// of each key property's value) or a name in any spelling. With a key or a name
+// the type may be left out: the engine finds the entity among every type, and
+// refuses a value several entities share, naming them.
+type EntityLookup struct {
+	Type string          `json:"type,omitempty"`
+	ID   string          `json:"id,omitempty"`
+	Key  json.RawMessage `json:"key,omitempty"`
+	Name string          `json:"name,omitempty"`
+}
+
+// errFocus says what a focus may be.
+var errFocus = errors.New(`a focus is {"type", "id"}, {"type"?, "key"} or {"type"?, "name"}: ` +
+	`exactly one of id, key and name, an id with its type, a key a string, an integer or an object of them`)
+
+// ParseFocus reads what a question is asked about: an EntityLookup, its
+// shape checked here and what it names resolved by the engine.
+//
+//	ParseFocus(`{"type": "Customer", "id": "scus_1"}`) // by its id
+//	ParseFocus(`{"type": "Site", "key": "app.example.com"}`) // by its key's plain value
+//	ParseFocus(`{"name": "Acme Corp"}`) // by a name, among every type
+func ParseFocus(raw string) (EntityLookup, error) {
 	d := json.NewDecoder(strings.NewReader(raw))
 	d.DisallowUnknownFields()
-	var focus EntityRef
-	if err := d.Decode(&focus); err != nil || d.More() || !focus.whole() {
-		return EntityRef{}, errors.New(`a focus is {"type": ..., "id": ...}, both set`)
+	var focus EntityLookup
+	if err := d.Decode(&focus); err != nil || d.More() {
+		return EntityLookup{}, errFocus
+	}
+	// A type or an id given empty is refused, as the engine refuses it, not read as left out.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &fields) != nil {
+		return EntityLookup{}, errFocus
+	}
+	for _, field := range []string{"type", "id"} {
+		if v, ok := fields[field]; ok && string(v) == `""` {
+			return EntityLookup{}, errFocus
+		}
+	}
+	given := 0
+	for _, set := range []bool{focus.ID != "", focus.Key != nil, focus.Name != ""} {
+		if set {
+			given++
+		}
+	}
+	switch {
+	case given != 1,
+		focus.ID != "" && focus.Type == "",
+		focus.Name != "" && strings.TrimSpace(focus.Name) == "",
+		focus.Key != nil && !keyValues(focus.Key):
+		return EntityLookup{}, errFocus
 	}
 	return focus, nil
+}
+
+// keyValues is whether raw is a key's plain values: a string, an integer, or a
+// non-empty object of them.
+func keyValues(raw json.RawMessage) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	var v any
+	if d.Decode(&v) != nil {
+		return false
+	}
+	scalar := func(v any) bool {
+		switch v := v.(type) {
+		case string:
+			return true
+		case json.Number:
+			_, err := v.Int64()
+			return err == nil
+		}
+		return false
+	}
+	if obj, ok := v.(map[string]any); ok {
+		for _, value := range obj {
+			if !scalar(value) {
+				return false
+			}
+		}
+		return len(obj) > 0
+	}
+	return scalar(v)
 }
 
 // CatalogKind is what a source in the catalog is.
@@ -476,7 +584,7 @@ type AskQuery struct {
 // evidence or exactly one whole target (a row with a key, but a People
 // enrichment row without one; a version with its transaction, its time and
 // exactly one whole thing it is of), a marker cited twice, two queries of
-// one evidence, an output that isn't a query answer, and a visual
+// one evidence, an output DecodeQueryOutput refuses, and a visual
 // checkVisuals refuses. A result of a
 // contract before 3.11.0 reads as one with no outputs and no visuals.
 func DecodeAskResult(data []byte) (AskResult, error) {
@@ -552,7 +660,7 @@ func DecodeAskResult(data []byte) (AskResult, error) {
 		}
 		if isNull(q.Output) {
 			q.Output = nil
-		} else if err := checkOutput(q.Output); err != nil {
+		} else if _, err := DecodeQueryOutput(q.Output); err != nil {
 			return AskResult{}, fmt.Errorf("query %s's output: %w", q.EvidenceID, err)
 		}
 		outputs[q.EvidenceID] = q.Output != nil
@@ -595,12 +703,84 @@ func (a AskAnswer) checkVisuals(outputs map[string]bool) error {
 	return nil
 }
 
-// checkOutput checks a recorded output is the Read call's query answer of a
-// kind this contract names, with the fields its kind needs and at most
-// maxOutputRows rows or maxOutputGroups groups, and that its cut, if any, is
-// text. Cells and group values are left as the agent wrote them: the website
-// shows them as text.
-func checkOutput(raw json.RawMessage) error {
+// QueryOutput is a query's recorded output (AskQuery.Output) as
+// DecodeQueryOutput reads it: the Read call's query answer, one of
+// RowsOutput, CountOutput, AggregateOutput, GroupCountOutput and
+// GroupedAggregateOutput. Cells and group values are kept as the agent
+// wrote them, data to show only as text; Cut, when not empty, says what the
+// agent left out.
+type QueryOutput interface{ queryOutput() }
+
+// RowsOutput is rows, at most 200, and how many distinct rows there are.
+type RowsOutput struct {
+	Rows  []OutputRow
+	Total uint64
+	Cut   string
+}
+
+// OutputRow is one row: its cells and the edges it went along, as written.
+type OutputRow struct {
+	Cells []json.RawMessage
+	Edges []json.RawMessage
+}
+
+// CountOutput is how many distinct entities there are at a position.
+type CountOutput struct {
+	Count uint64
+	Cut   string
+}
+
+// AggregateOutput is an aggregate over a position's entities: nil for a
+// mean, least or greatest of no values; over Values values, Skipped of the
+// entities having had no value of a computed measure.
+type AggregateOutput struct {
+	Value   *float64
+	Values  uint64
+	Skipped uint64
+	Cut     string
+}
+
+// GroupCountOutput is counts by value, at most 100 groups, of TotalGroups.
+type GroupCountOutput struct {
+	Groups      []GroupCount
+	TotalGroups uint64
+	Cut         string
+}
+
+// GroupCount is one group's value, as written (null for none), and count.
+type GroupCount struct {
+	Value json.RawMessage
+	Count uint64
+}
+
+// GroupedAggregateOutput is an aggregate by value, at most 100 groups, of
+// TotalGroups.
+type GroupedAggregateOutput struct {
+	Groups      []GroupAggregate
+	TotalGroups uint64
+	Cut         string
+}
+
+// GroupAggregate is one group's value, as written (null for none), and its
+// aggregate (nil as AggregateOutput's) over Values values.
+type GroupAggregate struct {
+	Value     json.RawMessage
+	Aggregate *float64
+	Values    uint64
+	Skipped   uint64
+}
+
+func (RowsOutput) queryOutput()             {}
+func (CountOutput) queryOutput()            {}
+func (AggregateOutput) queryOutput()        {}
+func (GroupCountOutput) queryOutput()       {}
+func (GroupedAggregateOutput) queryOutput() {}
+
+// DecodeQueryOutput reads a recorded output, refusing one that isn't the
+// Read call's query answer of a kind this contract names, with the fields
+// its kind needs and at most maxOutputRows rows or maxOutputGroups groups,
+// or whose cut, if any, isn't text.
+func DecodeQueryOutput(raw json.RawMessage) (QueryOutput, error) {
 	type queryAnswer struct {
 		Kind string `json:"kind"`
 		Rows *[]struct {
@@ -612,58 +792,76 @@ func checkOutput(raw json.RawMessage) error {
 			Count     *uint64         `json:"count"`
 			Aggregate json.RawMessage `json:"aggregate"`
 			Values    *uint64         `json:"values"`
+			Skipped   uint64          `json:"skipped"`
 		} `json:"groups"`
 		Total       *uint64         `json:"total"`
 		Count       *uint64         `json:"count"`
 		TotalGroups *uint64         `json:"total_groups"`
 		Value       json.RawMessage `json:"value"`
 		Values      *uint64         `json:"values"`
-		Cut         *string         `json:"cut"`
+		Skipped     uint64          `json:"skipped"`
+		Cut         string          `json:"cut"`
 	}
 	var o queryAnswer
 	if err := json.Unmarshal(raw, &o); err != nil {
-		return err
+		return nil, err
 	}
 	// number is a field that is there, a number or null.
-	number := func(raw json.RawMessage) bool {
+	number := func(raw json.RawMessage) (*float64, bool) {
 		var n *float64
-		return len(raw) > 0 && json.Unmarshal(raw, &n) == nil
+		return n, len(raw) > 0 && json.Unmarshal(raw, &n) == nil
 	}
 	switch o.Kind {
 	case "rows":
 		if o.Rows == nil || o.Total == nil || len(*o.Rows) > maxOutputRows {
-			return fmt.Errorf("rows are not at most %d rows and their total", maxOutputRows)
+			return nil, fmt.Errorf("rows are not at most %d rows and their total", maxOutputRows)
 		}
+		out := RowsOutput{Rows: make([]OutputRow, 0, len(*o.Rows)), Total: *o.Total, Cut: o.Cut}
 		for i, row := range *o.Rows {
 			if row.Cells == nil || row.Edges == nil {
-				return fmt.Errorf("row %d lacks its cells or edges", i)
+				return nil, fmt.Errorf("row %d lacks its cells or edges", i)
 			}
+			out.Rows = append(out.Rows, OutputRow{Cells: *row.Cells, Edges: *row.Edges})
 		}
+		return out, nil
 	case "count":
 		if o.Count == nil {
-			return errors.New("a count lacks its count")
+			return nil, errors.New("a count lacks its count")
 		}
+		return CountOutput{Count: *o.Count, Cut: o.Cut}, nil
 	case "aggregate":
-		if !number(o.Value) || o.Values == nil {
-			return errors.New("an aggregate lacks its value or values")
+		value, ok := number(o.Value)
+		if !ok || o.Values == nil {
+			return nil, errors.New("an aggregate lacks its value or values")
 		}
+		return AggregateOutput{Value: value, Values: *o.Values, Skipped: o.Skipped, Cut: o.Cut}, nil
 	case "group_count", "grouped_aggregate":
 		if o.Groups == nil || o.TotalGroups == nil || len(*o.Groups) > maxOutputGroups {
-			return fmt.Errorf("%s is not at most %d groups and their total", o.Kind, maxOutputGroups)
+			return nil, fmt.Errorf("%s is not at most %d groups and their total", o.Kind, maxOutputGroups)
 		}
+		counts := GroupCountOutput{Groups: make([]GroupCount, 0, len(*o.Groups)), TotalGroups: *o.TotalGroups, Cut: o.Cut}
+		aggregates := GroupedAggregateOutput{Groups: make([]GroupAggregate, 0, len(*o.Groups)), TotalGroups: *o.TotalGroups, Cut: o.Cut}
 		for i, g := range *o.Groups {
+			aggregate, isNumber := number(g.Aggregate)
 			whole := len(g.Value) > 0 && g.Count != nil
 			if o.Kind == "grouped_aggregate" {
-				whole = len(g.Value) > 0 && number(g.Aggregate) && g.Values != nil
+				whole = len(g.Value) > 0 && isNumber && g.Values != nil
 			}
 			if !whole {
-				return fmt.Errorf("%s group %d is not whole", o.Kind, i)
+				return nil, fmt.Errorf("%s group %d is not whole", o.Kind, i)
+			}
+			if o.Kind == "group_count" {
+				counts.Groups = append(counts.Groups, GroupCount{Value: g.Value, Count: *g.Count})
+			} else {
+				aggregates.Groups = append(aggregates.Groups, GroupAggregate{Value: g.Value, Aggregate: aggregate, Values: *g.Values, Skipped: g.Skipped})
 			}
 		}
-	default:
-		return fmt.Errorf("unknown kind %q", o.Kind)
+		if o.Kind == "group_count" {
+			return counts, nil
+		}
+		return aggregates, nil
 	}
-	return nil
+	return nil, fmt.Errorf("unknown kind %q", o.Kind)
 }
 
 // validate checks exactly one target is set, and that it is whole: a
@@ -779,6 +977,42 @@ func AnswerText(result json.RawMessage) string {
 		blocks = append(blocks, shown[i]...)
 	}
 	return strings.Join(blocks, "\n\n")
+}
+
+// VisualOutputs are the outputs a stored result's visuals show, by evidence id,
+// as stored: what a view draws its charts and tables from beside the result
+// WithoutOutputs leaves (ExampleVisualOutputs). A visual whose query recorded
+// no output, a result without visuals, and anything that isn't a result have
+// none (nil).
+func VisualOutputs(result json.RawMessage) map[string]json.RawMessage {
+	var doc struct {
+		Answer struct {
+			Visuals []struct {
+				EvidenceID string `json:"evidence_id"`
+			} `json:"visuals"`
+		} `json:"answer"`
+		Queries []struct {
+			EvidenceID string          `json:"evidence_id"`
+			Output     json.RawMessage `json:"output"`
+		} `json:"queries"`
+	}
+	if json.Unmarshal(result, &doc) != nil {
+		return nil
+	}
+	shown := make(map[string]bool, len(doc.Answer.Visuals))
+	for _, v := range doc.Answer.Visuals {
+		shown[v.EvidenceID] = true
+	}
+	outputs := map[string]json.RawMessage{}
+	for _, q := range doc.Queries {
+		if shown[q.EvidenceID] && len(q.Output) > 0 && string(q.Output) != "null" {
+			outputs[q.EvidenceID] = q.Output
+		}
+	}
+	if len(outputs) == 0 {
+		return nil
+	}
+	return outputs
 }
 
 // WithoutOutputs is a stored result with its queries' outputs left out, for a

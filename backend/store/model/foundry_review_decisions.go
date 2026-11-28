@@ -2,8 +2,12 @@ package model
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/BurntSushi/toml"
+	"golang.org/x/text/unicode/norm"
 	"math"
 	"slices"
 	"strconv"
@@ -11,23 +15,40 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/BurntSushi/toml"
-	"golang.org/x/text/unicode/norm"
 )
 
-// FoundryReviewDecisionKind selects one of the two decision shapes.
+// FoundryReviewDecisionKind selects one of the decision shapes.
 type FoundryReviewDecisionKind string
 
 const (
 	FoundryReviewResolve FoundryReviewDecisionKind = "resolve"
 	FoundryReviewProp    FoundryReviewDecisionKind = "prop"
+	FoundryReviewRelease FoundryReviewDecisionKind = "release"
+	FoundryReviewReject  FoundryReviewDecisionKind = "reject"
+	// FoundryReviewWithdraw is a release a person took back after a load may
+	// have written it (contract 4.16.0): the release as it was sent, same id,
+	// time, claim, place and statement, with this kind. Only a load's list
+	// holds one (foundry_load_decisions), in place of that load's copy of the
+	// release, which an Extract sends with its document as the engine's
+	// `withdraw` decision: what the release wrote is taken back, and the claim
+	// is held again. The ontology keeps no decision for it, so no later load
+	// reads the approval.
+	FoundryReviewWithdraw FoundryReviewDecisionKind = "withdraw"
 )
 
 // FoundryReviewDecision is an ontology-wide override, applied from the next
-// load. Resolve identifies a document name; a nil EntityKey means not in data.
+// load; a release also joins the current load's list as it is settled, and a
+// resend job applies it there (store.SettleFoundryReviews). Resolve identifies a
+// document name; a nil EntityKey means not in data.
 // Prop identifies an entity property and carries a JSON scalar (including null).
-// Validate guards this sum type at every storage boundary.
+// Release identifies one review of a document holding a claim back, by its
+// ClaimKey and ClaimSpan: a person's word that what it states holds, bound by
+// StatementHash to what they read. It names no type, as what it writes is the
+// engine's to read from the document. Reject identifies a review as a
+// release does, and is a person's word that what it states is wrong: it
+// goes to no engine and no load's list, and a claim has a release or a
+// reject, never both (store.SettleFoundryReviews). Validate guards this sum
+// type at every storage boundary.
 type FoundryReviewDecision struct {
 	ID              string
 	OntologyID      string
@@ -38,13 +59,65 @@ type FoundryReviewDecision struct {
 	EntityKey       *string
 	Prop            *string
 	Value           json.RawMessage
+	ClaimKey        *string
+	ClaimSpan       *FoundryClaimSpan
+	StatementHash   *string
 	DecidedByUserID string
 	DecidedAt       time.Time
+	// DocumentIDs are the documents the review quoted, which a prop
+	// decision's value came from; settling records them, and nothing reads
+	// them back into the decision.
+	DocumentIDs []string
+	// Applied is what became of the decision in the ontology's current load,
+	// which ListFoundryReviewDecisions and store.SettleFoundryReviews read: nil
+	// when that load's list doesn't hold it, or no job has reported on it.
+	Applied *FoundryDecisionApplied
+	// Drawn is how the review queue showed the card the decision was made
+	// on; nil for one made elsewhere. Only foundry_review_decisions keeps
+	// it: no load's list or Extract carries it.
+	Drawn *FoundryReviewDrawn
+}
+
+// FoundryReviewDrawn is how the review queue showed a card: in its order of
+// facts written, or drawn at random from a score band to measure precision.
+type FoundryReviewDrawn string
+
+const (
+	FoundryDrawnRanked FoundryReviewDrawn = "ranked"
+	FoundryDrawnRandom FoundryReviewDrawn = "random"
+)
+
+// ParseFoundryReviewDrawn reads a settle's drawn: empty is none (a decision
+// made outside the queue), and anything but ranked or random is refused.
+func ParseFoundryReviewDrawn(s string) (*FoundryReviewDrawn, error) {
+	switch d := FoundryReviewDrawn(s); d {
+	case "":
+		return nil, nil
+	case FoundryDrawnRanked, FoundryDrawnRandom:
+		return &d, nil
+	default:
+		return nil, fmt.Errorf("drawn must be ranked or random, not %q", s)
+	}
 }
 
 func (d FoundryReviewDecision) Validate() error {
 	nonempty := func(s *string) bool { return s != nil && *s != "" }
-	if d.ID == "" || d.OntologyID == "" || d.Type == "" || d.DecidedByUserID == "" {
+	if d.ID == "" || d.OntologyID == "" || d.DecidedByUserID == "" {
+		return fmt.Errorf("decision identity and actor are required")
+	}
+	if d.Drawn != nil {
+		if _, err := ParseFoundryReviewDrawn(string(*d.Drawn)); err != nil || *d.Drawn == "" {
+			return fmt.Errorf("invalid drawn %q", *d.Drawn)
+		}
+	}
+	if d.OfClaim() {
+		if d.Type != "" || !nonempty(d.DocID) || !foundrySHA256(d.ClaimKey) || !foundrySHA256(d.StatementHash) || d.ClaimSpan == nil || d.ClaimSpan.Start >= d.ClaimSpan.End ||
+			d.NormName != nil || d.EntityKey != nil || d.Prop != nil || len(d.Value) != 0 {
+			return fmt.Errorf("invalid %s decision", d.Kind)
+		}
+		return nil
+	}
+	if d.Type == "" || d.ClaimKey != nil || d.ClaimSpan != nil || d.StatementHash != nil {
 		return fmt.Errorf("decision identity and actor are required")
 	}
 	switch d.Kind {
@@ -68,6 +141,40 @@ func (d FoundryReviewDecision) Validate() error {
 		return fmt.Errorf("unknown decision kind %q", d.Kind)
 	}
 	return nil
+}
+
+// OfClaim reports a decision on one review of a held claim, which it names
+// by its document, its claim's key and its quote's place: a release, a
+// reject, or a release taken back (a withdraw).
+func (d FoundryReviewDecision) OfClaim() bool {
+	return d.Kind == FoundryReviewRelease || d.Kind == FoundryReviewReject || d.Kind == FoundryReviewWithdraw
+}
+
+// FoundryClaimSpan is where a review's quote is in its document, as the engine
+// keeps it: its section, and its byte range in the section.
+type FoundryClaimSpan struct {
+	Section, Start, End uint32
+}
+
+// FoundryStatementHash is what binds a release to the claim a person read: the
+// SHA-256, in lowercase hexadecimal, of the review's link and stored statement,
+// which the card shows. The engine reads the same (held::Statement::hash), and
+// so does the site (reviews/model.ts statementHash).
+func FoundryStatementHash(link, statement string) string {
+	sum := sha256.Sum256([]byte(link + "\x1f" + statement))
+	return hex.EncodeToString(sum[:])
+}
+
+// foundrySHA256 reports whether hash is one the engine takes
+// (held::ClaimKey::parse, held::StatementHash::parse): 64 lowercase hexadecimal
+// digits. One it doesn't fails the whole Extract, so none is stored.
+func foundrySHA256(hash *string) bool {
+	if hash == nil || len(*hash) != 64 {
+		return false
+	}
+	return strings.IndexFunc(*hash, func(r rune) bool {
+		return !('0' <= r && r <= '9' || 'a' <= r && r <= 'f')
+	}) < 0
 }
 
 // FoundryPropType is a property's declared type in an ontology's TOML
@@ -100,6 +207,25 @@ func FoundryDecisionTypes(ontologyTOML string) (map[string]FoundryDecisionType, 
 	return schema.Types, err
 }
 
+// FoundryOneValuedLink reports whether an ontology TOML declares link as a
+// link that holds one value (`cardinality = "one"`; the engine's default is
+// "many", schema::Cardinality). A missing link holds none. Invalid TOML fails
+// closed.
+//
+// From contract 4.14.0 a person's approval of a held claim of such a link is
+// a decision of what it holds, so a claim held as `conflict` there can be
+// approved; on any other link a `conflict` is a property that differs from
+// the fact the graph holds, which an approval can't change.
+func FoundryOneValuedLink(ontologyTOML, link string) (bool, error) {
+	var schema struct {
+		Links map[string]struct{ Cardinality string }
+	}
+	if _, err := toml.Decode(ontologyTOML, &schema); err != nil {
+		return false, err
+	}
+	return schema.Links[link].Cardinality == "one", nil
+}
+
 // Fits reports whether the ontology of types still takes d as the engine
 // checks an Extract's decisions (decision::Decisions::validate), which
 // refuses the whole request over one that doesn't: d's type is there, its
@@ -108,6 +234,10 @@ func FoundryDecisionTypes(ontologyTOML string) (map[string]FoundryDecisionType, 
 // parses as the prop's type. A version that changes a prop's type, or a
 // type's key, leaves decisions that no longer fit.
 func (d FoundryReviewDecision) Fits(types map[string]FoundryDecisionType) bool {
+	// A decision on a claim names no type: any version takes it.
+	if d.OfClaim() {
+		return d.Validate() == nil
+	}
 	ty, ok := types[d.Type]
 	if !ok || d.Validate() != nil || d.EntityKey != nil && !ty.Identifies(*d.EntityKey) {
 		return false
@@ -129,7 +259,9 @@ func (d FoundryReviewDecision) Fits(types map[string]FoundryDecisionType) bool {
 // normalized name, whose entity_key the type's identity no longer reads (a
 // key changed since it was settled). The engine keeps that resolve
 // (decision::Choice::Stale), so its name is reviewed again rather than
-// matched another way, and counts it in stale_decisions.
+// matched another way, and counts it in stale_decisions. A reject fits every
+// version, so no version prunes it, and is sent with no Extract: no load's
+// list holds one.
 func (d FoundryReviewDecision) Extractable(types map[string]FoundryDecisionType) bool {
 	if d.Kind != FoundryReviewResolve {
 		return d.Fits(types)
@@ -279,8 +411,8 @@ func decodeFoundryKey(encoded string) ([]foundryKeyValue, bool) {
 // float. Strings are trimmed and must not be empty; a date is YYYY, YYYY-MM
 // or YYYY-MM-DD with a real month and day; a datetime is RFC 3339 whose UTC
 // year has four digits. It returns the value as the engine keeps it: a
-// trimmed string, or a datetime in UTC with its fraction in groups of
-// three; an error is a value the engine refuses.
+// trimmed string, or a datetime in UTC truncated to the millisecond
+// (foundryDateTime); an error is a value the engine refuses.
 func (ty FoundryPropType) DecisionValue(raw json.RawMessage) (json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -373,9 +505,15 @@ func foundryISODate(value string) bool {
 	return ok && day >= 1 && time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC).Day() == day
 }
 
-// foundryDateTime is an RFC 3339 instant as schema keeps a datetime: in UTC,
-// written with Z and as many fractional digits as it needs in groups of
-// three; false when it isn't one, or its UTC year doesn't have four digits.
+// foundryDateTime is an RFC 3339 instant as schema keeps a datetime
+// (schema::Instant, which Helix stores as its DateTime): in UTC, truncated to
+// the millisecond, written with Z and no fraction when that millisecond is 0,
+// else three digits (Instant's Display, chrono's AutoSi of a millisecond);
+// false when it isn't one, or its UTC year doesn't have four digits. It is
+// the one canonical form: decision values are written in it, and
+// decodeFoundryKey requires a key's datetime to be in it already, so an
+// entity_key the engine wrote before it kept datetimes to the millisecond
+// (with a finer fraction) names no entity.
 func foundryDateTime(value string) (string, bool) {
 	t, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {
@@ -386,14 +524,10 @@ func foundryDateTime(value string) (string, bool) {
 		return "", false
 	}
 	fraction := ""
-	switch ns := utc.Nanosecond(); {
-	case ns == 0:
-	case ns%1_000_000 == 0:
-		fraction = fmt.Sprintf(".%03d", ns/1_000_000)
-	case ns%1_000 == 0:
-		fraction = fmt.Sprintf(".%06d", ns/1_000)
-	default:
-		fraction = fmt.Sprintf(".%09d", ns)
+	// Nanosecond is within the second and never negative, so dividing floors,
+	// before 1970 too, as timestamp_millis does.
+	if ms := utc.Nanosecond() / 1_000_000; ms != 0 {
+		fraction = fmt.Sprintf(".%03d", ms)
 	}
 	return utc.Format("2006-01-02T15:04:05") + fraction + "Z", true
 }
@@ -435,4 +569,77 @@ func FoundryNormName(name string) string {
 		}
 	}
 	return strings.TrimSuffix(string(out), " ")
+}
+
+// FoundrySettle is one item of a batch settle (store.SettleFoundryReviews):
+// a decision read from a review, and, for a resolve, how the load the review
+// was read from holds its name. Name is set exactly when D is a resolve
+// (Validate).
+type FoundrySettle struct {
+	D    *FoundryReviewDecision
+	Name FoundryNameLink
+}
+
+// FoundryNameLink is how the reviewed load holds a resolve's name: exactly
+// one of FoundryNameAsking and FoundryNameLinked, so a name can't be both.
+type FoundryNameLink interface{ foundryNameLink() }
+
+// FoundryNameAsking: the load links the name to no one yet, and its reviews
+// ask about it. Documents are the other documents whose reviews ask about it,
+// which an alias reaches when they are sent again (contract 4.22.0); "not in
+// data" names none.
+type FoundryNameAsking struct{ Documents []string }
+
+// FoundryNameLinked: the load links the name already (adjudicated,
+// legal_form, part_name, own_name), so the decision is the next load's while
+// that load is current: the engine would say bound.
+type FoundryNameLinked struct{}
+
+func (FoundryNameAsking) foundryNameLink() {}
+func (FoundryNameLinked) foundryNameLink() {}
+
+// Validate checks the decision, and that a resolve, and only a resolve, says
+// how its load holds its name. A withdraw is no person's decision to settle.
+func (s FoundrySettle) Validate() error {
+	if s.D == nil {
+		return fmt.Errorf("a settle needs its decision")
+	}
+	if err := s.D.Validate(); err != nil {
+		return err
+	}
+	if s.D.Kind == FoundryReviewWithdraw {
+		return fmt.Errorf("a withdraw is not settled")
+	}
+	if (s.Name != nil) != (s.D.Kind == FoundryReviewResolve) {
+		return fmt.Errorf("decision %s: a resolve, and only a resolve, says how its load holds the name", s.D.ID)
+	}
+	return nil
+}
+
+// FoundrySettleReason is why one item of a batch settle was refused: a
+// closed set, named as the API's FoundryReviewSettleRefusalReason.
+type FoundrySettleReason int
+
+const (
+	// FoundrySettleStale: the load or the review reads differently now (the
+	// current load changed, or its version no longer takes the decision).
+	FoundrySettleStale FoundrySettleReason = iota + 1
+	// FoundrySettleDecided: another person decided the card (expect open).
+	FoundrySettleDecided
+	// FoundrySettleFull: the ontology holds the most value decisions a load
+	// can be sent.
+	FoundrySettleFull
+	// FoundrySettleInvalid: this choice can't settle this review.
+	FoundrySettleInvalid
+	// FoundrySettleNotFound: the load holds no such review.
+	FoundrySettleNotFound
+)
+
+// FoundrySettleRefusal is one refused item: why (Reason), the error a single
+// settle answers with (Err), and for FoundrySettleDecided the decision that
+// decided it.
+type FoundrySettleRefusal struct {
+	Reason  FoundrySettleReason
+	Err     error
+	Decided *FoundryReviewDecision
 }

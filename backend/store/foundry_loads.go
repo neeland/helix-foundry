@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/helixdb/helix-foundry/backend/store/model"
+	"strings"
 	"time"
+
+	"github.com/helixdb/helix-foundry/backend/pkg/id"
+	"github.com/helixdb/helix-foundry/backend/store/model"
 )
 
 // FoundryLoadRefusal is why a load can't be made current or deleted now,
@@ -122,6 +125,8 @@ func (s *mysqlDB) isFoundryRefreshJob(ctx context.Context, job *model.FoundryGra
 // for budget: a refresh with none left loads the tables and replays what its
 // documents' saved extractions hold, at $0. An ontology with refresh off or
 // no current load owes nothing any more, and its owed refresh is forgotten.
+// A refresh load is started by the automation run whose sync owed the
+// refresh, when one did (OweFoundryRefreshes), at that sync's depth.
 func (s *mysqlDB) QueueFoundryRefresh(ctx context.Context, workspaceID, ontologyID string, job *model.FoundryGraphJob) (bool, error) {
 	queued := false
 	err := s.WithTx(ctx, func(txDB Store) error {
@@ -153,10 +158,18 @@ func (s *mysqlDB) QueueFoundryRefresh(ctx context.Context, workspaceID, ontology
 			if err := tx.insertFoundryGraphJob(ctx, job); err != nil {
 				return err
 			}
-		} else if err := tx.queueFullFoundryRefresh(ctx, o, versionID, job); err != nil {
-			return err
+		} else {
+			if err := tx.queueFullFoundryRefresh(ctx, o, versionID, job); err != nil {
+				return err
+			}
+			if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_loads l JOIN foundry_ontologies o ON o.id = l.ontology_id
+SET l.started_by_automation_run_id=o.refresh_cause_run_id, l.automation_chain_depth=o.refresh_cause_depth
+WHERE l.id=? AND o.refresh_cause_run_id IS NOT NULL`, job.LoadID); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_ontologies SET refresh_due_at=NULL WHERE id=?`, o.ID); err != nil {
+		if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_ontologies SET refresh_due_at=NULL, refresh_cause_run_id=NULL, refresh_cause_depth=NULL WHERE id=?`,
+			o.ID); err != nil {
 			return err
 		}
 		queued = true
@@ -165,18 +178,294 @@ func (s *mysqlDB) QueueFoundryRefresh(ctx context.Context, workspaceID, ontology
 	return queued, err
 }
 
+// FoundryRebuild is what QueueFoundryRebuild did for one ontology.
+type FoundryRebuild int
+
+const (
+	// FoundryRebuildQueued is a rebuild queued: a refresh load of the current
+	// load's version, which replaces that load once it holds every document
+	// the current load held.
+	FoundryRebuildQueued FoundryRebuild = iota + 1
+	// FoundryRebuildNotOwed is an ontology with no current load, or whose
+	// current load was created at or after the cutover: nothing to rebuild.
+	FoundryRebuildNotOwed
+	// FoundryRebuildUnderWay is an ontology whose live job is a rebuild
+	// already: a refresh load of its current load created at or after the
+	// cutover, by this engine.
+	FoundryRebuildUnderWay
+	// FoundryRebuildBusy is an ontology with another live job: queue it
+	// again once that ends.
+	FoundryRebuildBusy
+	// FoundryRebuildGaveUp is an ontology whose current load
+	// MaxFoundryRebuilds rebuilds ended without replacing: none is queued
+	// again. A load a person starts, or a refresh, still replaces it.
+	FoundryRebuildGaveUp
+	// FoundryRebuildSample is an ontology whose current load is the sample
+	// company's (its version drafted from a sample, package sample): it is
+	// never rebuilt. Its data is fixed, and every datetime in it is to the
+	// minute, which Helix's own conversion types exactly, so a rebuild would
+	// write the same graph again at a model cost. A rebuild of it an earlier
+	// run queued that never started is withdrawn.
+	FoundryRebuildSample
+)
+
+// MaxFoundryRebuilds is how many rebuilds of one current load may end
+// without replacing it (failed, or partial without everything it held)
+// before QueueFoundryRebuild queues no more: each loads every table again,
+// and one that can't succeed (a database that refuses writes, documents
+// with no budget left to read) would do so on every run.
+const MaxFoundryRebuilds = 3
+
+// QueueFoundryRebuild queues a rebuild of the ontology's current load, with
+// job's id, when that load was created before `before`: a full refresh load
+// of its version, as QueueFoundryRefresh queues with apply off, whatever the
+// ontology's refresh setting or when its refresh is due. A refresh loads the
+// tables again, replays the saved extractions of the documents the current
+// load holds (at no model cost unless the engine, its prompts or its models
+// changed), and replaces the current load only once it holds them all
+// (FinishFoundryGraphJob), so a rebuild that fails leaves the load it
+// rebuilds current. It is how loads an earlier engine wrote are written
+// again by this one (RebuildFoundryLoads); its job's client token is
+// model.FoundryRebuildToken and its id.
+//
+// A live apply gives way, as it does to a person's load: it is cancelled,
+// the current load keeps what it wrote, and the ontology owes the refresh
+// again, which runs once the rebuild ends (an apply to the rebuilt load, or
+// to the old one if the rebuild failed). A live delete gives way as to any
+// load (CreateFoundryLoad). Any other live job queues nothing: a refresh of
+// the current load created at or after before is the rebuild
+// (FoundryRebuildUnderWay), any other holds it back (FoundryRebuildBusy), an
+// earlier engine's refresh included, since what it writes is that engine's.
+// Nor does it queue one for a current load created at or after before
+// (FoundryRebuildNotOwed, the rebuild's once it is current), or once
+// MaxFoundryRebuilds rebuilds of the current load ended without replacing
+// it (FoundryRebuildGaveUp; a cancelled one doesn't count), so running it
+// again is safe. A refresh the ontology owes stays owed. ErrNotFound means
+// the ontology is not live.
+//
+// A sample's load is never rebuilt (FoundryRebuildSample). A rebuild of it
+// that is queued and never started is withdrawn: cancelled, and its load,
+// of which nothing reached the database, deleted at once, so no job of it
+// is left in the queue. What a job's end would have queued is queued then:
+// a resend the current load owes, or a delete a load waits for. While the
+// ontology owes an extract, whose budget only a worker knows, the load is
+// left to a delete job instead, whose end queues it. One that started runs
+// to its end (FoundryRebuildUnderWay).
+func (s *mysqlDB) QueueFoundryRebuild(ctx context.Context, workspaceID, ontologyID string, before time.Time,
+	job *model.FoundryGraphJob) (FoundryRebuild, error) {
+	var done FoundryRebuild
+	err := s.WithTx(ctx, func(txDB Store) error {
+		tx := txDB.(*mysqlDB)
+		o, err := tx.lockLiveFoundryOntology(ctx, workspaceID, ontologyID)
+		if err != nil {
+			return err
+		}
+		done = FoundryRebuildNotOwed
+		if o.CurrentLoadID == nil {
+			return nil
+		}
+		var versionID string
+		var createdAt time.Time
+		var sample bool
+		if err := tx.db.QueryRowContext(ctx, `SELECT l.version_id, l.created_at,`+sampleRun+`
+FROM foundry_loads l JOIN foundry_ontology_versions v ON v.id = l.version_id
+LEFT JOIN foundry_ontology_generations g ON g.id = v.generation_id
+WHERE l.id=?`, *o.CurrentLoadID).Scan(&versionID, &createdAt, &sample); err != nil {
+			return fmt.Errorf("read current load %s: %w", *o.CurrentLoadID, err)
+		}
+		if !createdAt.Before(before) {
+			return nil
+		}
+		live, err := tx.liveFoundryGraphJob(ctx, o.ID)
+		if err != nil {
+			return err
+		}
+		if sample {
+			done = FoundryRebuildSample
+			switch {
+			case live == nil || live.ClientToken == nil || !strings.HasPrefix(*live.ClientToken, model.FoundryRebuildToken):
+				return nil
+			case live.Status != model.FoundryGraphJobQueued || live.StartedAt != nil:
+				done = FoundryRebuildUnderWay
+				return nil
+			}
+			if err := tx.cancelLiveFoundryGraphJob(ctx, o.ID, "a sample's load is not rebuilt"); err != nil {
+				return err
+			}
+			// What arrived while it waited was left to its end
+			// (queueAfterFoundryGraphJob), so it is queued now. An owed
+			// extract waits on a budget only a worker knows: the load is
+			// left to a delete job, whose end queues the extract.
+			if o.ExtractOwed {
+				if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_loads SET status='deleting', finished_at=NOW(6)
+WHERE id=? AND status='writing'`, live.LoadID); err != nil {
+					return err
+				}
+				return tx.queueNextFoundryDelete(ctx, o, id.New())
+			}
+			// It never started, so nothing of its load reached the database:
+			// the load is deleted here, with no delete job to wait for.
+			if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_loads SET status='deleted', deleted_at=NOW(6), finished_at=NOW(6)
+WHERE id=? AND status='writing'`, live.LoadID); err != nil {
+				return err
+			}
+			if err := tx.dropFoundryLoadRows(ctx, live.LoadID); err != nil {
+				return err
+			}
+			if queued, err := tx.queueFoundryResend(ctx, o, &model.FoundryGraphJob{ID: id.New()}, 0, true); err != nil || queued {
+				return err
+			}
+			return tx.queueNextFoundryDelete(ctx, o, id.New())
+		}
+		switch {
+		case live == nil, live.Kind == model.FoundryGraphJobDelete:
+		case live.Kind == model.FoundryGraphJobApply:
+			if err := tx.cancelLiveFoundryGraphJob(ctx, o.ID, "a rebuild of the load went first; the refresh runs after it"); err != nil {
+				return err
+			}
+			if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_ontologies SET refresh_due_at=COALESCE(refresh_due_at, NOW(6)) WHERE id=?`,
+				o.ID); err != nil {
+				return err
+			}
+		case live.Kind == model.FoundryGraphJobLoad:
+			done = FoundryRebuildBusy
+			var origin string
+			var refreshes sql.NullString
+			var liveCreated time.Time
+			if err := tx.db.QueryRowContext(ctx, `SELECT origin, refreshes_load_id, created_at FROM foundry_loads WHERE id=?`, live.LoadID).
+				Scan(&origin, &refreshes, &liveCreated); err != nil {
+				return fmt.Errorf("read live load %s: %w", live.LoadID, err)
+			}
+			if origin == string(model.FoundryLoadByRefresh) && refreshes.String == *o.CurrentLoadID && !liveCreated.Before(before) {
+				done = FoundryRebuildUnderWay
+			}
+			return nil
+		default:
+			done = FoundryRebuildBusy
+			return nil
+		}
+		// Every rebuild of the current load that ended did so without
+		// replacing it: one that did would have made a load created since
+		// before current.
+		var ended int
+		if err := tx.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM foundry_load_jobs j JOIN foundry_loads l ON l.id = j.load_id
+WHERE l.ontology_id=? AND l.refreshes_load_id=? AND j.id = l.id AND j.client_token LIKE ? AND j.active_key IS NULL AND j.status<>'cancelled'`,
+			o.ID, *o.CurrentLoadID, model.FoundryRebuildToken+"%").Scan(&ended); err != nil {
+			return fmt.Errorf("count rebuilds of %s: %w", *o.CurrentLoadID, err)
+		}
+		if ended >= MaxFoundryRebuilds {
+			done = FoundryRebuildGaveUp
+			return nil
+		}
+		token := model.FoundryRebuildToken + job.ID
+		job.ClientToken = &token
+		if err := tx.queueFullFoundryRefresh(ctx, o, versionID, job); err != nil {
+			return err
+		}
+		done = FoundryRebuildQueued
+		return nil
+	})
+	return done, err
+}
+
+// ListFoundryRebuilds returns up to limit live ontologies whose current load
+// was created before `before`, by id after afterID (empty starts at the
+// first): those QueueFoundryRebuild would rebuild, and the samples it
+// skips. One a live job holds back stays listed, so a caller pages past it.
+func (s *mysqlDB) ListFoundryRebuilds(ctx context.Context, before time.Time, afterID string, limit int) ([]*model.FoundryOntology, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+foundryOntologyColumns+` FROM foundry_ontologies o
+WHERE o.deleted_at IS NULL AND o.id > ?
+  AND EXISTS (SELECT 1 FROM foundry_loads l WHERE l.id = o.current_load_id AND l.created_at < ?)
+ORDER BY o.id LIMIT ?`, afterID, before.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanAll(rows, scanFoundryOntology)
+}
+
+// FoundryRebuilds is what RebuildFoundryLoads did, by ontology: the
+// rebuilds it queued, those an earlier run queued that are still live,
+// those another live job held back, which a later run queues once it ends,
+// those it gave up on (FoundryRebuildGaveUp), whose earlier-engine load
+// stays current until a person loads the ontology again, and the samples it
+// skipped (FoundryRebuildSample). Once Queued, UnderWay and Busy are all
+// empty, nothing is left to queue or to wait for.
+type FoundryRebuilds struct {
+	Queued   []string
+	UnderWay []string
+	Busy     []string
+	GaveUp   []string
+	Samples  []string
+}
+
+// rebuildPage is how many ontologies RebuildFoundryLoads reads at a time.
+const rebuildPage = 100
+
+// RebuildFoundryLoads queues a rebuild (QueueFoundryRebuild) of the current
+// load of every live ontology whose current load was created before
+// `before`: the cutover to an engine that writes the graph differently, such
+// as the one that writes Helix's typed DateTime. Hosted runs it once per
+// stamp after that engine is deployed; a standalone install runs it at its
+// first start of such a release, and `foundry rebuild-loads` runs it on
+// demand. It reads the ontologies a page at a time by id, and goes on past
+// one it can't queue, returning every such failure joined. Running it again
+// queues the rebuilds a live job held back (Busy) and those of rebuilds that
+// failed, up to MaxFoundryRebuilds a load (GaveUp after), none for a rebuild
+// still live (UnderWay), and none for a load a rebuild already replaced.
+// It rebuilds no sample's load, and withdraws a rebuild of one an earlier
+// run queued that hasn't started (Samples), so the customers' loads are
+// the only rebuilds it leaves queued.
+func RebuildFoundryLoads(ctx context.Context, db Store, before time.Time) (FoundryRebuilds, error) {
+	var out FoundryRebuilds
+	var failed []error
+	for after := ""; ; {
+		owed, err := db.ListFoundryRebuilds(ctx, before, after, rebuildPage)
+		if err != nil {
+			return out, errors.Join(append(failed, fmt.Errorf("list ontologies to rebuild: %w", err))...)
+		}
+		for _, o := range owed {
+			done, err := db.QueueFoundryRebuild(ctx, o.WorkspaceID, o.ID, before, &model.FoundryGraphJob{ID: id.New()})
+			switch {
+			case errors.Is(err, ErrNotFound):
+				// Deleted since it was listed.
+			case err != nil:
+				failed = append(failed, fmt.Errorf("rebuild ontology %s: %w", o.ID, err))
+			case done == FoundryRebuildQueued:
+				out.Queued = append(out.Queued, o.ID)
+			case done == FoundryRebuildUnderWay:
+				out.UnderWay = append(out.UnderWay, o.ID)
+			case done == FoundryRebuildBusy:
+				out.Busy = append(out.Busy, o.ID)
+			case done == FoundryRebuildGaveUp:
+				out.GaveUp = append(out.GaveUp, o.ID)
+			case done == FoundryRebuildSample:
+				out.Samples = append(out.Samples, o.ID)
+			}
+		}
+		if len(owed) < rebuildPage {
+			return out, errors.Join(failed...)
+		}
+		after = owed[len(owed)-1].ID
+	}
+}
+
 // queueFullFoundryRefresh queues job as a refresh load of versionID that
-// replaces the ontology's current load. The caller holds the ontology's lock.
+// replaces the ontology's current load, with job's client token, else
+// "refresh:" and its id. The caller holds the ontology's lock.
 func (s *mysqlDB) queueFullFoundryRefresh(ctx context.Context, o *model.FoundryOntology, versionID string, job *model.FoundryGraphJob) error {
-	token := "refresh:" + job.ID
+	if job.ClientToken == nil {
+		token := "refresh:" + job.ID
+		job.ClientToken = &token
+	}
 	job.WorkspaceID, job.OntologyID, job.VersionID, job.LoadID = o.WorkspaceID, o.ID, versionID, job.ID
-	job.Kind, job.Phase, job.ClientToken = model.FoundryGraphJobLoad, model.FoundryGraphJobProvisioning, &token
+	job.Kind, job.Phase = model.FoundryGraphJobLoad, model.FoundryGraphJobProvisioning
 	job.Origin, job.RefreshesLoadID = model.FoundryLoadByRefresh, o.CurrentLoadID
 	return s.createFoundryLoad(ctx, job)
 }
 
 // insertFoundryLoad writes load job job's load, with the documents and
-// review decisions it starts from, and queues the job. The caller holds the
+// review decisions it starts from and its mark that grants may cover it,
+// and queues the job. The caller holds the
 // ontology's lock and has checked no other job is live.
 func (s *mysqlDB) insertFoundryLoad(ctx context.Context, job *model.FoundryGraphJob) error {
 	origin := job.Origin
@@ -193,8 +482,19 @@ VALUES (?, ?, ?, ?, 'writing', ?, ?)`, job.ID, job.WorkspaceID, job.OntologyID, 
 	if err := s.snapshotFoundryLoadDocuments(ctx, job.LoadID); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO foundry_load_decisions (load_id, `+foundryReviewDecisionColumns+`)
-SELECT ?, `+foundryReviewDecisionColumns+` FROM foundry_review_decisions WHERE ontology_id=?`, job.LoadID, job.OntologyID); err != nil {
+	// Every decision an Extract takes: a reject is the site's to read, and is
+	// sent to no engine, and neither is an approval of a claim it rejects
+	// (foundryRejected), as only an older binary leaves both.
+	// Each with its name's key (name_key), by which an Extract finds the
+	// aliases its documents write.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO foundry_load_decisions (load_id, `+foundryReviewDecisionColumns+`, name_key)
+SELECT ?, `+foundryReviewDecisionColumns+`, name_key FROM foundry_review_decisions r WHERE r.ontology_id=? AND r.kind<>'reject'
+  AND NOT (r.kind='release' AND `+foundryRejected("r", "r.ontology_id")+`)`, job.LoadID, job.OntologyID); err != nil {
+		return err
+	}
+	// Made since grants could cover a load: the decisions it copied had
+	// their documents recorded when they were settled.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO foundry_load_access (load_id) VALUES (?)`, job.LoadID); err != nil {
 		return err
 	}
 	return s.insertFoundryGraphJob(ctx, job)
@@ -216,16 +516,7 @@ WHERE l.ontology_id=? AND l.status<>'deleted' ORDER BY l.created_at DESC, l.id D
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*model.FoundryLoad
-	for rows.Next() {
-		l, err := scanFoundryLoad(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, l)
-	}
-	return out, rows.Err()
+	return scanAll(rows, scanFoundryLoad)
 }
 
 // ListFoundryLoadJobs returns, for each of the given loads that has jobs,
@@ -248,17 +539,8 @@ WHERE load_id=? ORDER BY created_at DESC, id DESC LIMIT ?`, loadID, newest)
 		if err != nil {
 			return nil, err
 		}
-		var jobs []*model.FoundryGraphJob
-		for rows.Next() {
-			job, err := scanFoundryGraphJob(rows)
-			if err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			jobs = append(jobs, job)
-		}
-		_ = rows.Close()
-		if err := rows.Err(); err != nil {
+		jobs, err := scanAll(rows, scanFoundryGraphJob)
+		if err != nil {
 			return nil, err
 		}
 		if len(jobs) > 0 {
@@ -285,15 +567,57 @@ WHERE load_id IN (`+idPlaceholders(len(loadIDs))+`) GROUP BY load_id`, toAnySlic
 	return out, rows.Err()
 }
 
+// ListFoundryLoadDocumentSets counts what a load made of its documents, by
+// the set each joined it with, in set id order: the load's members that are
+// still uploaded (a deleted document is on its way out of the load), by how
+// extracting each into the load ended, with what those extractions wrote. A
+// member with no extraction row waits for one, and one whose failed row a
+// later job replaced counts as that job left it. A document moved to another
+// set since counts under the set it joined with. It reads the load's
+// membership, documents and extractions by their primary keys: three row
+// reads a document, so a caller that polls keeps the answer a while
+// (api.loadDocumentSets). A load with no membership returns none: one that
+// holds no documents, or one made before membership was recorded.
+func (s *mysqlDB) ListFoundryLoadDocumentSets(ctx context.Context, loadID string) ([]model.FoundryLoadDocumentSet, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.set_id, COUNT(*),
+  COALESCE(SUM(e.status='extracted'), 0), COALESCE(SUM(e.status='duplicate'), 0), COALESCE(SUM(e.status='failed'), 0),
+  COALESCE(SUM(e.status='out_of_scope'), 0), COALESCE(SUM(e.document_id IS NULL), 0),
+  COALESCE(SUM(e.facts), 0), COALESCE(SUM(e.attributes), 0), COALESCE(SUM(e.reviews), 0), COALESCE(SUM(e.unresolved), 0)
+FROM foundry_load_documents m
+JOIN foundry_documents d ON d.id=m.document_id AND d.status='uploaded'
+LEFT JOIN foundry_load_extractions e ON e.load_id=m.load_id AND e.document_id=m.document_id
+WHERE m.load_id=? GROUP BY m.set_id ORDER BY m.set_id`, loadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sets []model.FoundryLoadDocumentSet
+	for rows.Next() {
+		var set model.FoundryLoadDocumentSet
+		if err := rows.Scan(&set.SetID, &set.Documents, &set.Read, &set.Duplicate, &set.Failed, &set.NotRead, &set.Waiting,
+			&set.Facts, &set.Attributes, &set.Reviews, &set.Unresolved); err != nil {
+			return nil, err
+		}
+		sets = append(sets, set)
+	}
+	return sets, rows.Err()
+}
+
 // SetCurrentFoundryLoad points the ontology's reads and uploads at a ready or
 // partial load (FoundryLoadNotServable otherwise) that applied no purged
 // People enrichment profiles (FoundryLoadPurged), under its lock. The load
 // may lack documents uploaded since it was written, or hold retryable
 // failures: with no job live, an extract (extract's id and requester) is
 // queued for them within budget; with one live, its end owes it. queued
-// reports an extract queued here. ErrNotFound means the ontology is not live
+// reports an extract queued here. The load's list also lacks the approvals
+// saved since it copied its decisions: with no job live and no extract
+// queued, they are carried to it and a resend (resend's id and requester)
+// queued for their documents, as a job's end does (queueFoundryResend); a
+// live or queued job's end carries them otherwise. The resolves saved since
+// join it at once (makeFoundryLoadCurrent), their documents owed, sent by
+// that resend or the job's end. ErrNotFound means the ontology is not live
 // or has no such load not yet deleted.
-func (s *mysqlDB) SetCurrentFoundryLoad(ctx context.Context, workspaceID, ontologyID, loadID string, extract *model.FoundryGraphJob,
+func (s *mysqlDB) SetCurrentFoundryLoad(ctx context.Context, workspaceID, ontologyID, loadID string, extract, resend *model.FoundryGraphJob,
 	budget model.FoundryGraphBudget) (queued bool, err error) {
 	err = s.WithTx(ctx, func(txDB Store) error {
 		tx := txDB.(*mysqlDB)
@@ -319,21 +643,26 @@ FROM foundry_load_enrichments WHERE load_id=?`, loadID).Scan(&purged); {
 		case purged:
 			return FoundryLoadPurged
 		}
-		if _, err := tx.db.ExecContext(ctx, `UPDATE foundry_ontologies SET current_load_id=? WHERE id=?`, loadID, ontologyID); err != nil {
+		// The live job's row before any decision's (the carry writes them), as
+		// a worker recording a decision's outcome locks them.
+		live, err := tx.liveFoundryGraphJob(ctx, ontologyID)
+		if err != nil {
 			return err
 		}
-		o.CurrentLoadID = &loadID
+		if err := tx.makeFoundryLoadCurrent(ctx, o, loadID); err != nil {
+			return err
+		}
 		// What the load waits for is what joined it: the uploads since it was
 		// written join it now.
 		if err := tx.snapshotFoundryLoadDocuments(ctx, loadID); err != nil {
 			return err
 		}
-		live, err := tx.liveFoundryGraphJob(ctx, ontologyID)
-		if err != nil {
-			return err
-		}
 		if live == nil {
 			queued, err = tx.queueFoundryExtract(ctx, o, extract, budget)
+			if err != nil || queued {
+				return err
+			}
+			_, err = tx.queueFoundryResend(ctx, o, resend, 0, true)
 			return err
 		}
 		waiting, err := tx.countWaitingFoundryDocuments(ctx, loadID)
@@ -471,6 +800,7 @@ func (s *mysqlDB) queueFoundryExtract(ctx context.Context, o *model.FoundryOntol
 	job := &model.FoundryGraphJob{
 		ID: extract.ID, WorkspaceID: o.WorkspaceID, OntologyID: o.ID, VersionID: versionID, LoadID: loadID,
 		Kind: model.FoundryGraphJobExtract, Phase: model.FoundryGraphJobDocuments, RequestedByUserID: extract.RequestedByUserID,
+		ClientToken: extract.ClientToken,
 	}
 	return true, s.insertFoundryGraphJob(ctx, job)
 }

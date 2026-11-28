@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { PROD_ORIGIN, SETUP_HOST } from "./src/shared/setup-host";
 
 // dev | prod; anything else (local, mock) behaves like dev.
 const appEnv = process.env.NEXT_PUBLIC_APP_ENV?.trim().toLowerCase();
@@ -10,12 +11,15 @@ if (mode && mode !== "local")
     `NEXT_PUBLIC_FOUNDRY_MODE must be unset or "local", not "${mode}"`,
   );
 
-// Databuddy, the hosted site's product analytics (src/web/analytics.ts): each
-// stamp's site by its client id, which is public, and only in a build for
-// the stamp's own origin (its WorkOS redirect URI's), so its values built
+// Databuddy, Foundry's product analytics (src/web/analytics.ts), each site
+// by its client id, which is public. A stamp's only in a build for the
+// stamp's own origin (its WorkOS redirect URI's), so its values built
 // anywhere else (pnpm docs:media builds prod's against the mock, pnpm dev
-// dev's) load no tracker. A local build, the mock and e2e have none.
+// dev's) load no tracker. A local install's image (the Dockerfile's build)
+// has "Foundry Local"'s, which its owner may turn off at run time
+// (src/server/telemetry.ts); a local build against the mock has none.
 const DATABUDDY = {
+  local: { clientId: "a9289a6a-fb83-4fbb-80e3-41e080f65e13" },
   dev: {
     origin: "https://dev.foundry.helix-db.com",
     clientId: "a4288db1-0535-4fdd-8cae-bc525f19a172",
@@ -55,13 +59,15 @@ const nextConfig: NextConfig = {
     // Where role changes, member removal and invitations live.
     NEXT_PUBLIC_HELIX_DASHBOARD_URL:
       appEnv === "prod"
-        ? "https://prod.app.helix-db.com"
+        ? "https://app.helix-db.com"
         : "https://dev.app.helix-db.com",
     // The Helix MCP, which "Set up with your agent"'s prompt has agents add.
     NEXT_PUBLIC_HELIX_MCP_URL:
-      appEnv === "prod"
-        ? "https://mcp.helix-db.com/mcp"
-        : "https://mcp.dev.helix-db.com/mcp",
+      mode === "local"
+        ? "http://localhost:8081/mcp"
+        : appEnv === "prod"
+          ? "https://mcp.helix-db.com/mcp"
+          : "https://mcp.dev.helix-db.com/mcp",
     // Acme Corp's PostgreSQL database, which "Use the sample" connects
     // (src/web/areas/ontology/sample.ts): the local stack's acme-db, or
     // the stamp's own (helix-hyperscale backend/infra/sample-db).
@@ -80,10 +86,55 @@ const nextConfig: NextConfig = {
         : appEnv === "prod"
           ? "https://ingest.helix-db.com"
           : "https://ingest.dev.helix-db.com",
-    NEXT_PUBLIC_DATABUDDY_CLIENT_ID:
-      mode !== "local" && databuddy && databuddy.origin === origin
-        ? databuddy.clientId
+    // A public sample demo, sign-in's "See it without an account": none on
+    // any stamp yet, so the link hides; never in local mode; the mock's,
+    // for e2e.
+    NEXT_PUBLIC_FOUNDRY_DEMO_URL:
+      mode !== "local" && appEnv === "mock"
+        ? "https://demo.foundry.invalid/"
         : "",
+    NEXT_PUBLIC_DATABUDDY_CLIENT_ID:
+      mode === "local"
+        ? appEnv === "mock"
+          ? ""
+          : DATABUDDY.local.clientId
+        : databuddy && databuddy.origin === origin
+          ? databuddy.clientId
+          : "",
+    // Founder (src/web/areas/agent): every build's, since every backend
+    // serves it (prod's from helixsvc with foundry.agent on).
+    NEXT_PUBLIC_FOUNDRY_ASSISTANT: "1",
+    // Connected apps (src/web/areas/workspace/partner-apps.ts): partner
+    // integrations reading a workspace through Helix's OAuth on the MCP
+    // host, offered where Helix runs it: dev (and the mock), not prod yet,
+    // never a local build.
+    NEXT_PUBLIC_FOUNDRY_APPS: mode === "local" || appEnv === "prod" ? "" : "1",
+  },
+  // foundry.new, the setup address (src/shared/setup-host.ts): its `/` is
+  // the setup prompt, before the app's own `/`; any other path is the
+  // product's site, where sign-in's cookies and redirect URIs are.
+  async redirects() {
+    return [
+      {
+        source: "/:path+",
+        has: [{ type: "host", value: SETUP_HOST }],
+        destination: `${PROD_ORIGIN}/:path+`,
+        permanent: false,
+      },
+    ];
+  },
+  async rewrites() {
+    return {
+      beforeFiles: [
+        {
+          source: "/",
+          has: [{ type: "host", value: SETUP_HOST }],
+          destination: "/setup.md",
+        },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
   },
   async headers() {
     return [
@@ -94,6 +145,17 @@ const nextConfig: NextConfig = {
           { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+        ],
+      },
+      // A published dashboard's page: its address is the link's token, so it
+      // sends no referrer anywhere, and it is no page for a search engine or
+      // a cache.
+      {
+        source: "/share/:path*",
+        headers: [
+          { key: "Referrer-Policy", value: "no-referrer" },
+          { key: "X-Robots-Tag", value: "noindex, nofollow" },
+          { key: "Cache-Control", value: "no-store" },
         ],
       },
     ];

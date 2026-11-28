@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FOUNDRY_NODES } from "@/shared/foundry-labels";
 import {
+  type EntityLookup,
   parseEntityResult,
   parseExplainResult,
   parseViolationsResult,
@@ -13,7 +14,7 @@ import {
   readsOf,
   sweepViolations,
 } from "../../mock/graph/rules";
-import { MockGraph } from "../../mock/graph/store";
+import { HelixDateTime, MockGraph } from "../../mock/graph/store";
 
 // The mock's rules on the read path: a version's rules, link declarations
 // and constraints evaluated over one load, answered with the engine's
@@ -239,9 +240,10 @@ describe("mock rules", () => {
         },
       ],
       next: key,
+      unfilled: [],
     });
     expect(page(10)?.next).toBeNull();
-    expect(page(10, key)).toEqual({ records: [], next: null });
+    expect(page(10, key)).toEqual({ records: [], next: null, unfilled: [] });
     // The engine's defaults: every constraint, 100 a page.
     expect(read(model, { violations: {} })).toMatchObject({
       ok: { records: [{ violation_key: key }], next: null },
@@ -293,6 +295,7 @@ describe("mock rules", () => {
     expect(explained("link:in", [england, soho])).toEqual({
       steps: [],
       root: null,
+      unfilled: [],
     });
   });
 
@@ -345,14 +348,487 @@ describe("mock rules", () => {
     expect(
       read(model, { evidence: { entity: acme, limit: 101 } }),
     ).toMatchObject({ error: { code: "invalid" } });
+    // Groups come 1 to 100 at a time, of a prop the type has; an aggregate
+    // is of a number.
+    for (const ret of [
+      { group_count: { at: 0, prop: "code", limit: 101 } },
+      { group_count: { at: 0, prop: "colour" } },
+      { group_count: { at: 1, prop: "code" } },
+      { aggregate: { fn: "sum", at: 0, prop: "name" } },
+      { aggregate: { fn: "sum", at: 0, prop: "colour" } },
+      { aggregate: { fn: "sum", at: 0, prop: "code", limit: 0 } },
+      {
+        aggregate: {
+          fn: "sum",
+          at: 0,
+          prop: "code",
+          group_by: { at: 0, prop: "colour" },
+        },
+      },
+    ])
+      expect(
+        read(model, {
+          query: { start: { type: "Org" }, return: ret } as never,
+        }),
+      ).toMatchObject({ error: { code: "invalid" } });
+  });
+
+  it("counts by value and aggregates numbers, as the engine orders them", () => {
+    const g = new MockGraph().view("load_1");
+    const customer = (k: string) =>
+      g.addNode("Customer", { entity_key: k, customer_id: k, name: k });
+    const [globex, initech] = ["globex", "initech"].map(customer);
+    const invoice = (
+      k: string,
+      status: string | null,
+      amount: number | string | undefined,
+    ) =>
+      g.addNode("Invoice", {
+        entity_key: k,
+        invoice_id: k,
+        ...(status === null ? {} : { status }),
+        ...(amount === undefined ? {} : { amount_due: amount }),
+      });
+    const bills: [
+      string,
+      string | null,
+      number | string | undefined,
+      number,
+    ][] = [
+      ["in_1", "paid", 100, 0],
+      ["in_2", "paid", 50, 1],
+      ["in_3", "open", 300, 0],
+      ["in_4", null, 7, 1],
+      ["in_5", "void", "n/a", 1],
+      ["in_6", "open", undefined, 1],
+    ];
+    for (const [k, status, amount, to] of bills)
+      g.addEdge(
+        "billed_to",
+        invoice(k, status, amount)!,
+        [globex, initech][to]!,
+        {
+          fact_key: `f_${k}`,
+        },
+      );
+    const model = evaluate(
+      g,
+      compile(`version = "draft"
+[types.Customer]
+description = "A customer."
+props = { customer_id = "string" }
+key = ["customer_id"]
+[types.Invoice]
+description = "An invoice."
+props = { invoice_id = "string", status = "string", amount_due = "integer" }
+key = ["invoice_id"]
+[links.billed_to]
+from = "Invoice"
+to = "Customer"
+description = "Bills."
+`),
+    );
+    const result = (ret: object, steps: object[] = []) => {
+      const a = read(model, {
+        query: { start: { type: "Invoice" }, steps, return: ret } as never,
+      });
+      if (!("ok" in a)) throw new Error(JSON.stringify(a));
+      return (a.ok as { query_echo: unknown; result: unknown }).result;
+    };
+    // Most first, then by value, the invoices without one last; every
+    // value a document's text, a number's as JSON writes it.
+    expect(result({ group_count: { at: 0, prop: "status" } })).toEqual({
+      kind: "group_count",
+      groups: [
+        { value: { untrusted: "open" }, count: 2 },
+        { value: { untrusted: "paid" }, count: 2 },
+        { value: { untrusted: "void" }, count: 1 },
+        { value: null, count: 1 },
+      ],
+      total_groups: 4,
+    });
+    // Ties by value as text; a number's group is its JSON.
     expect(
-      read(model, {
-        query: {
-          start: { type: "Org" },
-          return: { count: {} },
-        } as never,
+      result({ group_count: { at: 0, prop: "amount_due", limit: 1 } }),
+    ).toEqual({
+      kind: "group_count",
+      groups: [{ value: { untrusted: "100" }, count: 1 }],
+      total_groups: 6,
+    });
+    // Over every invoice's number: text and absent values aren't any.
+    expect(
+      result({ aggregate: { fn: "sum", at: 0, prop: "amount_due" } }),
+    ).toEqual({ kind: "aggregate", value: 457, values: 4 });
+    expect(
+      result({ aggregate: { fn: "avg", at: 0, prop: "amount_due" } }),
+    ).toEqual({ kind: "aggregate", value: 457 / 4, values: 4 });
+    expect(
+      result({ aggregate: { fn: "min", at: 0, prop: "amount_due" } }),
+    ).toEqual({ kind: "aggregate", value: 7, values: 4 });
+    expect(
+      result({ aggregate: { fn: "max", at: 0, prop: "amount_due" } }),
+    ).toEqual({ kind: "aggregate", value: 300, values: 4 });
+    // By the customer they bill, greatest first; a group of no numbers
+    // sums to 0, and has no mean.
+    expect(
+      result(
+        {
+          aggregate: {
+            fn: "sum",
+            at: 0,
+            prop: "amount_due",
+            group_by: { at: 1, prop: "customer_id" },
+          },
+        },
+        [{ via: "billed_to", dir: "out", to: "Customer" }],
+      ),
+    ).toEqual({
+      kind: "grouped_aggregate",
+      groups: [
+        { value: { untrusted: "globex" }, aggregate: 400, values: 2 },
+        { value: { untrusted: "initech" }, aggregate: 57, values: 2 },
+      ],
+      total_groups: 2,
+    });
+    expect(
+      result({
+        aggregate: {
+          fn: "avg",
+          at: 0,
+          prop: "amount_due",
+          group_by: { at: 0, prop: "status" },
+        },
       }),
-    ).toMatchObject({ error: { code: "invalid" } });
+    ).toEqual({
+      kind: "grouped_aggregate",
+      groups: [
+        { value: { untrusted: "open" }, aggregate: 300, values: 1 },
+        { value: { untrusted: "paid" }, aggregate: 75, values: 2 },
+        { value: null, aggregate: 7, values: 1 },
+        { value: { untrusted: "void" }, aggregate: null, values: 0 },
+      ],
+      total_groups: 4,
+    });
+    expect(
+      result({
+        aggregate: {
+          fn: "sum",
+          at: 0,
+          prop: "amount_due",
+          group_by: { at: 0, prop: "status" },
+          limit: 1,
+        },
+      }),
+    ).toMatchObject({
+      groups: [{ value: { untrusted: "open" }, aggregate: 300 }],
+      total_groups: 4,
+    });
+  });
+
+  it("computes a number from two props as the engine does (contract 4.26.0)", () => {
+    const g = new MockGraph().view("load_1");
+    // A datetime is Helix's DateTime, as a load writes it.
+    const deal = (k: string, stage: string, props: Record<string, unknown>) =>
+      g.addNode("Deal", {
+        entity_key: k,
+        deal_id: k,
+        name: k,
+        stage,
+        ...props,
+      });
+    deal("d1", "won", {
+      opened_on: "2026-01-01",
+      closed_at: HelixDateTime.parse("2026-01-31T12:00:00Z"),
+      amount: 100,
+      cost: 40,
+    });
+    deal("d2", "won", {
+      opened_on: "2026-02-01",
+      closed_at: HelixDateTime.parse("2026-02-11T00:00:00Z"),
+      amount: 50,
+      cost: 0,
+    });
+    deal("d3", "lost", {
+      opened_on: "2026-03",
+      closed_at: HelixDateTime.parse("2026-03-02T00:00:00Z"),
+      amount: 7,
+    });
+    deal("d4", "open", { opened_on: "2026-04-01" });
+    const model = evaluate(
+      g,
+      compile(`version = "draft"
+[types.Deal]
+description = "A sale."
+props = { deal_id = "string", stage = "string", opened_on = "date", closed_at = "datetime", amount = "integer", cost = "integer" }
+key = ["deal_id"]
+`),
+    );
+    const answer = (ret: object) =>
+      read(model, { query: { start: { type: "Deal" }, return: ret } as never });
+    const result = (ret: object) => {
+      const a = answer(ret);
+      if (!("ok" in a)) throw new Error(JSON.stringify(a));
+      return (a.ok as { result: unknown }).result;
+    };
+    const days = { days_between: ["opened_on", "closed_at"] };
+    // A date from its midnight UTC; a date to the month only, or none, skipped.
+    expect(
+      result({
+        aggregate: {
+          fn: "avg",
+          at: 0,
+          expr: days,
+          group_by: { at: 0, prop: "stage" },
+        },
+      }),
+    ).toEqual({
+      kind: "grouped_aggregate",
+      groups: [
+        { value: { untrusted: "won" }, aggregate: (30.5 + 10) / 2, values: 2 },
+        {
+          value: { untrusted: "lost" },
+          aggregate: null,
+          values: 0,
+          skipped: 1,
+        },
+        {
+          value: { untrusted: "open" },
+          aggregate: null,
+          values: 0,
+          skipped: 1,
+        },
+      ],
+      total_groups: 3,
+    });
+    // A ratio by zero is none; so is one missing a prop.
+    expect(
+      result({
+        aggregate: { fn: "max", at: 0, expr: { ratio: ["amount", "cost"] } },
+      }),
+    ).toEqual({ kind: "aggregate", value: 2.5, values: 1, skipped: 3 });
+    expect(
+      result({
+        aggregate: { fn: "sum", at: 0, expr: { diff: ["amount", "cost"] } },
+      }),
+    ).toEqual({ kind: "aggregate", value: 110, values: 2, skipped: 2 });
+    // The slowest first, the deals with none last; a column shows each.
+    const rows = result({
+      rows: {
+        columns: [
+          { at: 0, prop: "name" },
+          { at: 0, expr: days },
+        ],
+        order_by: { at: 0, expr: days, desc: true },
+      },
+    }) as { rows: { cells: unknown[] }[] };
+    expect(rows.rows.map((r) => r.cells)).toEqual([
+      ["d1", 30.5],
+      ["d2", 10],
+      ["d3", null],
+      ["d4", null],
+    ]);
+    // What the type doesn't have, or `name`, is no operand.
+    for (const ret of [
+      { aggregate: { fn: "sum", at: 0, expr: { diff: ["amount", "nope"] } } },
+      { aggregate: { fn: "sum", at: 0, expr: { diff: ["name", "amount"] } } },
+      { rows: { columns: [{ at: 0, expr: { ratio: ["nope", "cost"] } }] } },
+      {
+        rows: {
+          columns: [{ at: 0 }],
+          order_by: { at: 0, expr: { ratio: ["nope", "cost"] } },
+        },
+      },
+    ])
+      expect(answer(ret), JSON.stringify(ret)).toMatchObject({
+        error: { code: "invalid" },
+      });
+  });
+
+  it("answers typed queries: rows along steps, counts, text and ids", () => {
+    const { model } = load();
+    const ok = (q: Parameters<typeof query>[1]) => {
+      const a = query(model, q);
+      if (!("ok" in a)) throw new Error(JSON.stringify(a));
+      return a.ok as { result: Record<string, unknown> };
+    };
+    const query = (
+      m: Model,
+      q: Extract<Parameters<typeof answer>[1], { query: unknown }>["query"],
+    ) => read(m, { query: q });
+    // Every Org, by its code, with the place each is based in and the edge.
+    const rows = ok({
+      start: { type: "Org" },
+      steps: [{ via: "based_in", dir: "out", to: "Place" }],
+      return: {
+        rows: {
+          columns: [
+            { at: 0 },
+            { at: 0, prop: "code" },
+            { at: 1, prop: "name" },
+          ],
+          order_by: { at: 0, prop: "code", desc: true },
+        },
+      },
+    }).result;
+    expect(rows).toEqual({
+      kind: "rows",
+      rows: [
+        {
+          cells: [{ type: "Org", id: "bolt", name: "bolt" }, "bolt", "soho"],
+          edges: [
+            {
+              step: 0,
+              fact: { link: "based_in", subject: bolt, object: soho },
+            },
+          ],
+        },
+        {
+          cells: [{ type: "Org", id: "acme", name: "acme" }, "acme", "soho"],
+          edges: [
+            {
+              step: 0,
+              fact: { link: "based_in", subject: acme, object: soho },
+            },
+          ],
+        },
+      ],
+      total: 2,
+    });
+    // One end named: rows distinct over it, without the edge.
+    expect(
+      ok({
+        start: { type: "Org" },
+        steps: [{ via: "based_in", dir: "out", to: "Place" }],
+        return: { rows: { columns: [{ at: 1 }], limit: 1 } },
+      }).result,
+    ).toEqual({
+      kind: "rows",
+      rows: [{ cells: [{ ...soho, name: "soho" }], edges: [] }],
+      total: 1,
+    });
+    // Back along a link, and a fact only rules give.
+    expect(
+      ok({
+        start: { type: "Place", ids: ["england"] },
+        steps: [{ via: "in", dir: "in", to: "Place" }],
+        return: { rows: { columns: [{ at: 0 }, { at: 1 }] } },
+      }).result,
+    ).toMatchObject({
+      total: 2,
+      rows: [
+        { edges: [{ step: 0, fact: { link: "in" } }] },
+        {
+          edges: [
+            { step: 0, derived: { pred: "link:in", args: [soho, england] } },
+          ],
+        },
+      ],
+    });
+    // By keys' plain values, and an entity read by key or by a name.
+    expect(
+      ok({
+        start: { type: "Org", keys: ["bolt", "nope"] },
+        return: { rows: { columns: [{ at: 0 }] } },
+      }).result,
+    ).toMatchObject({
+      total: 1,
+      rows: [{ cells: [{ type: "Org", id: "bolt" }] }],
+    });
+    // Counts, a flag, where and a text search of names.
+    expect(
+      ok({ start: { type: "Place" }, return: { count: {} } }).result,
+    ).toEqual({ kind: "count", count: 3 });
+    expect(
+      ok({
+        start: { type: "Org" },
+        filters: [{ at: 0, holds: "big" }],
+        return: { count: { distinct_at: 0 } },
+      }).result,
+    ).toEqual({ kind: "count", count: 2 });
+    expect(
+      ok({
+        start: {
+          type: "Org",
+          where: [{ prop: "code", op: "starts_with", value: "co" }],
+        },
+        filters: [{ at: 0, violates: "org_somewhere" }],
+        return: { count: {} },
+      }).result,
+    ).toEqual({ kind: "count", count: 0 });
+    expect(
+      ok({
+        start: { type: "Place", text: "London town" },
+        return: { rows: { columns: [{ at: 0 }] } },
+      }).result,
+    ).toMatchObject({ total: 1, rows: [{ cells: [london] }] });
+    // A keyed type without names is found by its key (contract 4.27.0).
+    expect(
+      ok({ start: { type: "Org", text: "acme" }, return: { count: {} } })
+        .result,
+    ).toEqual({ kind: "count", count: 1 });
+    // What the engine refuses, with a pointer to it.
+    expect(
+      query(model, {
+        start: { type: "Org", text: "!!" },
+        return: { count: {} },
+      }),
+    ).toMatchObject({ error: { code: "invalid", pointer: "/start/text" } });
+    expect(
+      query(model, {
+        start: { type: "Org" },
+        return: { rows: { columns: [{ at: 0, prop: "nope" }] } },
+      }),
+    ).toMatchObject({
+      error: { code: "invalid", pointer: "/return/rows/columns/0" },
+    });
+    expect(
+      query(model, {
+        start: { type: "Org" },
+        return: { rows: { columns: [{ at: 0 }], limit: 201 } },
+      }),
+    ).toMatchObject({ error: { pointer: "/return/rows/limit" } });
+    expect(
+      query(model, { start: { type: "Ghost" }, return: { count: {} } }),
+    ).toMatchObject({ error: { pointer: "/start/type" } });
+  });
+
+  it("looks an entity up by its key in the type's order, and refuses an ambiguous name", () => {
+    const g = new MockGraph().view("load_1");
+    g.addNode("Flight", {
+      entity_key: "AA 100/2026-03-14",
+      flight: "AA 100",
+      day: "2026-03-14",
+    });
+    g.addNode("Place", { norm_name: "soho", name: "Soho" });
+    g.addNode("Place", { norm_name: "soho", name: "SoHo" });
+    const m = evaluate(
+      g,
+      compile(`version = "draft"
+[types.Place]
+description = "A place, known by its name."
+[types.Flight]
+description = "A flight on a day."
+props = { flight = "string", day = "string" }
+key = ["flight", "day"]
+`),
+    );
+    // The site's reads name entities by id; the MCP's send any lookup form.
+    const lookup = (entity: EntityLookup) =>
+      read(m, { entity } as unknown as Parameters<typeof answer>[1]);
+    // The key's values in any order of their fields name the one flight.
+    for (const key of [
+      { flight: "AA 100", day: "2026-03-14" },
+      { day: "2026-03-14", flight: "AA 100" },
+    ])
+      expect(lookup({ type: "Flight", key })).toHaveProperty("ok");
+    // A key missing one of its props, or with another, names nothing.
+    for (const key of <Record<string, string>[]>[
+      { flight: "AA 100" },
+      { flight: "AA 100", day: "2026-03-14", gate: "B" },
+    ])
+      expect(lookup({ type: "Flight", key })).not.toHaveProperty("ok");
+    // Two places of one name: the lookup is refused, not answered by the first.
+    expect(lookup({ type: "Place", name: "Soho" })).not.toHaveProperty("ok");
   });
 
   it("leaves out datalog with values, and refuses negation through a cycle", () => {

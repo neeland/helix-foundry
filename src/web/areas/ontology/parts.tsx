@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -32,16 +32,19 @@ import {
 } from "../../kit";
 import { sentence } from "../../api";
 import { paths } from "../../paths";
-import { useWorkspace, type WorkspaceRole } from "../../ui";
+import { canManage, useWorkspace } from "../../ui";
 import { SettingsLinked } from "../workspace/ai-gate";
 import { DASHBOARD_URL } from "../workspace/members";
 import {
-  isLive,
   isRetrying,
+  isUnderWay,
+  isWaiting,
   ontologyQueries,
   setCurrentVersion,
 } from "./queries";
+import { GenerationQuestions } from "./questions";
 import { versionFormat } from "./format";
+import { ProgressBar, useGenerationProgress } from "./job-progress";
 import {
   generationTitle,
   jobBadge,
@@ -49,18 +52,17 @@ import {
   ruleEvaluationRefusal,
 } from "./model";
 import { ontologyName, useOntology } from "./scope";
+import { useAccessCheck } from "../workspace/access-guard";
 
 // Pieces several Ontology pages share.
-
-/** Owners and admins manage ontologies (workspace.ontology.manage). */
-export const canManage = (role: WorkspaceRole) =>
-  role === "owner" || role === "admin";
 
 const statuses: Record<string, Status> = {
   ONTOLOGY_GENERATION_STATUS_QUEUED: "queued",
   ONTOLOGY_GENERATION_STATUS_RUNNING: "running",
   ONTOLOGY_GENERATION_STATUS_SUCCEEDED: "succeeded",
   ONTOLOGY_GENERATION_STATUS_FAILED: "failed",
+  ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT: "review",
+  ONTOLOGY_GENERATION_STATUS_CANCELLED: "canceled",
 };
 export const generationStatus = (g?: OntologyGeneration | null): Status =>
   statuses[g?.status || ""] || "draft";
@@ -81,7 +83,11 @@ export function GenerationBadge({
           ? "Unknown"
           : isRetrying(generation)
             ? "Retrying"
-            : undefined
+            : isWaiting(generation)
+              ? "Needs answers"
+              : status === "canceled"
+                ? "Cancelled"
+                : undefined
       }
     />
   );
@@ -104,7 +110,9 @@ const loadBadges: Record<JobStatus, { status: Status; label: string }> = {
   queued: { status: "queued", label: "Queued" },
   running: { status: "running", label: "Loading" },
   succeeded: { status: "succeeded", label: "Loaded" },
-  budget_exhausted: { status: "stale", label: "Stopped at the cap" },
+  // Stopped before reading every document: a spending cap, the owner's
+  // provider refusing its key or quota, or the model leaving some unread.
+  budget_exhausted: { status: "stale", label: "Stopped early" },
   failed: { status: "failed", label: "Failed" },
   cancelled: { status: "canceled", label: "Cancelled" },
 };
@@ -153,6 +161,7 @@ export function Callout({
   action,
   tone,
   live,
+  children,
 }: {
   icon: LucideIcon;
   title: ReactNode;
@@ -160,6 +169,8 @@ export function Callout({
   action?: ReactNode;
   tone?: "danger" | "muted";
   live?: boolean;
+  // Under the text: a job's bar.
+  children?: ReactNode;
 }) {
   return (
     <div
@@ -172,6 +183,7 @@ export function Callout({
       <div className="on-card-text">
         <strong>{title}</strong>
         {text && <p>{text}</p>}
+        {children}
       </div>
       {action}
     </div>
@@ -186,6 +198,7 @@ export function Callout({
  * `children`; upcoming, it says what it asks.
  */
 export function FlowStep({
+  id,
   number,
   title,
   text,
@@ -196,6 +209,7 @@ export function FlowStep({
   kept,
   children,
 }: {
+  id?: string;
   number: number;
   title: string;
   text: string;
@@ -210,6 +224,7 @@ export function FlowStep({
     open = state === "current" || state === "running" || (done && !!kept);
   return (
     <li
+      id={id}
       className={cx("on-wizard-step", `is-${state}`)}
       aria-current={
         state === "current" || state === "running" ? "step" : undefined
@@ -252,13 +267,16 @@ export function FlowStep({
   );
 }
 
-/** The ontology's queued or running generation, if any, as a callout. */
+/**
+ * The ontology's queued or running generation, if any, as a callout, or
+ * the questions one waits on.
+ */
 export function LiveGeneration() {
   const { id } = useWorkspace(),
     { id: o, ontology } = useOntology(),
     qc = useQueryClient();
   const list = useQuery(ontologyQueries.generations(id, o));
-  const live = list.data?.generations?.find(isLive);
+  const live = list.data?.generations?.find(isUnderWay);
   const now = useNow();
   // When it ends, its version (or its failure) shows up on this page.
   const seen = useRef("");
@@ -269,7 +287,15 @@ export function LiveGeneration() {
       void qc.invalidateQueries({ queryKey: [id, "ontology", o] });
     }
   }, [live?.id]);
+  const progress = useGenerationProgress(id, o, live);
   if (!live) return null;
+  if (isWaiting(live)) return <GenerationQuestions generation={live} />;
+  const bar = progress && (
+    <ProgressBar
+      progress={progress}
+      label={`Progress of ${ontologyName(ontology)}`}
+    />
+  );
   if (live.revision)
     return (
       <Callout
@@ -288,7 +314,9 @@ export function LiveGeneration() {
             View progress
           </ButtonLink>
         }
-      />
+      >
+        {bar}
+      </Callout>
     );
   const title = generationTitle(live, "");
   return (
@@ -314,7 +342,9 @@ export function LiveGeneration() {
           View progress
         </ButtonLink>
       }
-    />
+    >
+      {bar}
+    </Callout>
   );
 }
 
@@ -336,6 +366,8 @@ export function MakeCurrent({
     qc = useQueryClient();
   const [confirming, setConfirming] = useState(false),
     [pending, setPending] = useState(false);
+  // Who would stop reading through source grants, asked before it changes.
+  const access = useAccessCheck();
   if (!canManage(role) || version.isCurrent) return null;
   // Lists omit definitions. Open the immutable version to check its rules,
   // instead of fetching a potentially large definition for every list row.
@@ -353,6 +385,15 @@ export function MakeCurrent({
   if (refusal) return <p className="on-muted">{refusal}</p>;
   const run = async () => {
     setPending(true);
+    if (
+      !(await access.check({
+        loadVersion: { ontologyId: o, versionId: version.id },
+      }))
+    ) {
+      setPending(false);
+      setConfirming(false);
+      return;
+    }
     try {
       await setCurrentVersion(id, o, {
         versionId: version.id,
@@ -394,6 +435,7 @@ export function MakeCurrent({
           onCancel={() => setConfirming(false)}
         />
       )}
+      {access.dialog}
     </>
   );
 }
@@ -412,12 +454,6 @@ export function GenerateButton({
       Generate
     </ButtonLink>
   );
-}
-
-/** A link to a version, by number. */
-export function VersionLink({ id, version }: { id: string; version?: number }) {
-  const { id: o } = useOntology();
-  return <Link to={paths.version(o, id)}>Version {version ?? "?"}</Link>;
 }
 
 /**

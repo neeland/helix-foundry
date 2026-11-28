@@ -3,6 +3,12 @@ import {
   AGENT_CONTRACT_VERSION,
   contractErrors,
 } from "../../mock/agent-contract";
+import agentBundle from "../../mock/fixtures/agent-bundle.json";
+import {
+  ENGINE_QUESTIONS,
+  ZONE_QUESTIONS,
+} from "../../mock/fixtures/generation-questions";
+import { draftFromTables } from "../../mock/routes/ontology-agent";
 
 // The ontology agent's Read and Ask JSON, held to the schemas vendored in
 // contract/ontology_agent, and its Probe result, whose
@@ -15,8 +21,24 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("the vendored agent contract", () => {
-  it("is 4.1.1, the engine that keeps history", () => {
-    expect(AGENT_CONTRACT_VERSION).toBe("4.1.1 sha256:96aafc72daf47574");
+  it("is 4.35.0, the engine whose fill sent again after it landed writes nothing", () => {
+    expect(AGENT_CONTRACT_VERSION).toBe("4.35.0 sha256:a104cae7e82e1018");
+  });
+
+  it("takes asked_at for as_of, and refuses as_of", () => {
+    const result = {
+      asked_at: "2026-11-18",
+      results: [],
+      stats: { instances: 0, wall_ms: 1 },
+    };
+    expect(contractErrors("read_result", result)).toEqual([]);
+    expect(
+      contractErrors("read_result", { ...result, valid_at: "2026-03-01" }),
+    ).toEqual([]);
+    const { asked_at, ...rest } = result;
+    expect(
+      contractErrors("read_result", { ...rest, as_of: asked_at }),
+    ).not.toEqual([]);
   });
 
   it("checks a value against a schema or one of its definitions", () => {
@@ -47,7 +69,7 @@ describe("the reads the SPA sends", () => {
         sent.push(...JSON.parse(JSON.parse(String(init?.body)).readsJson));
         return Response.json({
           resultJson: JSON.stringify({
-            as_of: "2026-10-19",
+            asked_at: "2026-10-19",
             results: [{ error: { code: "unknown_entity", message: "none" } }],
             stats: { instances: 0, wall_ms: 1 },
           }),
@@ -72,5 +94,49 @@ describe("the reads the SPA sends", () => {
     expect(sent).toHaveLength(3);
     for (const read of sent)
       expect(contractErrors("read_request#/$defs/ReadItem", read)).toEqual([]);
+  });
+});
+
+describe("the questions the mock's ontology agent asks", () => {
+  it("fit turn_result.json's Question: before a draft, in drafts, in the fixture", () => {
+    const drafted = draftFromTables(
+      [
+        {
+          connector: { id: "con_1", name: "Shop" },
+          table: {
+            name: "orders",
+            columns: [
+              { name: "number", type: "text" },
+              { name: "status", type: "text" },
+              { name: "customer_id", type: "text" },
+            ],
+            foreignKeys: [
+              {
+                column: "customer_id",
+                referencedTable: "customers",
+                referencedColumn: "id",
+              },
+            ],
+          },
+        },
+        {
+          connector: { id: "con_1", name: "Shop" },
+          table: { name: "notes", columns: [{ name: "body", type: "text" }] },
+        },
+      ],
+      "Orders",
+    );
+    const questions = [
+      ...ENGINE_QUESTIONS,
+      ...ZONE_QUESTIONS,
+      ...(drafted.questions || []),
+      ...agentBundle.questions,
+    ];
+    // A keyless table with columns to choose from, a key into a table the
+    // draft didn't read, and a keyless table of one column (asked in words).
+    expect(drafted.questions?.map((q) => q.options?.length)).toEqual([3, 2, 0]);
+    expect(questions.length).toBeGreaterThan(ENGINE_QUESTIONS.length + 3);
+    for (const q of questions)
+      expect(contractErrors("turn_result#/$defs/Question", q)).toEqual([]);
   });
 });

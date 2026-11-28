@@ -2,10 +2,11 @@ import { parse } from "smol-toml";
 import type {
   AgentBundleDefinition,
   AgentDraftItem,
-  AgentQuestion,
+  AgentDraftQuestion,
   AgentRuleCounts,
   AgentTurnStatus,
   Connector,
+  FoundryCompanyResearch,
   FoundryDefinition,
   FoundryDocument,
   FoundryDocumentSet,
@@ -36,6 +37,7 @@ import {
   piecesSet,
 } from "../data/model";
 import {
+  andList,
   fileRead,
   readKindOf,
   readsAsText,
@@ -44,7 +46,8 @@ import {
 import { mayBeStarting } from "../explore/database-query";
 import { versionFormat } from "./format";
 import { EVENT_SOURCE_MODE_WORDS } from "./paths";
-import { isLive } from "./queries";
+import { isLive, isWaiting } from "./queries";
+import { isRecord } from "../../../shared/json";
 
 // Reads an ontology version's definition, in either stored format, into what
 // the Ontology area shows. Nothing here trusts the definition's shape: every
@@ -63,16 +66,14 @@ import { isLive } from "./queries";
 // ---------------------------------------------------------------- Helpers
 
 type Table = Record<string, unknown>;
-const isTable = (v: unknown): v is Table =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
 const text = (v: unknown) => (typeof v === "string" ? v : "");
 const texts = (v: unknown) =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 const tables = (v: unknown): Table[] =>
-  Array.isArray(v) ? v.filter(isTable) : [];
+  Array.isArray(v) ? v.filter(isRecord) : [];
 const entries = (v: unknown): [string, Table][] =>
-  isTable(v)
-    ? Object.entries(v).filter((e): e is [string, Table] => isTable(e[1]))
+  isRecord(v)
+    ? Object.entries(v).filter((e): e is [string, Table] => isRecord(e[1]))
     : [];
 
 /** A parse that can fail: the error is what the parser said. */
@@ -166,7 +167,7 @@ export type FoundryView = {
 export function readFoundry(
   def?: Record<string, unknown> | FoundryDefinition | null,
 ): FoundryView {
-  const d = (isTable(def) ? def : {}) as Record<string, unknown>;
+  const d = (isRecord(def) ? def : {}) as Record<string, unknown>;
   const named = (t: Table) => !!text(t.name);
   return {
     entities: tables(d.entities)
@@ -174,7 +175,7 @@ export function readFoundry(
       .map((e) => ({
         name: text(e.name),
         description: text(e.description),
-        source: isTable(e.source)
+        source: isRecord(e.source)
           ? {
               connector_id: text(e.source.connector_id),
               table: text(e.source.table),
@@ -294,7 +295,7 @@ export type AgentOntology = {
 };
 
 const props = (v: unknown): Prop[] =>
-  isTable(v)
+  isRecord(v)
     ? Object.entries(v).map(([name, type]) => ({ name, type: text(type) }))
     : [];
 const traits = (t: Table) => [
@@ -328,7 +329,7 @@ export function parseAgentOntology(source: string): Parsed<AgentOntology> {
         props: props(t.props),
         key: texts(t.key),
         names: texts(t.names),
-        identifiers: (isTable(t.identifiers)
+        identifiers: (isRecord(t.identifiers)
           ? Object.entries(t.identifiers)
           : []
         )
@@ -404,16 +405,16 @@ export type AgentMapping = {
 
 function parseText(p: unknown): string | undefined {
   if (typeof p === "string") return p;
-  if (!isTable(p)) return undefined;
+  if (!isRecord(p)) return undefined;
   const [kind, spec] = Object.entries(p)[0] || [];
   if (!kind) return undefined;
   if (typeof spec === "string") return `${kind} ${spec}`;
-  if (isTable(spec) && kind === "datetime")
+  if (isRecord(spec) && kind === "datetime")
     return `datetime ${text(spec.format)}${spec.tz ? ` ${spec.tz}` : ""}`;
   return kind;
 }
 function fieldRef(v: unknown): FieldRef {
-  if (!isTable(v)) return { field: text(v), transform: [] };
+  if (!isRecord(v)) return { field: text(v), transform: [] };
   return {
     field: text(v.field),
     transform: texts(v.transform),
@@ -421,7 +422,7 @@ function fieldRef(v: unknown): FieldRef {
   };
 }
 const fieldPairs = (v: unknown): [string, FieldRef][] =>
-  isTable(v)
+  isRecord(v)
     ? Object.entries(v)
         .map(([k, f]): [string, FieldRef] => [k, fieldRef(f)])
         .sort((a, b) => a[0].localeCompare(b[0]))
@@ -453,7 +454,7 @@ export function parseAgentMappings(source: string): Parsed<AgentMapping[]> {
           })),
           bindings: entries(m.bind)
             .map(([alias, b]): AgentBinding => {
-              const identify: Identify = isTable(b.lookup)
+              const identify: Identify = isRecord(b.lookup)
                 ? {
                     kind: "lookup",
                     mapping: text(b.lookup.mapping),
@@ -574,7 +575,7 @@ export type AgentEnrichment = {
 };
 
 const fieldMap = (v: unknown): [string, string][] =>
-  (isTable(v) ? Object.entries(v) : []).filter(
+  (isRecord(v) ? Object.entries(v) : []).filter(
     (e): e is [string, string] => typeof e[1] === "string",
   );
 
@@ -592,8 +593,8 @@ export function parseAgentEnrichments(
   return parseToml(source, (doc) =>
     entries(doc.enrichments)
       .map(([name, e]): AgentEnrichment => {
-        const clues = isTable(e.clues) ? e.clues : {},
-          history = isTable(e.work_history) ? e.work_history : undefined;
+        const clues = isRecord(e.clues) ? e.clues : {},
+          history = isRecord(e.work_history) ? e.work_history : undefined;
         return {
           name,
           type: text(e.type),
@@ -637,7 +638,7 @@ export type EnrichmentClues = {
  * readEnrichmentClues({ people: 2, usable: 3 }); // undefined
  */
 export function readEnrichmentClues(v: unknown): EnrichmentClues | undefined {
-  if (!isTable(v)) return undefined;
+  if (!isRecord(v)) return undefined;
   const count = (x: unknown) =>
     typeof x === "number" && Number.isInteger(x) && x >= 0 ? x : undefined;
   const people = count(v.people),
@@ -763,6 +764,24 @@ export function startingSets(
     .map((s) => s.id);
 }
 
+/**
+ * The goal Generate starts with: the one written before a sign-in's round
+ * trip, else a link's (`?goal=`, "" for none), else the goal of the
+ * generation that drafted the current version (a revision's is its
+ * parent's), so a new draft carries on from it; "" without one.
+ *
+ * @example
+ * startingGoal(undefined, null, { id: "g", goal: "Trace orders" }); // "Trace orders"
+ * startingGoal(undefined, "", { id: "g", goal: "Trace orders" }); // ""
+ * startingGoal("Mine", "Linked", { id: "g", goal: "Trace orders" }); // "Mine"
+ * startingGoal(undefined, null, undefined); // ""
+ */
+export const startingGoal = (
+  back: string | undefined,
+  link: string | null,
+  drafted: OntologyGeneration | null | undefined,
+) => back ?? link ?? drafted?.goal?.trim() ?? "";
+
 /** A connection's own document sets, as Generate's picker groups them. */
 export type OwnedSets = {
   connectorId: string;
@@ -847,7 +866,7 @@ export type MissingFile = { id: string; name?: string };
 
 /**
  * What a load of a version reads of the workspace's documents.
- * - Text (Markdown, MDX, text, and PDFs whose text is read) in its scope
+ * - Text (Markdown, MDX, text, WebVTT, and PDFs whose text is read) in its scope
  *   (`total`, with the other PDFs): those its routes read for what they
  *   hold (`routed`), those it only stores (`stored`), and how many the
  *   current load hasn't read (`unread`: `read` holds the ids it has).
@@ -971,6 +990,176 @@ export function loadDocumentsText(
         ]
       : []),
     "Documents added later are read as they arrive.",
+  ].join(" ");
+}
+
+/**
+ * A version's scope, split by whether a route of its mappings reads the
+ * set: `read` are read for the names and facts their documents hold,
+ * `unread` are only stored, so they add nothing to the graph. Each keeps the
+ * scope's order.
+ *
+ * @example
+ * scopeReads(["a", "b"], [{ name: "r", documents: { kind: "sets", ids: ["b"] }, types: [], links: [] }]);
+ * // { read: ["b"], unread: ["a"] }
+ */
+export function scopeReads(scope: readonly string[], routes: AgentRoute[]) {
+  const reads = (id: string) => routesReading(routes, id).length > 0;
+  return {
+    read: scope.filter(reads),
+    unread: scope.filter((id) => !reads(id)),
+  };
+}
+
+/**
+ * A version's scope in a few words, for its page's header: the sets its
+ * routes read, by name, then how many more it was given and only stores.
+ * `names` gives a list of set ids its names (scopeNames).
+ *
+ * @example
+ * scopeReadsText({ read: ["a"], unread: ["b", "c"] }, () => ["Memos"]); // "Reads Memos; stores 2 more sets unread"
+ * scopeReadsText({ read: [], unread: ["b"] }, () => []); // "Reads none of its 1 document set"
+ */
+export function scopeReadsText(
+  reads: ReturnType<typeof scopeReads>,
+  names: (ids: readonly string[]) => string[],
+): string {
+  const { read, unread } = reads;
+  if (!read.length && !unread.length) return "Reads no documents";
+  if (!read.length)
+    return `Reads none of its ${plural(unread.length, "document set")}`;
+  return `Reads ${andList(names(read))}${unread.length ? `; stores ${unread.length} more ${unread.length === 1 ? "set" : "sets"} unread` : ""}`;
+}
+
+/**
+ * What a load made of its documents, added up over its document sets
+ * (FoundryLoad.documentSets): the sets it holds documents of, how many of
+ * them it read a document of (`setsRead`: what happened, not what its
+ * version routes) and which hold documents its version doesn't read
+ * (`unreadSetIds`), its documents by how each ended, and what the read ones
+ * wrote. `facts` counts a fact once for each document that states it;
+ * `reviews` are those the documents left when the load wrote them, settled
+ * since or not; `unresolved` are the names matched to no one record, nearly
+ * all of which are among the reviews. Undefined for a load that says nothing
+ * of its documents: one from a list, one that holds none, or a grantee's.
+ *
+ * @example
+ * loadDocumentTotals({ documentSets: [{ setId: "a", routed: true, documents: 2, read: 2, facts: "3" }, { setId: "b", documents: 5, notRead: 5 }] });
+ * // { sets: 2, setsRead: 1, unreadSetIds: ["b"], documents: 7, read: 2, notRead: 5, duplicate: 0, failed: 0, waiting: 0, facts: 3, reviews: 0, unresolved: 0 }
+ */
+export function loadDocumentTotals(load: Pick<FoundryLoad, "documentSets">) {
+  const sets = load.documentSets || [];
+  if (!sets.length) return undefined;
+  const sum = (of: (s: (typeof sets)[number]) => number | string | undefined) =>
+    sets.reduce((n, s) => n + Number(of(s) || 0), 0);
+  return {
+    sets: sets.length,
+    setsRead: sets.filter((s) => (s.read || 0) > 0).length,
+    unreadSetIds: sets
+      .filter((s) => (s.notRead || 0) > 0)
+      .map((s) => s.setId || ""),
+    documents: sum((s) => s.documents),
+    read: sum((s) => s.read),
+    notRead: sum((s) => s.notRead),
+    duplicate: sum((s) => s.duplicate),
+    failed: sum((s) => s.failed),
+    waiting: sum((s) => s.waiting),
+    facts: sum((s) => s.facts),
+    attributes: sum((s) => s.attributes),
+    reviews: sum((s) => s.reviews),
+    unresolved: sum((s) => s.unresolved),
+  };
+}
+export type LoadDocumentTotals = NonNullable<
+  ReturnType<typeof loadDocumentTotals>
+>;
+
+/**
+ * A load's documents in a line: the sets it holds, and how many of them it
+ * has read a document of: "so far" while documents still wait, when the
+ * count can only grow. A set its version routes whose documents all failed
+ * or still wait is not read.
+ *
+ * @example
+ * loadSetsLine({ sets: 12, setsRead: 2, waiting: 0 }); // "12 document sets, 2 read into the graph"
+ * loadSetsLine({ sets: 3, setsRead: 0, waiting: 40 }); // "3 document sets, 0 read into the graph so far"
+ */
+export const loadSetsLine = (
+  t: Pick<LoadDocumentTotals, "sets" | "setsRead" | "waiting">,
+) =>
+  `${plural(t.sets, "document set")}, ${formatNumber(t.setsRead)} read into the graph${t.waiting ? " so far" : ""}`;
+
+// The most sets a sentence names before it counts the rest.
+const NAMED_SETS = 6;
+
+/**
+ * What came of a load's documents, in sentences: how many were read for
+ * facts; those its version doesn't read, with their sets' names
+ * (`unreadNames`, as scopeNames gives them; none while the sets aren't
+ * known) and how to have them read; what the read ones wrote and left for
+ * review, as counted when the load wrote them; and those that failed,
+ * repeat another or still wait. While documents wait, none read is "yet".
+ *
+ * @example
+ * loadDocumentsOutcome(
+ *   { unreadSetIds: ["m"], documents: 3, read: 1, notRead: 2, duplicate: 0, failed: 0, waiting: 0, facts: 4, attributes: 3, reviews: 2, unresolved: 1 },
+ *   ["Minutes"],
+ * );
+ * // "1 of 3 documents was read for the names and facts it holds. 2 documents in Minutes are stored and searchable, but no route of this version reads that set, so nothing from them is in the graph: to read them, generate a version whose goal covers them. The document read made 4 fact writes and wrote 3 values (each counts once for each document that states it) and left 2 reviews. 1 name matched no one record: its review is among them. A review settled since stays counted until this load writes the decision, and a disputed value stays counted once chosen."
+ */
+export function loadDocumentsOutcome(
+  t: Omit<LoadDocumentTotals, "sets" | "setsRead">,
+  unreadNames: readonly string[],
+): string {
+  const named =
+    unreadNames.length > NAMED_SETS
+      ? [
+          ...unreadNames.slice(0, NAMED_SETS - 1),
+          `${unreadNames.length - NAMED_SETS + 1} more`,
+        ]
+      : unreadNames;
+  const one = t.notRead === 1;
+  const others = [
+    t.failed ? `${formatNumber(t.failed)} failed` : "",
+    t.duplicate
+      ? `${formatNumber(t.duplicate)} ${t.duplicate === 1 ? "repeats" : "repeat"} another document`
+      : "",
+    t.waiting
+      ? `${formatNumber(t.waiting)} ${t.waiting === 1 ? "is" : "are"} not read yet`
+      : "",
+  ].filter(Boolean);
+  const yet = t.waiting ? " yet" : "";
+  return [
+    t.read
+      ? `${formatNumber(t.read)} of ${plural(t.documents, "document")} ${t.read === 1 ? "was" : "were"} read for the names and facts ${t.read === 1 ? "it holds" : "they hold"}.`
+      : t.documents === 1
+        ? `Its one document was not read for names and facts${yet}.`
+        : `None of its ${plural(t.documents, "document")} was read for names and facts${yet}.`,
+    ...(t.notRead
+      ? [
+          `${plural(t.notRead, "document")}${named.length ? ` in ${andList(named)}` : ""} ${one ? "is" : "are"} stored and searchable, but no route of this version reads ${t.unreadSetIds.length === 1 ? "that set" : "those sets"}, so nothing from ${one ? "it" : "them"} is in the graph: to read ${one ? "it" : "them"}, generate a version whose goal covers ${one ? "it" : "them"}.`,
+        ]
+      : []),
+    ...(t.read
+      ? [
+          `${t.read === 1 ? "The document read" : "The documents read"} made ${plural(t.facts, "fact write")}${t.attributes ? ` and wrote ${plural(t.attributes, "value")}` : ""} (${t.attributes ? "each" : "a fact"} counts once for each document that states it) and left ${plural(t.reviews, "review")}.`,
+          ...(t.unresolved
+            ? [
+                `${plural(t.unresolved, "name")} matched no one record: ${t.unresolved === 1 ? "its review is" : "their reviews are"} among them.`,
+              ]
+            : []),
+          // True whether a settled review waits for the next load or is
+          // written to this one at once. A value chosen for a property in
+          // dispute settles its review and leaves it: every load lists it
+          // (contract 4.14.0).
+          ...(t.reviews
+            ? [
+                "A review settled since stays counted until this load writes the decision, and a disputed value stays counted once chosen.",
+              ]
+            : []),
+        ]
+      : []),
+    ...(others.length ? [`Of the rest, ${andList(others)}.`] : []),
   ].join(" ");
 }
 
@@ -1151,7 +1340,7 @@ export type Gap = { id: string; description: string };
 export type AgentBundle = {
   status?: AgentTurnStatus;
   summary: string;
-  questions: AgentQuestion[];
+  questions: AgentDraftQuestion[];
   usage: NonNullable<AgentBundleDefinition["usage"]>;
   ontologyToml: string;
   mappingsToml: string;
@@ -1165,8 +1354,131 @@ export type AgentBundle = {
   items: Record<string, AgentDraftItem>;
   competency: CompetencyQuestion[];
   gaps: Gap[];
-  leftOut: { what: string; reason: string }[];
+  leftOut: LeftOut[];
 };
+
+/**
+ * The kind of reason a draft gives for leaving a source out, when it is one
+ * the agent checks at its finish (contract 4.19.0, a `left_out` entry's
+ * `because`): the turn ran out of budget before it looked (`not_assessed`),
+ * the user asked for it (`said` quotes their words), or the set's documents
+ * state what a route of the draft already reads from other sets.
+ */
+export type LeftOutBecause =
+  | { kind: "not_assessed" }
+  | { kind: "user_asked"; said: string }
+  | { kind: "documents_state"; route: string; item: string };
+
+/**
+ * Whether a draft's item is a document route the agent added from reading
+ * sample documents of its sets (contract 4.20.0: it serves "probe"). Its
+ * rationale says what the sample held. Any other serves value is no probe.
+ *
+ * @example
+ * isProbeRoute({ toml: "", status: "proposed", rationale: "", serves: ["probe"] }); // true
+ * isProbeRoute({ toml: "", status: "proposed", rationale: "", serves: ["cq.CQ1"] }); // false
+ * isProbeRoute(undefined); // false
+ */
+export const isProbeRoute = (item?: AgentDraftItem) =>
+  !!item?.serves?.includes("probe");
+
+/** A source, field or object the draft left out, and why. */
+export type LeftOut = {
+  what: string;
+  reason: string;
+  because?: LeftOutBecause;
+};
+
+/**
+ * A `left_out` entry's `because`. An entry with none whose reason starts
+ * "Not assessed" counts as not assessed, as the agent reads entries stored
+ * before 4.19.0. A kind this site doesn't know is none, so only the reason
+ * shows, never a code.
+ *
+ * @example
+ * leftOutBecause("not_assessed", "Out of budget."); // { kind: "not_assessed" }
+ * leftOutBecause(undefined, "Not assessed: out of budget."); // { kind: "not_assessed" }
+ * leftOutBecause({ user_asked: { said: "skip the memos" } }, "Asked."); // { kind: "user_asked", said: "skip the memos" }
+ * leftOutBecause({ documents_state: { route: "notes", item: "Person.status" } }, "Read."); // { kind: "documents_state", route: "notes", item: "Person.status" }
+ * leftOutBecause({ guessed: {} }, "Not assessed"); // undefined
+ */
+export function leftOutBecause(
+  because: unknown,
+  reason: string,
+): LeftOutBecause | undefined {
+  if (because === "not_assessed") return { kind: "not_assessed" };
+  if (because == null)
+    return /^not assessed\b/i.test(reason.trim())
+      ? { kind: "not_assessed" }
+      : undefined;
+  if (!isRecord(because)) return undefined;
+  const asked = because.user_asked,
+    stated = because.documents_state;
+  if (isRecord(asked) && text(asked.said))
+    return { kind: "user_asked", said: text(asked.said) };
+  if (isRecord(stated) && text(stated.route) && text(stated.item))
+    return {
+      kind: "documents_state",
+      route: text(stated.route),
+      item: text(stated.item),
+    };
+  return undefined;
+}
+
+/**
+ * A route's item as words: a property "Type.prop" reads "Type’s prop", a
+ * link's name as linkWords reads it.
+ *
+ * @example
+ * routeItemWords("Person.status"); // "Person’s status"
+ * routeItemWords("works_at"); // "works at"
+ */
+export function routeItemWords(item: string): string {
+  const dot = item.indexOf(".");
+  return dot > 0
+    ? `${item.slice(0, dot)}’s ${linkWords(item.slice(dot + 1))}`
+    : linkWords(item);
+}
+
+/**
+ * Why a left-out entry is left out, in plain words, from its `because`:
+ * `route` names the route's documents (the sets it reads). Undefined when
+ * the entry has no kind this site knows, so only its reason shows.
+ *
+ * @example
+ * leftOutBecauseText({ kind: "not_assessed" }, () => ""); // { label: "Not checked yet", detail: "The agent ran out of budget before it looked at this. Generating again can pick it up." }
+ * leftOutBecauseText({ kind: "user_asked", said: "skip the memos" }, () => "").detail; // "Someone asked to leave it out: “skip the memos”."
+ * leftOutBecauseText({ kind: "documents_state", route: "notes", item: "Person.status" }, () => "Board minutes").detail; // "Its documents state Person’s status, which the route reading Board minutes already reads from other documents."
+ */
+export function leftOutBecauseText(
+  because: LeftOutBecause,
+  route: (name: string) => string,
+): { label: string; detail: string } {
+  switch (because.kind) {
+    case "not_assessed":
+      return {
+        label: "Not checked yet",
+        detail:
+          "The agent ran out of budget before it looked at this. Generating again can pick it up.",
+      };
+    case "user_asked":
+      return {
+        label: "Asked to leave out",
+        detail: `Someone asked to leave it out: “${because.said}”.`,
+      };
+    case "documents_state": {
+      const reads = route(because.route);
+      return {
+        label: "Already read elsewhere",
+        detail: `Its documents state ${routeItemWords(because.item)}, which ${
+          reads
+            ? `the route reading ${reads}`
+            : `the ${linkWords(because.route)} route`
+        } already reads from other documents.`,
+      };
+    }
+  }
+}
 
 const STATUSES: AgentTurnStatus[] = ["done", "needs_input", "budget_exhausted"];
 
@@ -1174,9 +1486,9 @@ const STATUSES: AgentTurnStatus[] = ["done", "needs_input", "budget_exhausted"];
 export function readAgentBundle(
   given?: Record<string, unknown> | null,
 ): AgentBundle {
-  const def: Table = isTable(given) ? given : {};
-  const draftView = isTable(def.draft) ? def.draft : {},
-    draft = isTable(draftView.draft) ? draftView.draft : {};
+  const def: Table = isRecord(given) ? given : {};
+  const draftView = isRecord(def.draft) ? def.draft : {},
+    draft = isRecord(draftView.draft) ? draftView.draft : {};
   const items: Record<string, AgentDraftItem> = Object.fromEntries(
     entries(draft.items)
       .filter(([, i]) => typeof i.toml === "string")
@@ -1187,12 +1499,27 @@ export function readAgentBundle(
   const questions = (
     Array.isArray(def.questions) ? def.questions : tables(draft.questions)
   )
-    .filter((q): q is Table => isTable(q) && !!text(q.text))
+    .filter((q): q is Table => isRecord(q) && !!text(q.text))
     .map((q) => ({
       id: text(q.id),
       items: texts(q.items),
       text: text(q.text),
-      options: texts(q.options),
+      header: text(q.header) || null,
+      // Options are {label, description}; a version from before 4.25.0
+      // has bare labels.
+      options: (Array.isArray(q.options) ? q.options : [])
+        .map((o) =>
+          typeof o === "string"
+            ? { label: o, description: null }
+            : isRecord(o)
+              ? {
+                  label: text(o.label),
+                  description: text(o.description) || null,
+                }
+              : { label: "", description: null },
+        )
+        .filter((o) => o.label),
+      multiple: q.multiple === true,
       default: text(q.default) || null,
       blocking: q.blocking === true,
     }));
@@ -1207,13 +1534,13 @@ export function readAgentBundle(
       .flatMap(([id, item]) => {
         const name = id.slice(kind.length + 1);
         const parsed = parseToml(item.toml, (doc) => {
-          const own = isTable(doc[kind]) ? doc[kind][name] : undefined;
-          return isTable(own) ? read(name, own) : undefined;
+          const own = isRecord(doc[kind]) ? doc[kind][name] : undefined;
+          return isRecord(own) ? read(name, own) : undefined;
         });
         return parsed.ok && parsed.value ? [parsed.value] : [];
       })
       .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
-  const usage = isTable(def.usage) ? def.usage : {};
+  const usage = isRecord(def.usage) ? def.usage : {};
   const num = (v: unknown) => (typeof v === "number" ? v : 0);
   return {
     status: STATUSES.find((s) => s === def.status),
@@ -1240,7 +1567,15 @@ export function readAgentBundle(
     })),
     gaps: review("gap", (id, t) => ({ id, description: text(t.description) })),
     leftOut: tables(draft.left_out)
-      .map((l) => ({ what: text(l.what), reason: text(l.reason) }))
+      .map((l): LeftOut => {
+        const reason = text(l.reason),
+          because = leftOutBecause(l.because, reason);
+        return {
+          what: text(l.what),
+          reason,
+          ...(because ? { because } : {}),
+        };
+      })
       .filter((l) => l.what),
   };
 }
@@ -1315,6 +1650,24 @@ export function splitSourceText(what: string) {
   return m
     ? { sourceId: m[1]!, rest: (m[2] || "").replace(/^file\./, "") }
     : { sourceId: undefined, rest: what };
+}
+
+/**
+ * A left-out entry that starts with a document set's id (the agent's id for
+ * a set it was given), with the set's name in its place; any other entry as
+ * it is.
+ *
+ * @example
+ * leftOutSetText("set_1 minutes", [{ id: "set_1", name: "Board" }]); // "Board (document set) minutes"
+ * leftOutSetText("notes", []); // "notes"
+ */
+export function leftOutSetText(
+  what: string,
+  sets: readonly FoundryDocumentSet[],
+): string {
+  const [first = "", ...rest] = what.trim().split(/\s+/);
+  const set = sets.find((s) => s.id === first);
+  return set ? [`${setLabel(set)} (document set)`, ...rest].join(" ") : what;
 }
 
 /**
@@ -1542,7 +1895,7 @@ export function loadRefusal(
 
 /** Read the engine's uint32 counts. Missing or inconsistent counts cannot permit a load. */
 export function readRuleCounts(value: unknown): AgentRuleCounts | undefined {
-  if (!isTable(value)) return undefined;
+  if (!isRecord(value)) return undefined;
   const { count, evaluated } = value;
   if (
     typeof count !== "number" ||
@@ -1575,6 +1928,98 @@ export const loadSources = (mappings: AgentMapping[]) => [
   ),
 ];
 
+/**
+ * The tables a version reads, each once: Definition v1's entities name a
+ * connector and a table, an agent bundle's mappings a source id (a synced
+ * table's hash, or a table file's document id). One that doesn't parse
+ * reads none.
+ *
+ * @example
+ * versionTables({ id: "v", definition: { entities: [{ name: "Customer", source: { connector_id: "c1", table: "customers" } }] } });
+ * // [{ kind: "table", connectorId: "c1", table: "customers" }]
+ */
+export function versionTables(v: OntologyVersion): SourceRef[] {
+  if (versionFormat(v) === "agent_bundle") {
+    const { mappings } = readAgentBundle(v.definition);
+    return mappings.ok
+      ? loadSources(mappings.value).map((sourceId) => ({
+          kind: "agent" as const,
+          sourceId,
+        }))
+      : [];
+  }
+  const pairs = readFoundry(v.definition).entities.flatMap((e) =>
+    e.source?.connector_id && e.source.table
+      ? [`${e.source.connector_id}\0${e.source.table}`]
+      : [],
+  );
+  return [...new Set(pairs)].map((pair) => {
+    const [connectorId = "", table = ""] = pair.split("\0");
+    return { kind: "table", connectorId, table };
+  });
+}
+
+/** A connection an ontology reads, with what it reads of it. */
+export type OntologyConnection = {
+  connector: Connector;
+  // Its synced tables the version maps, in the version's order.
+  tables: string[];
+  // Its own document sets the ontology reads (an API source's pieces, a
+  // Granola connection's notes), by name.
+  sets: string[];
+};
+
+/**
+ * The connections an ontology reads (its Connections page): the connectors
+ * of the synced tables its version maps (`tables`, named by `resolve`: a
+ * connector's table, null for a table file, which is a document rather than
+ * a connection, or undefined when nothing names it), and those whose own
+ * document sets it reads (`sets`, those whose `readBy` names it: an API
+ * source's pieces, a connection's notes or pages). In the workspace's
+ * connector order. `unknown` counts the tables nothing names and those of a
+ * connector deleted since.
+ *
+ * @example
+ * const stripe = { id: "c1", kind: "stripe", name: "Stripe" };
+ * ontologyConnections(
+ *   [stripe],
+ *   ["a", "b", "f"],
+ *   (id) => (id === "f" ? null : id === "a" ? { connectorId: "c1", table: "customers" } : undefined),
+ * );
+ * // { connections: [{ connector: stripe, tables: ["customers"], sets: [] }], unknown: 1 }
+ */
+export function ontologyConnections<T>(
+  connectors: readonly Connector[],
+  tables: readonly T[],
+  resolve: (
+    table: T,
+  ) => { connectorId: string; table: string } | null | undefined,
+  sets: readonly FoundryDocumentSet[] = [],
+): { connections: OntologyConnection[]; unknown: number } {
+  const named = tables.map(resolve).filter((t) => t !== null);
+  const connections = connectors.flatMap((connector): OntologyConnection[] => {
+    const own = [
+        ...new Set(
+          named.flatMap((t) =>
+            t?.connectorId === connector.id ? [t.table] : [],
+          ),
+        ),
+      ],
+      owned = sets
+        .filter((x) => x.connector?.connectorId === connector.id)
+        .map((x) => x.name || x.id);
+    return own.length || owned.length
+      ? [{ connector, tables: own, sets: owned }]
+      : [];
+  });
+  return {
+    connections,
+    unknown: named.filter(
+      (t) => !t || !connectors.some((c) => c.id === t.connectorId),
+    ).length,
+  };
+}
+
 const phases: JobPhase[] = ["provisioning", "ingest", "documents", "finishing"];
 const phaseLabels: Record<JobPhase, string> = {
   provisioning: "Preparing",
@@ -1586,14 +2031,18 @@ const phaseLabels: Record<JobPhase, string> = {
 /**
  * What a job does, in words: a load reads the tables then the documents, an
  * extract (queued by an upload or by making a load current) only the
- * documents its load hasn't read, a delete removes the load.
+ * documents its load hasn't read, a resend applies a person's decisions
+ * (the claims they approved, the values they chose), a delete removes the
+ * load.
  */
 export const kindLabel = (j: GraphJob) =>
   j.kind === "extract"
     ? "New documents"
-    : j.kind === "delete"
-      ? "Delete"
-      : "Tables and documents";
+    : j.kind === "resend"
+      ? "Decisions"
+      : j.kind === "delete"
+        ? "Delete"
+        : "Tables and documents";
 
 /** The step a job is at, in words. */
 export const phaseLabel = (j: GraphJob) =>
@@ -1876,10 +2325,18 @@ export function jobBadge(
     case "succeeded":
       return {
         status: "succeeded",
-        label: j.kind === "delete" ? "Deleted" : "Loaded",
+        label:
+          j.kind === "delete"
+            ? "Deleted"
+            : j.kind === "resend"
+              ? "Applied"
+              : "Loaded",
       };
+    // Stopped before reading every document: a spending cap, the owner's
+    // provider refusing its key or quota, or the model leaving some unread.
+    // The load says which.
     case "budget_exhausted":
-      return { status: "stale", label: "Stopped at the cap" };
+      return { status: "stale", label: "Stopped early" };
     case "failed":
       return { status: "failed", label: "Failed" };
     case "cancelled":
@@ -1891,16 +2348,22 @@ export function jobBadge(
 
 /**
  * A load waiting for Helix to try it again (queued, with the worker's words
- * for its last attempt): the new database still starting, when the attempt
- * failed at the database within the database's first minutes
- * (mayBeStarting, from its ontology's creation); otherwise why it failed.
+ * for its last attempt): the database still building its indexes, which
+ * Helix does before it writes, whatever the database's age; the new
+ * database still starting, when the attempt failed at the database within
+ * the database's first minutes (mayBeStarting, from its ontology's
+ * creation); otherwise why it failed.
  * The worker words a write the gateway refused as starting
  * (rate_limit_unavailable) as any refused write, so the words alone can't
  * tell; the window can.
  */
 export type LoadRetry =
+  | { kind: "indexing" }
   | { kind: "starting" }
   | { kind: "failed"; reason: string };
+
+// The worker's words for an attempt that found an index still building.
+const STILL_INDEXING = /still indexing/i;
 
 // The worker's words for an attempt the database refused. Its "database
 // can't be reached" is about Helix's own records of the database (it never
@@ -1911,6 +2374,7 @@ const AT_THE_DATABASE = /rate_limit_unavailable|database refused a write/i;
  * What a load waiting to be tried again says; null for one that isn't.
  *
  * @example
+ * loadRetry({ id: "j", status: "queued", error: "the database is still indexing its data; Helix will retry" }, createdAt, now); // { kind: "indexing" }
  * loadRetry({ id: "j", status: "queued", error: "the database refused a write; Helix will retry" }, createdAt, now); // { kind: "starting" } in the window
  */
 export function loadRetry(
@@ -1919,16 +2383,30 @@ export function loadRetry(
   now: number,
 ): LoadRetry | null {
   if (j.status !== "queued" || !j.error) return null;
+  if (STILL_INDEXING.test(j.error)) return { kind: "indexing" };
   return AT_THE_DATABASE.test(j.error) && mayBeStarting(ontologyCreatedAt, now)
     ? { kind: "starting" }
     : { kind: "failed", reason: j.error };
 }
 
-/** A load as a status badge: written, ready, or going. */
+/**
+ * A load as a status badge: written, ready, or going. A ready or partial
+ * load the model left documents unread of is never shown as complete: it
+ * reads "Ready, 9 documents not read (provider quota)".
+ */
 export function loadBadge(l?: FoundryLoad | null): {
   status: Status;
   label: string;
 } {
+  const unread = l?.unread?.documents ?? 0;
+  if (unread > 0 && (l?.status === "ready" || l?.status === "partial")) {
+    const docs = unread === 1 ? "document" : "documents";
+    const why = l.unread?.reason ? ` (${l.unread.reason})` : "";
+    return {
+      status: "stale",
+      label: `Ready, ${unread.toLocaleString("en-US")} ${docs} not read${why}`,
+    };
+  }
   switch (l?.status) {
     case "writing":
       return { status: "running", label: "Writing" };
@@ -1982,30 +2460,26 @@ export function loadActions(l: FoundryLoad): {
 // ---------------------------------------------------------------- Choosing a load
 
 /**
- * The load a page reads, from its `?load=`: the named load, Other data
- * ("other"), or by default the current load, else the newest one while none
- * is current (even one still being written). With no load at all there is
- * nothing to read but Other data, which only `?load=other` asks for: the
- * pages say to load the ontology instead. A load the list doesn't hold
- * (deleted, or never this ontology's) is missing.
+ * The load a page reads, from its `?load=`: the named load, or by default the
+ * current load, else the newest one while none is current (even one still
+ * being written). With no load at all there is nothing to read: the pages say
+ * to load the ontology instead. A load the list doesn't hold (deleted, or never
+ * this ontology's) is missing.
  */
 export type LoadChoice =
   | { kind: "load"; load: FoundryLoad; explicit: boolean }
-  | { kind: "other" }
   | { kind: "missing"; id: string }
   | { kind: "none" };
 
 /**
  * @example
  * chooseLoad([], undefined, null); // { kind: "none" }
- * chooseLoad([], undefined, "other"); // { kind: "other" }
  */
 export function chooseLoad(
   loads: readonly FoundryLoad[],
   currentId: string | undefined,
   param: string | null,
 ): LoadChoice {
-  if (param === "other") return { kind: "other" };
   const [newest] = loads;
   if (!newest) return { kind: "none" };
   if (param) {
@@ -2062,23 +2536,6 @@ export function loadOptionLabel(l: FoundryLoad): string {
       break;
   }
   return parts.join(" · ");
-}
-
-/**
- * The labels some load's version names (its types and links), for telling
- * Other data from the loads' under them; versions are immutable, so each is
- * read once.
- */
-export function versionLabels(
-  namings: readonly {
-    types: ReadonlyMap<string, unknown>;
-    links: ReadonlySet<string>;
-  }[],
-): { nodes: Set<string>; edges: Set<string> } {
-  return {
-    nodes: new Set(namings.flatMap((n) => [...n.types.keys()])),
-    edges: new Set(namings.flatMap((n) => [...n.links])),
-  };
 }
 
 /**
@@ -2172,7 +2629,7 @@ export function loadSteps(
       label: queued ? "Waiting to start" : "Started",
       status: queued ? "active" : "done",
     },
-    ...(j.kind === "extract"
+    ...(j.kind === "extract" || j.kind === "resend"
       ? []
       : [
           step(
@@ -2272,21 +2729,13 @@ export function isNoSubscription(error: unknown): boolean {
 
 // ---------------------------------------------------------------- New ontology
 
-/** The steps of /ontology/new, in order. */
-export const WIZARD_STEPS = [
-  "name",
-  "database",
-  "sources",
-  "goal",
-  "review",
-] as const;
-export type WizardStepId = (typeof WIZARD_STEPS)[number];
 /**
- * The steps of a workspace's first ontology of its own (the sample's
- * doesn't count): its name and its new database come from what it drafts
- * from (firstOntologyWizard), so it asks only that and the goal.
+ * The steps of /ontology/new, in order: the user's company (researched from
+ * its site, optional), what to draft from, the goal, then the review, which
+ * holds the name and database under Advanced.
  */
-export const FIRST_WIZARD_STEPS = ["sources", "goal", "review"] as const;
+export const WIZARD_STEPS = ["company", "sources", "goal", "review"] as const;
+export type WizardStepId = (typeof WIZARD_STEPS)[number];
 
 /**
  * The steps that draft an existing ontology's first version on its
@@ -2347,6 +2796,62 @@ export function newDatabase(
   };
 }
 
+/** What an earlier attempt at /ontology/new made, for a retry to reuse. */
+export type MadeResources = {
+  project?: { id: string; name: string };
+  database?: { id: string; projectId: string; name: string };
+};
+
+/**
+ * How Create gets its database: one to use, or one to create, in a project
+ * the workspace has or a new one.
+ */
+export type DatabasePlan =
+  | { kind: "use"; tenantId: string }
+  | {
+      kind: "create";
+      project: { kind: "existing"; id: string } | { kind: "new"; name: string };
+      name: string;
+    };
+
+/**
+ * How Create gets the database `pick` names, reusing what an earlier
+ * attempt made (`made`): its database whatever it is called while Advanced
+ * leaves the database at its default (`chosen` false: the default's name
+ * follows the goal and the research, which may have changed since), else
+ * only for the same project and name; its new project while the name stands.
+ *
+ * @example
+ * const made = { project: { id: "p1", name: "Acme" }, database: { id: "t1", projectId: "p1", name: "Stripe" } };
+ * const pick = { kind: "new", project: { kind: "new", name: "Acme" }, name: "Globex operations" } as const;
+ * databasePlan(pick, made, false); // { kind: "use", tenantId: "t1" }
+ * databasePlan(pick, made, true);
+ * // { kind: "create", project: { kind: "existing", id: "p1" }, name: "Globex operations" }
+ * databasePlan({ kind: "existing", tenantId: "t2" }, made, true); // { kind: "use", tenantId: "t2" }
+ */
+export function databasePlan(
+  pick: DatabasePick,
+  made: MadeResources,
+  chosen: boolean,
+): DatabasePlan {
+  if (pick.kind === "existing") return { kind: "use", tenantId: pick.tenantId };
+  const p = pick.project,
+    projectId =
+      p.kind === "existing"
+        ? p.id
+        : made.project?.name === p.name
+          ? made.project.id
+          : undefined;
+  const m = made.database;
+  if (m && (!chosen || (m.projectId === projectId && m.name === pick.name)))
+    return { kind: "use", tenantId: m.id };
+  return {
+    kind: "create",
+    project: projectId ? { kind: "existing", id: projectId } : p,
+    name: pick.name,
+  };
+}
+
 /** What a generation's steps (its sources and goal) have chosen so far. */
 export type DraftChoices = {
   // The connectors chosen; null is every synced one. Never an API source's:
@@ -2358,11 +2863,345 @@ export type DraftChoices = {
   goal: string;
 };
 
-/** What /ontology/new has chosen so far. */
+/**
+ * The company step's outcome: its site's research, what the company does
+ * (starts as the research's summary; the person may correct it) and the
+ * answers to its questions, by question id (each starts as its best guess).
+ */
+export type CompanyChoice = {
+  research: FoundryCompanyResearch;
+  summary: string;
+  answers: ReadonlyMap<string, string>;
+};
+
+/**
+ * What the company does as draft-goal's `summary`: the person's correction,
+ * trimmed, or undefined when they kept the research's (or cleared it, which
+ * the backend reads as keeping it too).
+ *
+ * @example
+ * correctedSummary({ research: { id: "r", summary: "Sells anvils." }, summary: " Sells anvils. ", answers: new Map() }) // undefined
+ * correctedSummary({ research: { id: "r", summary: "Sells anvils." }, summary: "Makes anvils.", answers: new Map() }) // "Makes anvils."
+ */
+export function correctedSummary(company: CompanyChoice): string | undefined {
+  const said = company.summary.trim();
+  return said && said !== (company.research.summary || "").trim()
+    ? said
+    : undefined;
+}
+
+/**
+ * What /ontology/new has chosen so far: the company researched (null while
+ * none is), the sources and goal, the name a goal drafted from the research
+ * came with ("" for none), and Advanced's overrides: a name ("" takes the
+ * derived one) and a database (null takes a new one, newDatabase).
+ */
 export type WizardDraft = DraftChoices & {
+  company: CompanyChoice | null;
+  draftedName: string;
   name: string;
   database: DatabasePick | null;
 };
+
+/**
+ * Consumer mail providers, as the backend's enrichment gate lists them
+ * (backend/enrichment/gate.go freeMailDomains): an address there says
+ * nothing of its owner's company.
+ */
+const FREE_MAIL = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "ymail.com",
+  "rocketmail.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "proton.me",
+  "protonmail.com",
+  "protonmail.ch",
+  "pm.me",
+  "web.de",
+  "mail.com",
+  "email.com",
+  "mail.ru",
+  "bk.ru",
+  "inbox.ru",
+  "list.ru",
+  "qq.com",
+  "163.com",
+  "126.com",
+  "sina.com",
+  "zoho.com",
+  "fastmail.com",
+  "hey.com",
+  "tutanota.com",
+  "tuta.io",
+  "comcast.net",
+  "verizon.net",
+  "att.net",
+  "sbcglobal.net",
+  "btinternet.com",
+  "orange.fr",
+  "free.fr",
+  "laposte.net",
+  "libero.it",
+  "seznam.cz",
+  "naver.com",
+  "daum.net",
+  "rediffmail.com",
+  "t-online.de",
+  "freenet.de",
+  "wp.pl",
+  "o2.pl",
+  "interia.pl",
+  "abv.bg",
+  "rambler.ru",
+]);
+// Providers under many country domains (yahoo.co.uk, gmx.de), by the
+// domain's first label (gate.go freeMailBrands).
+const FREE_MAIL_BRANDS = new Set([
+  "yahoo",
+  "hotmail",
+  "outlook",
+  "live",
+  "msn",
+  "aol",
+  "gmx",
+  "yandex",
+]);
+
+// Second-level labels a country code registers names under (co.uk, com.au,
+// ac.uk, co.jp, ne.jp): with one, the suffix is two labels. The site has no
+// public suffix list, so this stands in for the backend's.
+const SECOND_LEVEL = new Set([
+  "co",
+  "com",
+  "ac",
+  "org",
+  "net",
+  "gov",
+  "edu",
+  "ne",
+  "or",
+]);
+
+/**
+ * The part of a host a registrant owns, as the backend's RegistrableDomain
+ * reads it (backend/enrichment/gate.go): its suffix plus one label,
+ * lowercased, without a trailing dot, so a subdomain and www. go. A suffix
+ * is one label, or two under a country code (SECOND_LEVEL). "" for a host
+ * that isn't dotted, is an IP address or is a suffix alone.
+ *
+ * @example
+ * registrableDomain("www.Globex.com."); // "globex.com"
+ * registrableDomain("mail.acme.co.uk"); // "acme.co.uk"
+ * registrableDomain("co.uk"); // ""
+ * registrableDomain("10.0.0.1"); // ""
+ */
+export function registrableDomain(host: string): string {
+  const h = host.trim().toLowerCase().replace(/\.$/, "");
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h)) return "";
+  const labels = h.split("."),
+    tld = labels[labels.length - 1]!;
+  if (!/^[a-z]/.test(tld)) return "";
+  const suffix =
+    tld.length === 2 && SECOND_LEVEL.has(labels[labels.length - 2]!) ? 2 : 1;
+  return labels.length > suffix ? labels.slice(-suffix - 1).join(".") : "";
+}
+
+/**
+ * The company domain an email address names, for the company step to start
+ * from: its registrable domain (registrableDomain), or "" for a consumer
+ * provider's (FREE_MAIL, or a FREE_MAIL_BRANDS first label, as gate.go's
+ * FreeMail) or an address without a dotted domain (a local install's
+ * owner@localhost).
+ *
+ * @example
+ * companyDomain("grace@eu.Globex-Industries.com"); // "globex-industries.com"
+ * companyDomain("jo@live.ucl.ac.uk"); // "ucl.ac.uk"
+ * companyDomain("grace@gmail.com"); // ""
+ * companyDomain("grace@mail.yahoo.co.uk"); // ""
+ * companyDomain("owner@localhost"); // ""
+ */
+export function companyDomain(email: string): string {
+  const at = email.lastIndexOf("@"),
+    domain = at < 0 ? "" : registrableDomain(email.slice(at + 1));
+  return domain &&
+    !FREE_MAIL.has(domain) &&
+    !FREE_MAIL_BRANDS.has(domain.split(".")[0]!)
+    ? domain
+    : "";
+}
+
+/** Where the company step's research stands: the domain asked for while it runs, or why it failed. */
+export type ResearchRun =
+  | { kind: "idle" }
+  | { kind: "pending"; domain: string }
+  | { kind: "failed"; error: unknown };
+
+/**
+ * Where drafting a goal from the research stands: the research it drafts
+ * from while it runs, `done` once a draft has just landed (the page says so
+ * and focuses the goal), or why it failed.
+ */
+export type GoalDraftRun =
+  | { kind: "idle" }
+  | { kind: "pending"; researchId: string }
+  | { kind: "done" }
+  | { kind: "failed"; error: unknown };
+
+/**
+ * The new-ontology wizard's company and goal: the domain as typed, the
+ * research and its answers, the goal, the goal and name a draft from the
+ * research wrote (null until one is), the research and draft running, and
+ * the research the goal step last drafted for on its own (`autoDrafted`, so
+ * it does once per research).
+ */
+export type CompanyFlow = {
+  domain: string;
+  company: CompanyChoice | null;
+  goal: string;
+  drafted: { goal: string; name: string } | null;
+  research: ResearchRun;
+  draft: GoalDraftRun;
+  autoDrafted: string | null;
+};
+
+export type CompanyFlowAction =
+  | { type: "domain"; domain: string }
+  | { type: "research-start" }
+  | { type: "research-done"; domain: string; research: FoundryCompanyResearch }
+  | { type: "research-failed"; domain: string; error: unknown }
+  | { type: "answer"; questionId: string; answer: string }
+  | { type: "summary"; summary: string }
+  | { type: "goal"; goal: string }
+  // `auto`: the goal step drafting on its own, only into an empty goal and
+  // once per research; else Write it again.
+  | { type: "draft-start"; auto: boolean }
+  | { type: "draft-done"; researchId: string; goal: string; name: string }
+  | { type: "draft-failed"; researchId: string; error: unknown };
+
+/**
+ * The company flow after `action`, or `flow` itself when it doesn't apply,
+ * so a caller starts a call only when its start changed the flow:
+ *
+ * - `domain` drops the research, abandoning one running (its answer is then
+ *   dropped), and a goal a draft from it wrote and nobody edited.
+ * - `research-start` needs a domain and none running; its answer
+ *   (`research-done`, `research-failed`) applies only while it still runs for
+ *   that domain. New research starts each answer as its best guess and drops
+ *   the last research's unedited goal, as `domain` does.
+ * - `draft-start` needs research and no draft running; `auto` also needs an
+ *   empty goal and a research not drafted for on its own yet. Its answer
+ *   applies only while it runs for the research chosen: `draft-done` writes
+ *   the goal (`done` until the goal is edited).
+ *
+ * @example
+ * const flow: CompanyFlow = { domain: "globex.com", company: null, goal: "", drafted: null, research: { kind: "idle" }, draft: { kind: "idle" }, autoDrafted: null };
+ * companyFlow(flow, { type: "research-start" }).research; // { kind: "pending", domain: "globex.com" }
+ * const typed = companyFlow(companyFlow(flow, { type: "research-start" }), { type: "domain", domain: "initech.com" });
+ * companyFlow(typed, { type: "research-done", domain: "globex.com", research: { id: "r1" } }) === typed; // true
+ */
+export function companyFlow(
+  flow: CompanyFlow,
+  action: CompanyFlowAction,
+): CompanyFlow {
+  // A new research (or none): the goal drafted from the last one goes
+  // unless edited, and a draft running for it is dropped.
+  const switched = (company: CompanyChoice | null): CompanyFlow => ({
+    ...flow,
+    company,
+    goal: flow.drafted && flow.goal === flow.drafted.goal ? "" : flow.goal,
+    drafted: null,
+    draft: { kind: "idle" },
+  });
+  const research = flow.research,
+    draft = flow.draft,
+    id = flow.company?.research.id;
+  switch (action.type) {
+    case "domain":
+      return {
+        ...(flow.company ? switched(null) : flow),
+        domain: action.domain,
+        research: { kind: "idle" },
+      };
+    case "research-start": {
+      const domain = flow.domain.trim();
+      return !domain || research.kind === "pending"
+        ? flow
+        : { ...flow, research: { kind: "pending", domain } };
+    }
+    case "research-done":
+      return research.kind === "pending" && research.domain === action.domain
+        ? {
+            ...switched({
+              research: action.research,
+              summary: action.research.summary || "",
+              answers: new Map(
+                (action.research.questions || []).map((q) => [
+                  q.id,
+                  q.bestGuess || "",
+                ]),
+              ),
+            }),
+            research: { kind: "idle" },
+          }
+        : flow;
+    case "research-failed":
+      return research.kind === "pending" && research.domain === action.domain
+        ? { ...flow, research: { kind: "failed", error: action.error } }
+        : flow;
+    case "answer":
+      return flow.company
+        ? {
+            ...flow,
+            company: {
+              ...flow.company,
+              answers: new Map(flow.company.answers).set(
+                action.questionId,
+                action.answer,
+              ),
+            },
+          }
+        : flow;
+    case "summary":
+      return flow.company
+        ? { ...flow, company: { ...flow.company, summary: action.summary } }
+        : flow;
+    case "goal":
+      return {
+        ...flow,
+        goal: action.goal,
+        draft: draft.kind === "done" ? { kind: "idle" } : draft,
+      };
+    case "draft-start":
+      return !id ||
+        draft.kind === "pending" ||
+        (action.auto && (!!flow.goal.trim() || flow.autoDrafted === id))
+        ? flow
+        : {
+            ...flow,
+            draft: { kind: "pending", researchId: id },
+            autoDrafted: action.auto ? id : flow.autoDrafted,
+          };
+    case "draft-done":
+    case "draft-failed":
+      if (
+        draft.kind !== "pending" ||
+        draft.researchId !== action.researchId ||
+        id !== action.researchId
+      )
+        return flow;
+      return action.type === "draft-done"
+        ? {
+            ...flow,
+            goal: action.goal,
+            drafted: { goal: action.goal, name: action.name },
+            draft: { kind: "done" },
+          }
+        : { ...flow, draft: { kind: "failed", error: action.error } };
+  }
+}
 
 /**
  * What a draft is checked against, each undefined while it loads: the
@@ -2439,7 +3278,10 @@ type Walk<Id extends string> = {
 };
 
 export type Wizard = Walk<WizardStepId> & {
-  // Set once every step before the review is ready or skipped.
+  // What it is called unless Advanced names it: Advanced's placeholder.
+  derivedName: string;
+  // Set once every step before the review is ready or skipped, and
+  // Advanced's choices hold.
   request: WizardRequest | null;
 };
 
@@ -2457,10 +3299,9 @@ export const STEP_COPY: Record<
   WizardStepId | DraftStepId | OntologyStepId,
   { title: string; text: string }
 > = {
-  name: { title: "Name", text: "What people will call it." },
-  database: {
-    title: "Database",
-    text: "Where its entities and facts are written: a Helix database you have, or a new one.",
+  company: {
+    title: "Your company",
+    text: "Foundry reads your company’s site and asks what it can’t tell, so the goal starts from what you do.",
   },
   sources: {
     title: "Connect your data or upload documents",
@@ -2469,10 +3310,10 @@ export const STEP_COPY: Record<
       ? "What Foundry’s agent drafts from: synced tables, table files, and folders of contracts, notes and other text. Any will do."
       : "What Foundry’s agent drafts from: synced tables, pieces your agents send, table files, and folders of contracts, notes and other text. Any will do.",
   },
-  goal: { title: "Goal", text: "What it should serve, in your words." },
+  goal: { title: "Goal", text: "Describe the questions you want to answer." },
   review: {
     title: "Review and create",
-    text: "Foundry creates it, then its agent drafts a first version.",
+    text: "Foundry creates it, its agent drafts it, then Foundry loads it and emails you.",
   },
   draft: {
     title: "Generate a draft",
@@ -2582,7 +3423,8 @@ export function setSourcesText(documents: readonly FoundryDocument[]) {
 
 /**
  * A generation's sources checked against the workspace's connectors, sets
- * and documents, and what generating from them sends. It needs one source,
+ * and documents, what generating from them sends, and how many tables they
+ * hold toward MAX_TABLES (`tables`, which the picker shows). It needs one source,
  * any kind: a synced connector, an API source it can read, a table file
  * that has been read, or a chosen set holding text. Tables, table files and
  * API sources read through mappings (one table each) together count toward
@@ -2591,8 +3433,14 @@ export function setSourcesText(documents: readonly FoundryDocument[]) {
  * file of a chosen set still being read, is waited for while nothing else
  * is ready, and said in a `note` once something is: a generation started
  * now leaves it out. None chosen of the connectors sends `noConnectors`.
- * `documents` are the uploads: a connector's set holds text only, counted
- * by the set.
+ * `documents` are the uploads; a connector's set is counted by the set, its
+ * documents as text, since the site doesn't list them. A Google Drive PDFs
+ * set's PDFs are read after their sync (one still being read, or a scan, has
+ * no text yet), so a set of those alone passes here and the WFE refuses the
+ * generation, saying why. What `facts` lack counts as gone, whatever
+ * `draft` names: it is how an ontology of the user's own never sees the
+ * sample company's connector and set (isSampleConnector, isSampleSet), even
+ * as every synced connector or in a choice made earlier.
  *
  * API sources (kind events) are chosen in `eventSources` only, each with
  * its mode: every synced connector, and `connectorIds`, leave them out, and
@@ -2606,18 +3454,19 @@ export function setSourcesText(documents: readonly FoundryDocument[]) {
  * @example
  * const facts = { connectors: [], sets: [{ id: "g", name: "General" }], documents: [{ id: "d", setId: "g", mediaType: "text/csv", status: "uploaded", read: { state: "FOUNDRY_FILE_READ_STATE_READY" } }] };
  * generationSources({ connectorIds: null, eventSources: new Map(), setIds: new Set(["g"]) }, facts);
- * // { state: { kind: "ready", summary: "General: 1 table file" }, request: { noConnectors: true, documentSetIds: ["g"] } }
+ * // { state: { kind: "ready", summary: "General: 1 table file" }, request: { noConnectors: true, documentSetIds: ["g"] }, tables: 1 }
  * const replies = { id: "e1", kind: "events", name: "Agent replies", tables: [{ name: "events", rowCount: "3" }] };
  * generationSources({ connectorIds: null, eventSources: new Map([["e1", "FOUNDRY_EVENT_SOURCE_MODE_STRUCTURED"]]), setIds: new Set() }, { ...facts, connectors: [replies] });
  * // { state: { kind: "ready", summary: "Agent replies (mappings)" },
- * //   request: { noConnectors: true, eventSources: [{ connectorId: "e1", mode: "FOUNDRY_EVENT_SOURCE_MODE_STRUCTURED" }], documentSetIds: [] } }
+ * //   request: { noConnectors: true, eventSources: [{ connectorId: "e1", mode: "FOUNDRY_EVENT_SOURCE_MODE_STRUCTURED" }], documentSetIds: [] },
+ * //   tables: 1 }
  * generationSources({ connectorIds: null, eventSources: new Map([["e1", "FOUNDRY_EVENT_SOURCE_MODE_EXTRACTION"]]), setIds: new Set() }, { ...facts, connectors: [replies] }).state;
  * // { kind: "blocked", reason: "Agent replies has no text field." }
  */
 export function generationSources(
   draft: Pick<DraftChoices, "connectorIds" | "eventSources" | "setIds">,
   facts: Pick<WizardFacts, "connectors" | "sets" | "documents">,
-): { state: StepState; request: GenerateSources } {
+): { state: StepState; request: GenerateSources; tables: number } {
   const blocked = (reason: string): StepState => ({ kind: "blocked", reason });
   const all = facts.connectors || [],
     connectors = all.filter((c) => !isEventSource(c.kind)),
@@ -2649,14 +3498,17 @@ export function generationSources(
       (s) => draft.setIds.has(s.id) && !isEventSourceSet(s),
     ),
     uploads = documentSources(
-      (facts.documents || []).filter((d) => draft.setIds.has(d.setId || "")),
+      (facts.documents || []).filter((d) => sets.some((s) => s.id === d.setId)),
     ),
     docs = {
       ...uploads,
       text:
         uploads.text +
+        // A connector's set by its count: its documents aren't listed here.
         sets.reduce((n, s) => n + (s.connector ? s.documents || 0 : 0), 0),
     };
+  // What counts toward MAX_TABLES.
+  const counted = tables + docs.files;
   const [first, ...rest] = picked.map((c) => c.id),
     [pick, ...picks] = events.map(
       (e): FoundryEventSourcePick => ({ connectorId: e.c.id, mode: e.mode }),
@@ -2692,9 +3544,9 @@ export function generationSources(
               ? `A generation reads at most ${MAX_GENERATION_SETS} document sets, each API source read by extraction among them. Uncheck some.`
               : `A generation reads at most ${MAX_GENERATION_SETS} document sets. Uncheck some.`,
           )
-        : tables + docs.files > MAX_TABLES
+        : counted > MAX_TABLES
           ? blocked(
-              `One generation covers at most ${MAX_TABLES} tables, table files included. Choose fewer connectors or sets.`,
+              `These sources hold ${countText(counted, "table")} and one draft reads at most ${MAX_TABLES}, table files included. Untick connectors or sets until it’s ${MAX_TABLES} or fewer.`,
             )
           : empty.length
             ? blocked(lacking(empty, "no pieces yet"))
@@ -2756,7 +3608,7 @@ export function generationSources(
                           }
                         : {}),
                     };
-  return { state, request };
+  return { state, request, tables: counted };
 }
 
 /**
@@ -2943,50 +3795,80 @@ function walk<Id extends string>(
  * /ontology/new's steps checked against what the workspace holds: whether
  * each lets the user on and what it chose, the step to show for `requested`
  * (a `?step=` value; the first while it is missing or unknown), where Back
- * and Continue go, and, once everything is chosen, what creating sends.
+ * and Continue go, the name it gets unless Advanced names it, and, once
+ * everything is chosen, what creating sends.
  *
- * - Name: required.
- * - Database: one not used by another ontology, or a new one, named, in a
- *   project the workspace has or a new one, named.
+ * - Your company: optional; ready once its site is researched, with how
+ *   many questions have an answer.
  * - Connect your data or upload documents: at least one source, any kind
  *   (generationSources): a synced connector, an API source with pieces, a
  *   table file that has been read, or a set holding text; at most
  *   MAX_TABLES tables, table files and API sources and MAX_GENERATION_SETS
  *   sets. Ids of sets and API sources that are gone are dropped.
  * - Goal: optional; at most MAX_GOAL characters.
+ * - Review: Advanced's name ("" for the derived one) and database (null for
+ *   a new one, newDatabase, which waits for the projects to be read): an
+ *   existing one free and live, or a new one named, in a project the
+ *   workspace has or a new one, named. What blocks it says why there.
  *
- * A step whose reads are loading is passable: the one asked for still
- * shows, and nothing is sent until they load.
+ * The derived name is the one a goal drafted from the research came with,
+ * else the research's suggestion, else the goal's title (titleFromGoal),
+ * else what it drafts from (firstOntologyName). A step whose reads are
+ * loading is passable: the one asked for still shows, and nothing is sent
+ * until they load.
  *
  * @example
- * const draft = { name: "Orders", database: { kind: "existing", tenantId: "t1" }, connectorIds: null, eventSources: new Map(), setIds: new Set<string>(), goal: "" };
+ * const draft = { company: null, draftedName: "", name: "", database: null, connectorIds: null, eventSources: new Map(), setIds: new Set<string>(), goal: "" };
  * const facts = {
- *   databases: [{ tenantId: "t1", projectId: "p1", project: "Production", name: "orders" }],
+ *   databases: [],
+ *   projects: [],
  *   connectors: [{ id: "c1", kind: "stripe", name: "Stripe", tables: [{ name: "charges" }] }],
  *   sets: [],
  *   documents: [],
  * };
- * newOntologyWizard(draft, facts, "review").current; // "review"
- * newOntologyWizard(draft, facts, "review").steps.map((s) => s.state);
- * // [{ kind: "ready", summary: "Orders" }, { kind: "ready", summary: "orders in Production" },
- * //  { kind: "ready", summary: "Stripe: 1 table" }, { kind: "skipped" },
- * //  { kind: "ready", summary: "" }]
- * newOntologyWizard({ ...draft, name: " " }, facts, "review").current; // "name"
- * newOntologyWizard(draft, facts, null).next; // "database"
+ * newOntologyWizard(draft, facts, "Acme", null).current; // "company"
+ * newOntologyWizard(draft, facts, "Acme", "review").steps.map((s) => s.state);
+ * // [{ kind: "skipped" }, { kind: "ready", summary: "Stripe: 1 table" }, { kind: "skipped" }, { kind: "ready", summary: "" }]
+ * newOntologyWizard(draft, facts, "Acme", "review").request;
+ * // { name: "Stripe",
+ * //   database: { kind: "new", project: { kind: "new", name: "Acme" }, name: "Stripe" },
+ * //   generate: { connectorIds: ["c1"], documentSetIds: [] } }
+ * newOntologyWizard({ ...draft, goal: "Which charges fail? By card." }, facts, "Acme", "review").derivedName; // "Which charges fail?"
  */
 export function newOntologyWizard(
   draft: WizardDraft,
   facts: WizardFacts,
+  workspace: string,
   requested: string | null,
 ): Wizard {
   const ready = (summary: string): StepState => ({ kind: "ready", summary }),
     blocked = (reason: string): StepState => ({ kind: "blocked", reason }),
     loading: StepState = { kind: "loading" };
-  const name = draft.name.trim();
-
+  const company = draft.company,
+    answered = company
+      ? [...company.answers.values()].filter((a) => a.trim()).length
+      : 0;
+  const choices = choiceSteps(draft, facts);
+  const derivedName =
+    [
+      draft.draftedName,
+      company?.research.suggestedName,
+      titleFromGoal(draft.goal),
+    ]
+      .map((n) => n?.trim())
+      .find((n) => !!n) ??
+    firstOntologyName(choices.generate, facts, workspace);
+  const name = draft.name.trim() || derivedName;
+  // Advanced's database: the one chosen, else a new one named as the
+  // ontology (once the projects are read).
+  const pick: DatabasePick | null =
+    draft.database ??
+    (facts.projects ? newDatabase(name, workspace, facts.projects) : null);
   const database = ((d): StepState => {
-    if (!d) return blocked("Choose a database, or create one.");
+    if (!d) return loading;
     if (d.kind === "existing") {
+      if (!d.tenantId)
+        return blocked("Choose a database, or create a new one.");
       if (!facts.databases) return loading;
       const c = facts.databases.find((x) => x.tenantId === d.tenantId);
       if (!c) return blocked("That database is gone. Choose another.");
@@ -2994,66 +3876,68 @@ export function newOntologyWizard(
         return blocked(`${c.name} is used by ${c.usedBy}. Choose another.`);
       return ready(`${c.name} in ${c.project}`);
     }
-    const db = d.name.trim(),
-      project = d.project;
-    if (project.kind === "new" && !project.name.trim())
+    if (d.project.kind === "new" && !d.project.name.trim())
       return blocked("Name the new project.");
-    if (!db) return blocked("Name the new database.");
-    if (project.kind === "new")
-      return ready(
-        `A new database, ${db}, in a new project, ${project.name.trim()}`,
-      );
-    if (!facts.projects) return loading;
-    const p = facts.projects.find((x) => x.id === project.id);
-    if (!p) return blocked("That project is gone. Choose another.");
-    return ready(
-      `A new database, ${db}, in ${p.displayName || p.slug || p.id}`,
-    );
-  })(draft.database);
-
-  const choices = choiceSteps(draft, facts);
+    if (!d.name.trim()) return blocked("Name the new database.");
+    if (d.project.kind === "existing") {
+      if (!facts.projects) return loading;
+      const { id } = d.project;
+      if (!facts.projects.some((x) => x.id === id))
+        return blocked("That project is gone. Choose another.");
+    }
+    return ready("");
+  })(pick);
   const { done, ...at } = walk(
     WIZARD_STEPS,
     [
       {
-        id: "name",
-        optional: false,
-        state: name ? ready(name) : blocked("Name the ontology."),
+        id: "company",
+        optional: true,
+        state: company
+          ? ready(
+              `${company.research.companyName || company.research.domain || "Your company"}: ${countText(answered, "answer")}`,
+            )
+          : { kind: "skipped" },
       },
-      { id: "database", optional: false, state: database },
       ...choices.steps,
     ],
     requested,
   );
+  const holds = done && database.kind === "ready" && !!pick;
   return {
     ...at,
-    request:
-      done && draft.database
-        ? {
-            name,
-            database:
-              draft.database.kind === "existing"
-                ? draft.database
-                : {
-                    kind: "new",
-                    project:
-                      draft.database.project.kind === "new"
-                        ? {
-                            kind: "new",
-                            name: draft.database.project.name.trim(),
-                          }
-                        : draft.database.project,
-                    name: draft.database.name.trim(),
-                  },
-            generate: choices.generate,
-          }
-        : null,
+    // The review says what keeps Advanced's choices from holding, and waits
+    // while the databases or projects they need are read.
+    steps:
+      done && database.kind !== "ready"
+        ? at.steps.map((s) =>
+            s.id === "review" ? { ...s, state: database } : s,
+          )
+        : at.steps,
+    derivedName,
+    request: holds
+      ? {
+          name,
+          database:
+            pick.kind === "existing"
+              ? pick
+              : {
+                  kind: "new",
+                  project:
+                    pick.project.kind === "new"
+                      ? { kind: "new", name: pick.project.name.trim() }
+                      : pick.project,
+                  name: pick.name.trim(),
+                },
+          generate: choices.generate,
+        }
+      : null,
   };
 }
 
 /**
- * The name a first ontology gets, which its wizard doesn't ask for: what
- * it drafts from, by name (its connectors, then its API sources, then its
+ * The name of an ontology neither its research nor its goal names: what it
+ * drafts from, by name (its connectors, then its API sources, then its
  * document sets), else the workspace's, cut to the 100 characters a name
  * takes.
  *
@@ -3089,42 +3973,6 @@ export function firstOntologyName(
     ? listText([...new Set(names)])
     : workspace.trim() || "My ontology";
   return [...name].slice(0, 100).join("").trim();
-}
-
-/**
- * /ontology/new for a workspace's first ontology of its own: the sources
- * and Goal steps, checked as newOntologyWizard checks them, then the
- * review. It is named from what it drafts from (firstOntologyName) and
- * goes on a new database named as it, in the workspace's first project,
- * else a new one named as the workspace (newDatabase); its request waits
- * for the projects to be read.
- *
- * @example
- * const facts = { projects: [], connectors: [{ id: "c1", kind: "stripe", name: "Stripe", tables: [{ name: "charges" }] }], sets: [], documents: [] };
- * const draft = { connectorIds: null, eventSources: new Map(), setIds: new Set<string>(), goal: "" };
- * firstOntologyWizard(draft, facts, "Acme", null).current; // "sources"
- * firstOntologyWizard(draft, facts, "Acme", "review").request?.name; // "Stripe"
- * firstOntologyWizard(draft, facts, "Acme", "review").request?.database;
- * // { kind: "new", project: { kind: "new", name: "Acme" }, name: "Stripe" }
- */
-export function firstOntologyWizard(
-  draft: DraftChoices,
-  facts: WizardFacts,
-  workspace: string,
-  requested: string | null,
-): Wizard {
-  const choices = choiceSteps(draft, facts);
-  const { done, ...at } = walk(FIRST_WIZARD_STEPS, choices.steps, requested);
-  if (!done || !facts.projects) return { ...at, request: null };
-  const name = firstOntologyName(choices.generate, facts, workspace);
-  return {
-    ...at,
-    request: {
-      name,
-      database: newDatabase(name, workspace, facts.projects),
-      generate: choices.generate,
-    },
-  };
 }
 
 /**
@@ -3177,7 +4025,8 @@ export type SetupFacts = {
  * done and how it stands, or done once every one is.
  *
  * - draft: nothing drafted. To do; running while a generation is queued or
- *   running; failed when the newest generation failed (`error` says why).
+ *   running; waiting while it waits for answers to the agent's questions;
+ *   failed when the newest generation failed (`error` says why).
  * - current: drafted, no version current; `versionId` is the newest draft.
  * - load: a version is current, but no load is current and the last one
  *   didn't succeed; running while a load job runs.
@@ -3187,7 +4036,7 @@ export type OntologySetup =
   | { step: "draft"; state: "todo" }
   | {
       step: "draft";
-      state: "running" | "failed";
+      state: "running" | "waiting" | "failed";
       generation: OntologyGeneration;
     }
   | { step: "current"; state: "todo"; versionId: string }
@@ -3205,6 +4054,8 @@ export type OntologySetup =
  * ontologySetup({ ontology: o, ...none }); // { step: "draft", state: "todo" }
  * ontologySetup({ ontology: o, ...none, generations: [{ id: "g", status: "ONTOLOGY_GENERATION_STATUS_RUNNING" }] });
  * // { step: "draft", state: "running", generation: { id: "g", ... } }
+ * ontologySetup({ ontology: o, ...none, generations: [{ id: "g", status: "ONTOLOGY_GENERATION_STATUS_NEEDS_INPUT" }] });
+ * // { step: "draft", state: "waiting", generation: { id: "g", ... } }
  * ontologySetup({ ontology: o, ...none, generations: [{ id: "g", status: "ONTOLOGY_GENERATION_STATUS_FAILED" }] });
  * // { step: "draft", state: "failed", generation: { id: "g", ... } }
  * ontologySetup({ ontology: o, ...none, versions: [{ id: "v1" }] });
@@ -3226,6 +4077,9 @@ export function ontologySetup({
     if (draft) return { step: "current", state: "todo", versionId: draft };
     const live = generations.find(isLive);
     if (live) return { step: "draft", state: "running", generation: live };
+    const waiting = generations.find(isWaiting);
+    if (waiting)
+      return { step: "draft", state: "waiting", generation: waiting };
     const last = generations[0];
     return last?.status === "ONTOLOGY_GENERATION_STATUS_FAILED"
       ? { step: "draft", state: "failed", generation: last }
@@ -3237,4 +4091,50 @@ export function ontologySetup({
       state: o.activeJob?.kind === "load" ? "running" : "todo",
     };
   return explored ? { step: "done" } : { step: "explore", state: "todo" };
+}
+
+// Why the model left documents unread, by the reason a load gives
+// (FoundryLoadUnread.reason).
+const UNREAD_WHY: Record<string, string> = {
+  "provider quota": "the model provider’s quota or credit ran out",
+  "provider account": "the model provider refused the account or its models",
+  "provider busy": "the model provider was busy",
+  "too long for the model": "they were too long for the model",
+  "model declined": "the model declined them",
+  "model error": "the model rejected the request",
+};
+
+/**
+ * What the model left unread of a ready or partial load, in sentences: how
+ * many, why, that none of their names or facts are in the graph, and when
+ * they are read: by Helix on its own (its `rereadAt`), else by the next job
+ * into the load or a new load. Undefined when the model failed none, or for
+ * a failed load, whose load job's error says it.
+ *
+ * @example
+ * loadUnreadText({ status: "partial", unread: { documents: 9, reason: "provider quota", rereadAt: "2026-11-14T12:41:00Z" } }, Date.parse("2026-11-14T12:29:00Z"));
+ * // "9 documents weren’t read: the model provider’s quota or credit ran out, so none of their names or facts are in the graph. Helix reads them again on its own in about 12 minutes."
+ */
+export function loadUnreadText(
+  l: Pick<FoundryLoad, "status" | "unread">,
+  now = Date.now(),
+): string | undefined {
+  const n = l.unread?.documents ?? 0;
+  if (!n || (l.status !== "ready" && l.status !== "partial")) return undefined;
+  const one = n === 1;
+  const them = one ? "it" : "them";
+  const why = UNREAD_WHY[l.unread?.reason ?? ""] ?? "the model failed them";
+  const first = `${plural(n, "document")} ${one ? "wasn’t" : "weren’t"} read: ${why}, so none of ${one ? "its" : "their"} names or facts are in the graph.`;
+  const at = Date.parse(l.unread?.rereadAt ?? "");
+  if (Number.isNaN(at)) {
+    return `${first} The next job into this load, or a new load, reads ${them}.`;
+  }
+  const minutes = Math.ceil((at - now) / 60_000);
+  const when =
+    minutes <= 1
+      ? "within a minute"
+      : minutes < 90
+        ? `in about ${minutes} minutes`
+        : `in about ${Math.round(minutes / 60)} hours`;
+  return `${first} Helix reads ${them} again on its own ${when}.`;
 }

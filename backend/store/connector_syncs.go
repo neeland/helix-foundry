@@ -52,43 +52,23 @@ FROM connector_syncs WHERE connector_id=? AND workspace_id=? ORDER BY created_at
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*model.ConnectorSync
-	for rows.Next() {
-		sync, err := scanConnectorSync(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, sync)
-	}
-	return out, rows.Err()
+	return scanAll(rows, scanConnectorSync)
 }
 
 // ClaimConnectorSync leases the oldest due sync to workerID: a queued one whose
 // retry time has come, or a running one whose lease expired. Nil means none is due.
-func (s *mysqlDB) ClaimConnectorSync(ctx context.Context, workerID string, lease time.Duration) (_ *model.ConnectorSync, err error) {
-	if s.root == nil {
-		return nil, fmt.Errorf("connector sync claim requires a root database connection")
-	}
-	tx, err := s.root.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin connector sync claim: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
-	// One running sync per workspace and class keeps a workspace with many
-	// connectors from holding every worker. The classes are event sources'
-	// syncs (origin events) and the rest: an event source's sync takes
-	// seconds, and must not wait hours behind a database's, nor hold one
-	// back. The check reads without locking, so two workers claiming at once
-	// can still start two of a class's syncs; that costs fairness only, since
-	// a connector has one live sync at most. A locking clause locks only the
-	// outer query's rows, which is why the subquery takes none; Vitess cannot
-	// parse FOR UPDATE OF.
-	sync, err := scanConnectorSync(tx.QueryRowContext(ctx, "SELECT "+connectorSyncColumns+`
+func (s *mysqlDB) ClaimConnectorSync(ctx context.Context, workerID string, lease time.Duration) (*model.ConnectorSync, error) {
+	return claimLease(ctx, s.root, "connector sync", "connector_syncs", workerID, lease, func(tx *sql.Tx) (*model.ConnectorSync, string, error) {
+		// One running sync per workspace and class keeps a workspace with many
+		// connectors from holding every worker. The classes are event sources'
+		// syncs (origin events) and the rest: an event source's sync takes
+		// seconds, and must not wait hours behind a database's, nor hold one
+		// back. The check reads without locking, so two workers claiming at once
+		// can still start two of a class's syncs; that costs fairness only, since
+		// a connector has one live sync at most. A locking clause locks only the
+		// outer query's rows, which is why the subquery takes none; Vitess cannot
+		// parse FOR UPDATE OF.
+		sync, err := scanConnectorSync(tx.QueryRowContext(ctx, "SELECT "+connectorSyncColumns+`
 FROM connector_syncs c
 WHERE ((c.status='queued' AND c.next_attempt_at <= NOW(6)) OR (c.status='running' AND c.lease_until < NOW(6)))
   AND NOT EXISTS (SELECT 1 FROM connector_syncs r
@@ -96,30 +76,18 @@ WHERE ((c.status='queued' AND c.next_attempt_at <= NOW(6)) OR (c.status='running
       AND (r.origin='events') = (c.origin='events'))
 ORDER BY c.next_attempt_at, c.id
 LIMIT 1 FOR UPDATE SKIP LOCKED`))
-	if err == ErrNotFound {
-		_ = tx.Rollback()
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("select connector sync claim: %w", err)
-	}
-	now := time.Now().UTC()
-	leaseUntil := now.Add(lease)
-	if _, err = tx.ExecContext(ctx, `
-UPDATE connector_syncs
-SET status='running', attempts=attempts+1, lease_owner=?, lease_until=?, started_at=COALESCE(started_at, NOW(6))
-WHERE id=?`, workerID, leaseUntil, sync.ID); err != nil {
-		return nil, fmt.Errorf("claim connector sync: %w", err)
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit connector sync claim: %w", err)
-	}
-	sync.Status, sync.LeaseOwner, sync.LeaseUntil = model.ConnectorSyncRunning, &workerID, &leaseUntil
-	sync.Attempts++
-	if sync.StartedAt == nil {
-		sync.StartedAt = &now
-	}
-	return sync, nil
+		if err != nil {
+			return nil, "", err
+		}
+		return sync, sync.ID, nil
+	}, func(_ *sql.Tx, sync *model.ConnectorSync, now, leaseUntil time.Time) error {
+		sync.Status, sync.LeaseOwner, sync.LeaseUntil = model.ConnectorSyncRunning, &workerID, &leaseUntil
+		sync.Attempts++
+		if sync.StartedAt == nil {
+			sync.StartedAt = &now
+		}
+		return nil
+	})
 }
 
 // RenewConnectorSyncLease extends the lease; ErrNotFound means workerID lost it.
@@ -146,6 +114,13 @@ WHERE id=? AND status='running' AND lease_owner=?`, id, workerID)
 // A pushed schedule writes no interval and is not guarded by one: an event
 // source has none. It sets the pause, and the next sync as its PushedNext
 // says, so a sync a send scheduled during this one moves only by PushedAt.
+//
+// A connector whose account needs signing in again keeps its schedule as the
+// break left it, none: a sync that ends after the break, even one that
+// succeeded, never schedules it again. One signed in again since the sync
+// read it (its account generation moved past Schedule.Generation) isn't
+// this outcome's to schedule: it keeps its pause as signing in left it, and
+// is due now, so a sync with its new account runs at once.
 func (s *mysqlDB) FinishConnectorSync(ctx context.Context, id, workerID string, outcome model.ConnectorSyncOutcome) error {
 	if outcome.RetryAt != nil {
 		return execOrNotFound(ctx, s.db, `UPDATE connector_syncs
@@ -155,8 +130,8 @@ WHERE id=? AND status='running' AND lease_owner=?`, outcome.RetryAt.UTC(), outco
 	if outcome.Status != model.ConnectorSyncSucceeded && outcome.Status != model.ConnectorSyncFailed {
 		return fmt.Errorf("connector sync outcome %q is not terminal", outcome.Status)
 	}
-	var schedule string
-	var scheduleArgs []any
+	var schedule, resigned string
+	var scheduleArgs, resignedArgs []any
 	switch next := outcome.Schedule; {
 	case next == nil:
 	case next.Pushed == nil:
@@ -164,8 +139,15 @@ WHERE id=? AND status='running' AND lease_owner=?`, outcome.RetryAt.UTC(), outco
 		// the next one by it; the outcome, worked out from the old one, gives way.
 		schedule = `UPDATE connectors c JOIN connector_syncs s ON s.connector_id = c.id
 SET c.next_sync_at = ?, c.schedule_paused = NULLIF(?, '')
-WHERE s.id=? AND c.deleted_at IS NULL AND c.sync_every_seconds <=> ?`
+WHERE s.id=? AND c.deleted_at IS NULL AND c.sync_every_seconds <=> ? AND c.account_broken IS NULL`
 		scheduleArgs = []any{utcPtr(next.NextSyncAt), next.Paused, id, next.Every}
+		if next.Generation != nil {
+			schedule += ` AND c.account_generation = ?`
+			scheduleArgs = append(scheduleArgs, *next.Generation)
+			resigned = `UPDATE connectors c JOIN connector_syncs s ON s.connector_id = c.id SET c.next_sync_at = NOW(6)
+WHERE s.id=? AND c.deleted_at IS NULL AND c.account_broken IS NULL AND c.account_generation <> ?`
+			resignedArgs = []any{id, *next.Generation}
+		}
 	default:
 		if next.NextSyncAt != nil || next.Every != nil {
 			return fmt.Errorf("connector sync %s: a pushed schedule has no next sync time or interval of its own", id)
@@ -198,6 +180,12 @@ WHERE id=?`, string(outcome.Status), outcome.Error, outcome.RowsSynced, string(o
 		}
 		if _, err := tx.ExecContext(ctx, schedule, scheduleArgs...); err != nil {
 			return fmt.Errorf("schedule connector after sync %s: %w", id, err)
+		}
+		if resigned == "" {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, resigned, resignedArgs...); err != nil {
+			return fmt.Errorf("schedule connector signed in again during sync %s: %w", id, err)
 		}
 		return nil
 	})

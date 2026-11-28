@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/helixdb/helix-foundry/backend/access"
 	"github.com/helixdb/helix-foundry/backend/ontologyagent"
 	foundryv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/helix/foundry/v1"
 	"github.com/helixdb/helix-foundry/backend/pkg/id"
@@ -39,10 +41,29 @@ const (
 //  2. The load (the current one when unset) must be ready or partial, and
 //     the thread, when set, one of the ontology's.
 //  3. The workspace's limits must allow it: questions asked in the last
-//     hour, and what the month's questions settled plus this one's cap.
+//     hour, and what the month's questions settled plus this one's cap; and,
+//     for a grantee, the same limits of its own.
 //
 // A local install with no AI provider refuses it (FOUNDRY_AI_NOT_CONFIGURED).
+// With workflow_run_id (the MCP's use_case_run_id), the question is recorded
+// under that open run of the ontology's use case (a workflow in the RPCs'
+// names; trackedRun, checked before it is asked), once however often its
+// client token asks it.
 func (s *Service) AskFoundryQuestion(ctx context.Context, req *foundryv1.AskFoundryQuestionRequest) (*foundryv1.FoundryQuestionResponse, error) {
+	run, err := s.trackedRun(ctx, req.GetWorkspaceId(), req.GetOntologyId(), req.GetWorkflowRunId())
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.askFoundryQuestion(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	q := out.GetQuestion()
+	s.track(ctx, run, &foundrymodel.FoundryWorkflowQuestion{LoadID: q.GetLoadId(), QuestionID: q.GetId()})
+	return out, nil
+}
+
+func (s *Service) askFoundryQuestion(ctx context.Context, req *foundryv1.AskFoundryQuestionRequest) (*foundryv1.FoundryQuestionResponse, error) {
 	question := strings.TrimSpace(req.GetQuestion())
 	switch {
 	case req.GetClientToken() == "" || len(req.GetClientToken()) > maxClientTokenLength:
@@ -59,7 +80,15 @@ func (s *Service) AskFoundryQuestion(ctx context.Context, req *foundryv1.AskFoun
 		if err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "focus_json: %v", err)
 		}
-		focus, _ = json.Marshal(ref) // two strings: it can't fail
+		focus, _ = json.Marshal(ref) // strings and checked JSON: it can't fail
+	}
+	var validAt *time.Time
+	if day := req.GetValidAt(); day != "" {
+		at, err := ontologyagent.ParseValidAt(day, time.Now())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		validAt = &at
 	}
 	o, err := s.liveFoundryOntology(ctx, req.GetWorkspaceId(), req.GetOntologyId())
 	if err != nil {
@@ -69,16 +98,24 @@ func (s *Service) AskFoundryQuestion(ctx context.Context, req *foundryv1.AskFoun
 		return nil, err
 	}
 	token := req.GetClientToken()
+	asker := questionsOf(ctx)
 	existing, err := s.deps.DB.GetFoundryQuestionByClientToken(ctx, o.ID, token)
 	switch {
-	case err == nil && existing.Question != question:
+	case err == nil && (existing.Question != question || !samePrincipal(asker, existing.Grantee) || !sameDay(existing.ValidAt, validAt)):
 		return nil, status.Error(codes.InvalidArgument, "client_token was already used for another question")
 	case err == nil:
-		return &foundryv1.FoundryQuestionResponse{Question: foundryQuestionToProto(existing)}, nil
+		return s.foundryQuestionResponse(ctx, o.ID, existing.ID)
 	case !errors.Is(err, foundrystore.ErrNotFound):
 		return nil, status.Errorf(codes.Internal, "look up question: %v", err)
 	}
 	loadID := req.GetLoadId()
+	if granted, ok := granteeLoad(ctx); ok {
+		// A grantee asks only the load its grants were checked against.
+		if loadID != "" && loadID != granted.LoadID {
+			return nil, status.Error(codes.NotFound, "load not found")
+		}
+		loadID = granted.LoadID
+	}
 	if loadID == "" {
 		if o.CurrentLoadID == nil {
 			return nil, status.Error(codes.FailedPrecondition, "the ontology has no load to ask yet; load a version first")
@@ -96,24 +133,51 @@ func (s *Service) AskFoundryQuestion(ctx context.Context, req *foundryv1.AskFoun
 	}
 	q := &foundrymodel.FoundryQuestion{
 		ID: id.New(), WorkspaceID: o.WorkspaceID, OntologyID: o.ID, LoadID: load.ID, VersionID: load.VersionID, Question: question,
-		Focus: focus, ClientToken: &token, MaxUSDMicros: s.deps.Cfg.Foundry.Ask.MaxMicros(),
+		Focus: focus, ValidAt: validAt, ClientToken: &token, MaxUSDMicros: s.deps.Cfg.Foundry.Ask.MaxMicros(),
 	}
 	q.ThreadID = q.ID
 	if thread := req.GetThreadId(); thread != "" {
 		first, err := s.deps.DB.GetFoundryQuestion(ctx, o.ID, thread)
 		switch {
-		case errors.Is(err, foundrystore.ErrNotFound) || err == nil && first.ThreadID != first.ID:
+		case errors.Is(err, foundrystore.ErrNotFound) || err == nil && (first.ThreadID != first.ID || !samePrincipal(asker, first.Grantee)):
 			return nil, status.Error(codes.NotFound, "thread not found")
 		case err != nil:
 			return nil, status.Errorf(codes.Internal, "get thread: %v", err)
+		// A thread is asked as of one day, so its earlier answers are of it.
+		case !sameDay(first.ValidAt, validAt):
+			return nil, status.Error(codes.InvalidArgument,
+				"a thread is asked as of one day: give its valid_at (empty for now)")
 		}
 		q.ThreadID = thread
 	}
 	if userID := actor(ctx).UserID; userID != "" {
 		q.AskedByUserID = &userID
 	}
+	q.Grantee = asker
+	// Of a load it holds only some of, what it holds now is what its answer can
+	// say: the question reads only while its grants hold that.
+	granted, isGrantee := granteeLoad(ctx)
+	// A grantee's question reads through its grants (the worker sends their
+	// visibility), and the engine reads nothing as of a time through grants.
+	if isGrantee && validAt != nil {
+		return nil, status.Error(codes.FailedPrecondition,
+			"you read this load through grants, so it can't be asked as of a date; ask without valid_at")
+	}
+	if isGrantee && granted.Partial {
+		g, _ := access.GranteeFrom(ctx)
+		part, err := s.granteePart(ctx, g, load.ID)
+		if err != nil {
+			return nil, err
+		}
+		seen := part.Inputs()
+		q.Seen, q.SeenItems = &seen, part.Items
+	}
+	limits, err := s.foundryQuestionLimits(ctx, o.WorkspaceID, asker)
+	if err != nil {
+		return nil, err
+	}
 	var refusal foundrymodel.FoundryQuestionRefusal
-	switch err := s.deps.DB.CreateFoundryQuestion(ctx, q, s.foundryQuestionLimits()); {
+	switch err := s.deps.DB.CreateFoundryQuestion(ctx, q, limits); {
 	case errors.As(err, &refusal) && refusal.Budget:
 		return nil, status.Error(codes.FailedPrecondition, refusal.Reason)
 	case errors.As(err, &refusal):
@@ -121,7 +185,7 @@ func (s *Service) AskFoundryQuestion(ctx context.Context, req *foundryv1.AskFoun
 	case errors.Is(err, foundrystore.ErrConflict):
 		// The same click again won the race.
 		raced, lookupErr := s.deps.DB.GetFoundryQuestionByClientToken(ctx, o.ID, token)
-		if lookupErr != nil || raced.Question != question {
+		if lookupErr != nil || raced.Question != question || !samePrincipal(asker, raced.Grantee) || !sameDay(raced.ValidAt, validAt) {
 			return nil, status.Error(codes.InvalidArgument, "client_token was already used for another question")
 		}
 		return &foundryv1.FoundryQuestionResponse{Question: foundryQuestionToProto(raced)}, nil
@@ -133,14 +197,30 @@ func (s *Service) AskFoundryQuestion(ctx context.Context, req *foundryv1.AskFoun
 	return s.foundryQuestionResponse(ctx, o.ID, q.ID)
 }
 
-// foundryQuestionLimits are the workspace limits of foundry.ask, this month.
-func (s *Service) foundryQuestionLimits() foundrymodel.FoundryQuestionLimits {
+// foundryQuestionLimits are foundry.ask's limits this month on workspaceID's
+// questions asked by asker (nil: the host's caller). A grantee's own are a
+// part of the workspace's, so no one of them spends it all; but the bot of
+// the workspace's Slack install in bot mode, which a whole Slack workspace
+// asks through, has the workspace's, its spend counted in the workspace's
+// as any grantee's.
+func (s *Service) foundryQuestionLimits(ctx context.Context, workspaceID string, asker *access.Principal) (foundrymodel.FoundryQuestionLimits, error) {
 	a := s.deps.Cfg.Foundry.Ask
 	now := time.Now().UTC()
-	return foundrymodel.FoundryQuestionLimits{
+	limits := foundrymodel.FoundryQuestionLimits{
 		Since: time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC), CapMicros: a.MonthlyMicros(),
-		PerHour: a.PerHour, Running: a.MaxRunning,
+		PerHour: a.PerHour, Running: a.MaxRunning, GranteePerHour: a.GranteePerHour, GranteeCapMicros: a.GranteeMonthlyMicros(),
 	}
+	if asker == nil || asker.Kind != access.PrincipalServiceCredential {
+		return limits, nil
+	}
+	switch _, err := s.deps.DB.FoundrySlackBotScope(ctx, workspaceID, asker.ID); {
+	case errors.Is(err, foundrystore.ErrNotFound):
+	case err != nil:
+		return limits, status.Errorf(codes.Internal, "read the Slack install: %v", err)
+	default:
+		limits.GranteePerHour, limits.GranteeCapMicros = limits.PerHour, limits.CapMicros
+	}
+	return limits, nil
 }
 
 func (s *Service) GetFoundryQuestion(ctx context.Context, req *foundryv1.GetFoundryQuestionRequest) (*foundryv1.FoundryQuestionResponse, error) {
@@ -161,23 +241,38 @@ func (s *Service) ListFoundryQuestions(ctx context.Context, req *foundryv1.ListF
 	if err != nil {
 		return nil, err
 	}
-	questions, next, err := s.deps.DB.ListFoundryQuestions(ctx, o.ID, req.GetThreadId(), req.GetPageToken(), foundryQuestionPageSize)
+	questions, next, err := s.deps.DB.ListFoundryQuestions(ctx, o.ID, req.GetThreadId(), req.GetPageToken(), foundryQuestionPageSize, questionsOf(ctx))
 	switch {
 	case errors.Is(err, foundrystore.ErrInvalidPageToken):
 		return nil, status.Error(codes.InvalidArgument, "page_token is not one this list returned")
 	case err != nil:
 		return nil, status.Errorf(codes.Internal, "list questions: %v", err)
 	}
-	limits := s.foundryQuestionLimits()
-	spend, err := s.deps.DB.SumFoundryQuestionSpend(ctx, o.WorkspaceID, limits.Since)
+	asker := questionsOf(ctx)
+	limits, err := s.foundryQuestionLimits(ctx, o.WorkspaceID, asker)
+	if err != nil {
+		return nil, err
+	}
+	budget, hourly := limits.CapMicros, limits.PerHour
+	var spend foundrymodel.FoundryQuestionSpend
+	if asker != nil {
+		// A grantee's budget is its own; what the workspace spends isn't its to see.
+		budget, hourly = limits.GranteeCapMicros, limits.GranteePerHour
+		spend, err = s.deps.DB.SumFoundryGranteeQuestionSpend(ctx, o.WorkspaceID, *asker, limits.Since)
+		if err == nil {
+			questions, err = s.readableQuestions(ctx, questions)
+		}
+	} else {
+		spend, err = s.deps.DB.SumFoundryQuestionSpend(ctx, o.WorkspaceID, limits.Since)
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "sum questions spend: %v", err)
 	}
 	a := s.deps.Cfg.Foundry.Ask
 	resp := &foundryv1.ListFoundryQuestionsResponse{NextPageToken: next, Budget: &foundryv1.FoundryQuestionBudget{
-		MonthlyUsdMicros: limits.CapMicros, SpentUsdMicros: spend.SpentMicros, ReservedUsdMicros: spend.ReservedMicros,
+		MonthlyUsdMicros: budget, SpentUsdMicros: spend.SpentMicros, ReservedUsdMicros: spend.ReservedMicros,
 		QuestionUsdMicros: a.MaxMicros(), MaxSteps: int32(a.MaxSteps), MaxWallSecs: int32(a.MaxWallSecs),
-		ConcurrentLimit: int32(limits.Running), HourlyLimit: int32(limits.PerHour),
+		ConcurrentLimit: int32(limits.Running), HourlyLimit: int32(hourly),
 	}}
 	for _, q := range questions {
 		listed := *q
@@ -222,6 +317,11 @@ func (s *Service) CancelFoundryQuestion(ctx context.Context, req *foundryv1.Canc
 	if err != nil {
 		return nil, err
 	}
+	if questionsOf(ctx) != nil {
+		if _, err := s.foundryQuestion(ctx, o.ID, req.GetId()); err != nil {
+			return nil, err
+		}
+	}
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
@@ -243,12 +343,82 @@ func (s *Service) foundryQuestion(ctx context.Context, ontologyID, id string) (*
 	}
 	q, err := s.deps.DB.GetFoundryQuestion(ctx, ontologyID, id)
 	switch {
-	case errors.Is(err, foundrystore.ErrNotFound):
+	case errors.Is(err, foundrystore.ErrNotFound) || err == nil && !samePrincipal(questionsOf(ctx), q.Grantee):
 		return nil, status.Error(codes.NotFound, "question not found")
 	case err != nil:
 		return nil, status.Errorf(codes.Internal, "get question: %v", err)
 	}
+	readable, err := s.readableQuestions(ctx, []*foundrymodel.FoundryQuestion{q})
+	switch {
+	case err != nil:
+		return nil, status.Errorf(codes.Internal, "read the question's load: %v", err)
+	case len(readable) == 0:
+		return nil, status.Error(codes.NotFound, "question not found")
+	}
 	return q, nil
+}
+
+// readableQuestions keeps, for a grantee, the questions on loads its grants
+// cover now: an answer says what its load held, so it reads only while that
+// load does, whichever load is current. One that read only part of its load
+// (Seen) reads while its grants keep that part and every item of an
+// audienced source its documents were of (SeenItems) is still shared with
+// the grantee (access.Grants.Keeps): removed from the Slack channel it read,
+// they no longer read its answer. The host's caller keeps them all.
+func (s *Service) readableQuestions(ctx context.Context, questions []*foundrymodel.FoundryQuestion) ([]*foundrymodel.FoundryQuestion, error) {
+	g, ok := access.GranteeFrom(ctx)
+	if !ok || len(questions) == 0 {
+		return questions, nil
+	}
+	grants, err := s.grantsOf(ctx, g)
+	if err != nil {
+		return nil, err
+	}
+	loadIDs := make([]string, len(questions))
+	for i, q := range questions {
+		loadIDs[i] = q.LoadID
+	}
+	slices.Sort(loadIDs)
+	loads, err := s.deps.DB.ListFoundryLoadInputs(ctx, g.WorkspaceID, slices.Compact(loadIDs))
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(questions), func(q *foundrymodel.FoundryQuestion) bool {
+		l, held := loads[q.LoadID]
+		switch {
+		case !held:
+			return true
+		case q.Seen != nil:
+			// It read only part of the load: that part, and the channels its
+			// documents were of, are what it says.
+			return !grants.Keeps(*q.Seen, q.SeenItems)
+		default:
+			return !grants.Covers(l.Inputs)
+		}
+	}), nil
+}
+
+// questionsOf is whose questions the call may see and add to: a grantee's
+// or a reader's own only, or, for the host's caller (nil), every question.
+// A reader's question reads the whole load (the worker reads its scope).
+func questionsOf(ctx context.Context) *access.Principal {
+	p, ok := access.PrincipalFrom(ctx)
+	if !ok {
+		return nil
+	}
+	return &p
+}
+
+// samePrincipal reports whether a question asked by asked is one the caller
+// whose questions are those of mine may see: any, for the host's caller.
+func samePrincipal(mine, asked *access.Principal) bool {
+	return mine == nil || asked != nil && *asked == *mine
+}
+
+// sameDay reports whether two questions are asked as of the same day, or both
+// as of when they were asked.
+func sameDay(a, b *time.Time) bool {
+	return a == nil && b == nil || a != nil && b != nil && a.Equal(*b)
 }
 
 func (s *Service) foundryQuestionResponse(ctx context.Context, ontologyID, id string) (*foundryv1.FoundryQuestionResponse, error) {
@@ -267,6 +437,9 @@ func foundryQuestionToProto(q *foundrymodel.FoundryQuestion) *foundryv1.FoundryQ
 	}
 	if q.Error != nil {
 		out.Error = *q.Error
+	}
+	if q.ValidAt != nil {
+		out.ValidAt = q.ValidAt.UTC().Format(time.DateOnly)
 	}
 	if q.AskedByUserID != nil {
 		out.AskedByUserId = *q.AskedByUserID

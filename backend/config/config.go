@@ -3,7 +3,7 @@
 // (koanf tags, with HELIX_ environment overrides), so the same settings mean
 // the same thing in every deployment:
 //
-//	foundry.*                Foundry           connectors, sync, ontologies, AI, documents, graph, read, ask, enrichment, events, notify
+//	foundry.*                Foundry           connectors, sync, ontologies, AI, documents, graph, read, ask, enrichment, events, notify, agent, slack
 //	billing.autumn.foundry.* Billing           the plan catalog and the checkout return page
 //	backend.foundry_read.*   Read              where the API reaches foundry-read
 //
@@ -87,19 +87,293 @@ func (l *LiveAIDefault) Store(d DetectedAIDefault) { l.v.Store(&d) }
 
 // Foundry is the foundry block: connectors and their credentials, syncs,
 // ontologies and their models, documents, graph loads, reads, questions,
-// People enrichment, event sources and the emails Foundry sends.
+// People enrichment, event sources, the emails Foundry sends and the
+// reminders people ask for on its landing page, the Assistant, and the
+// Slack app that brings it to Slack.
 type Foundry struct {
-	Connectors ConnectorsConfig `koanf:"connectors"`
-	Sync       SyncConfig       `koanf:"sync"`
-	Ontology   OntologyConfig   `koanf:"ontology"`
-	AI         AIConfig         `koanf:"ai"`
-	Documents  DocumentsConfig  `koanf:"documents"`
-	Graph      GraphConfig      `koanf:"graph"`
-	Read       ReadConfig       `koanf:"read"`
-	Ask        AskConfig        `koanf:"ask"`
-	Enrichment EnrichmentConfig `koanf:"enrichment"`
-	Events     EventsConfig     `koanf:"events"`
-	Notify     NotifyConfig     `koanf:"notify"`
+	Connectors  ConnectorsConfig  `koanf:"connectors"`
+	Sync        SyncConfig        `koanf:"sync"`
+	Ontology    OntologyConfig    `koanf:"ontology"`
+	AI          AIConfig          `koanf:"ai"`
+	Documents   DocumentsConfig   `koanf:"documents"`
+	Graph       GraphConfig       `koanf:"graph"`
+	Read        ReadConfig        `koanf:"read"`
+	Ask         AskConfig         `koanf:"ask"`
+	Enrichment  EnrichmentConfig  `koanf:"enrichment"`
+	Events      EventsConfig      `koanf:"events"`
+	Notify      NotifyConfig      `koanf:"notify"`
+	Reminders   RemindersConfig   `koanf:"reminders"`
+	Heal        HealConfig        `koanf:"heal"`
+	Workflows   WorkflowsConfig   `koanf:"workflows"`
+	Reviews     ReviewsConfig     `koanf:"reviews"`
+	Agent       AssistantConfig   `koanf:"agent"`
+	Dashboards  DashboardsConfig  `koanf:"dashboards"`
+	Automations AutomationsConfig `koanf:"automations"`
+	Slack       SlackConfig       `koanf:"slack"`
+	Onboarding  OnboardingConfig  `koanf:"onboarding"`
+}
+
+// OnboardingConfig drives what helps a person set up their first
+// ontology.
+type OnboardingConfig struct {
+	Research CompanyResearchConfig `koanf:"research"`
+}
+
+// CompanyResearchConfig bounds company research (api/company_research.go):
+// the API's model calls that read a company's website and draft a new
+// ontology's goal, at once, on the workspace's model. Each is counted
+// before it is made, and charged what it spent after, whatever came of it.
+type CompanyResearchConfig struct {
+	// PerUserPerHour is how many calls, research and goals together, one
+	// person makes in an hour.
+	PerUserPerHour int `koanf:"per_user_per_hour"`
+	// MonthlyUSD is a workspace's monthly budget for them, apart from every
+	// other: a call is made only while what the month spent plus the
+	// call's worst case fits it.
+	MonthlyUSD float64 `koanf:"monthly_usd"`
+}
+
+// MonthlyMicros is MonthlyUSD in millionths of a US dollar.
+func (r CompanyResearchConfig) MonthlyMicros() int64 { return int64(math.Round(r.MonthlyUSD * 1e6)) }
+
+func (r CompanyResearchConfig) validate() error {
+	switch {
+	case r.PerUserPerHour < 1:
+		return fmt.Errorf("foundry.onboarding.research.per_user_per_hour must be positive")
+	case !(r.MonthlyUSD > 0) || math.IsInf(r.MonthlyUSD, 0):
+		return fmt.Errorf("foundry.onboarding.research.monthly_usd must be positive")
+	}
+	return nil
+}
+
+// AutomationsConfig drives automations (package automation,
+// api/automations.go, the foundry-automation-worker): a person's graph of
+// steps Foundry runs as them when its trigger fires. Its Assistant steps are
+// the Assistant's turns, run by the foundry-agent-worker (foundry.agent must
+// be enabled for them), under a monthly budget and a running cap of
+// automations' own, apart from what people's turns spend: an hourly
+// automation would otherwise spend the month's Assistant in days, and lock
+// people out of it. Off unless enabled: the API refuses automations and the
+// worker idles; a standalone install turns it on.
+type AutomationsConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// HTTP is the worker's health listener.
+	HTTP ServiceHTTPConfig `koanf:"http"`
+	// PollInterval is how often the worker fires schedules due, looks for
+	// ended work, and walks runs.
+	PollInterval time.Duration `koanf:"poll_interval"`
+	// Lease is how long a claimed run stays owned without a renewal, renewed
+	// before each step: at least MinAutomationLease, so it outlasts the
+	// longest action a step runs.
+	Lease time.Duration `koanf:"lease"`
+	// MaxAttempts caps the attempts that failed of one run; RetryBackoff is
+	// the wait before the next, doubling.
+	MaxAttempts  int           `koanf:"max_attempts"`
+	RetryBackoff time.Duration `koanf:"retry_backoff"`
+	// Settle is how long after work ended an event trigger counts it: every
+	// transaction that ended work before it has committed by then.
+	Settle time.Duration `koanf:"settle"`
+	// WatchEvery is how often one event trigger looks for ended work;
+	// WatchBatch how many look in one tick.
+	WatchEvery time.Duration `koanf:"watch_every"`
+	WatchBatch int           `koanf:"watch_batch"`
+	// MaxPerWorkspace is how many automations a workspace keeps.
+	MaxPerWorkspace int `koanf:"max_per_workspace"`
+	// RunsPerDay is how many runs a workspace's automations start in any 24
+	// hours; past it a trigger's run is recorded skipped, and Run now refused.
+	RunsPerDay int `koanf:"runs_per_day"`
+	// MonthlyUSD is a workspace's monthly budget for its automations'
+	// Assistant steps, reserved as each turn is claimed; MaxUSD caps one
+	// step's turn; MaxRunning is how many of those turns run at once.
+	MonthlyUSD float64 `koanf:"monthly_usd"`
+	MaxUSD     float64 `koanf:"max_usd"`
+	MaxRunning int     `koanf:"max_running"`
+	// PauseAfterFailures pauses an automation whose runs failed that many
+	// times in a row, and emails its owner; FailureBackoff is how long a
+	// failed run holds back its automation's next, doubling with each
+	// failure in a row, up to a day.
+	PauseAfterFailures int           `koanf:"pause_after_failures"`
+	FailureBackoff     time.Duration `koanf:"failure_backoff"`
+	// StepWait is how long a run waits for an Assistant step's turn before
+	// it reads it again.
+	StepWait time.Duration `koanf:"step_wait"`
+}
+
+// AutomationActionTimeout bounds one action step's call in the
+// foundry-automation-worker; MinAutomationLease, the least
+// foundry.automations.lease, outlasts it and the writes around it, as the
+// worker renews a run's lease before each step.
+const (
+	AutomationActionTimeout = 2 * time.Minute
+	MinAutomationLease      = 2 * AutomationActionTimeout
+)
+
+// MaxMicros is one Assistant step's cap, in millionths of a US dollar.
+func (a AutomationsConfig) MaxMicros() int64 { return int64(math.Round(a.MaxUSD * 1e6)) }
+
+// MonthlyMicros is a workspace's monthly automations budget, in millionths
+// of a US dollar.
+func (a AutomationsConfig) MonthlyMicros() int64 { return int64(math.Round(a.MonthlyUSD * 1e6)) }
+
+// validate checks what the API and both workers read: the caps.
+func (a AutomationsConfig) validate() error {
+	switch {
+	case a.MaxPerWorkspace < 1 || a.RunsPerDay < 1 || a.MaxRunning < 1 || a.PauseAfterFailures < 1:
+		return fmt.Errorf("foundry.automations max_per_workspace, runs_per_day, max_running and pause_after_failures must be positive")
+	case a.MaxUSD <= 0 || a.MonthlyUSD < a.MaxUSD:
+		return fmt.Errorf("foundry.automations.max_usd must be positive, and monthly_usd at least it")
+	}
+	return nil
+}
+
+// DashboardsConfig drives dashboards (package dashboard, api/dashboards.go).
+type DashboardsConfig struct {
+	// PublicEnabled lets owners and admins publish a dashboard's snapshot at a
+	// public link, served by the foundry-events door. Off, publishing is
+	// refused and every link answers not found at once. A standalone install
+	// never publishes, whatever it says (PublicDashboards).
+	PublicEnabled bool `koanf:"public_enabled"`
+}
+
+// PublicDashboards reports whether dashboards may be published at public
+// links: foundry.dashboards.public_enabled, and never on a standalone install.
+func (c *Config) PublicDashboards() bool {
+	return c.Foundry.Dashboards.PublicEnabled && !c.Host.Local
+}
+
+// WorkflowsConfig drives workflows' runs: an agent's request, every call it
+// made with the run's id, and its answer (api/workflows.go).
+type WorkflowsConfig struct {
+	Assess WorkflowAssessConfig `koanf:"assess"`
+}
+
+// WorkflowAssessConfig drives runs' assessments: finishing a run queues one
+// while Enabled, and the foundry-ask-worker runs it beside its questions,
+// with the ontology agent's Assess on the workspace's question model.
+type WorkflowAssessConfig struct {
+	// Enabled queues a finished run's assessment; off, none is queued and
+	// none can be asked for.
+	Enabled bool `koanf:"enabled"`
+	// MonthlyUSD is a workspace's monthly budget for assessments, apart
+	// from its questions' and loads'. An assessment is skipped once what
+	// the month's charged plus MaxUSD would pass it; several workers may
+	// each start one at that edge, so it can pass by MaxUSD a worker.
+	MonthlyUSD float64 `koanf:"monthly_usd"`
+	// MaxUSD is what one attempt is expected to spend at most: the agent
+	// fits the run to the model's context, about 100,000 tokens at most.
+	MaxUSD float64 `koanf:"max_usd"`
+	// PollInterval is how often the worker looks for one due; Lease how
+	// long a claimed one stays owned without a renewal.
+	PollInterval time.Duration `koanf:"poll_interval"`
+	Lease        time.Duration `koanf:"lease"`
+	// MaxAttempts caps the attempts at a failure a retry may fix, each
+	// RetryBackoff after the last.
+	MaxAttempts  int           `koanf:"max_attempts"`
+	RetryBackoff time.Duration `koanf:"retry_backoff"`
+}
+
+// MonthlyMicros is MonthlyUSD in millionths of a US dollar.
+func (w WorkflowAssessConfig) MonthlyMicros() int64 { return int64(math.Round(w.MonthlyUSD * 1e6)) }
+
+// MaxMicros is MaxUSD in millionths of a US dollar.
+func (w WorkflowAssessConfig) MaxMicros() int64 { return int64(math.Round(w.MaxUSD * 1e6)) }
+
+func (w WorkflowAssessConfig) validate() error {
+	switch {
+	case w.MonthlyUSD < 0 || w.MaxUSD <= 0:
+		return fmt.Errorf("foundry.workflows.assess.monthly_usd must not be negative and max_usd must be positive")
+	case w.PollInterval <= 0 || w.RetryBackoff <= 0 || w.MaxAttempts < 1:
+		return fmt.Errorf("foundry.workflows.assess poll_interval, retry_backoff and max_attempts must be positive")
+	case w.Lease < 30*time.Second:
+		// Renewed every third of it; shorter would lapse on a slow renewal.
+		return fmt.Errorf("foundry.workflows.assess.lease must be at least 30s")
+	}
+	return nil
+}
+
+// ReviewsConfig drives the review walk's cards beyond the index the graph
+// worker keeps of them.
+type ReviewsConfig struct {
+	Advise ReviewAdviceConfig `koanf:"advise"`
+}
+
+// ReviewAdviceConfig drives review advice: the graph worker's advisor
+// (workers/foundry-graph-worker review_advice.go) asks the workspace's
+// verify model about the cards of a current load the rules leave undecided,
+// and the walk shows its pick as unmeasured. Hosted, it advises only on
+// Helix's Claude for a workspace on a sold plan; locally, on the install's
+// model, unless its .env turns it off. Off by default.
+type ReviewAdviceConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// MonthlyUSD is a workspace's monthly budget for advice, apart from
+	// Founder's, questions' and loads'. A batch is sent only while what the
+	// month spent plus the batch's worst case fits it; replicas advising
+	// loads of one workspace at once can each pass that check, so a month
+	// may pass it by a batch's worst case a replica.
+	MonthlyUSD float64 `koanf:"monthly_usd"`
+	// MaxPerLoad is how many cards one claim of a load sends at most; a
+	// load owed again (made current, or new cards indexed) may send more.
+	MaxPerLoad int `koanf:"max_per_load"`
+	// CardsPerCall is how many cards one call is sent, 1 to 10.
+	CardsPerCall int `koanf:"cards_per_call"`
+}
+
+// MonthlyMicros is MonthlyUSD in millionths of a US dollar.
+func (r ReviewAdviceConfig) MonthlyMicros() int64 { return int64(math.Round(r.MonthlyUSD * 1e6)) }
+
+func (r ReviewAdviceConfig) validate() error {
+	switch {
+	case r.MonthlyUSD < 0 || math.IsNaN(r.MonthlyUSD):
+		return fmt.Errorf("foundry.reviews.advise.monthly_usd must not be negative")
+	case r.CardsPerCall < 1 || r.CardsPerCall > 10:
+		return fmt.Errorf("foundry.reviews.advise.cards_per_call must be 1 to 10")
+	case r.MaxPerLoad < r.CardsPerCall:
+		return fmt.Errorf("foundry.reviews.advise.max_per_load must be at least cards_per_call")
+	}
+	return nil
+}
+
+// HealConfig drives the foundry-heal-worker, which audits each ontology's
+// current load with the ontology agent's Audit and stores what it finds
+// for people to see (foundry_heal_findings), and the API, which says
+// whether audits run at all. The worker runs beside the
+// foundry-graph-worker, on its sidecar (foundry.graph.agent), reading
+// through a read-only proxy of its own. Its settings are checked where it
+// runs (Validate).
+type HealConfig struct {
+	// Enabled is the deployment's switch, off by default: off, no audit
+	// runs and no finding is stored, even where the worker is a task.
+	Enabled bool `koanf:"enabled"`
+	// AddInPlace lets a finding's "Add this link" move the current load in
+	// place to the version that adds the link (contract 4.33.0's fold), off
+	// by default and only with Enabled. Off, the binary is its rollback
+	// floor: no move is pressed, findings carry no state and the card drafts
+	// with the agent, while moves already made stay as they are and are read.
+	AddInPlace bool `koanf:"add_in_place"`
+	// PollInterval is how often the worker looks for loads due an audit.
+	PollInterval time.Duration `koanf:"poll_interval"`
+	// Every is how long after a load's last complete audit started it is
+	// audited again (nightly); a load is audited as it becomes current, too.
+	Every time.Duration `koanf:"every"`
+	// RetryAfter is how long after an incomplete or failed audit, or one
+	// whose worker's lease ran out, the load is audited again.
+	RetryAfter time.Duration `koanf:"retry_after"`
+	// Lease is how long a run holds its ontology without a renewal: a
+	// worker that dies holds it no longer.
+	Lease time.Duration `koanf:"lease"`
+}
+
+// Validate checks the worker's settings where it runs, once Enabled; the
+// foundry-heal-worker checks them as it starts, too.
+func (h HealConfig) Validate() error {
+	switch {
+	case h.PollInterval <= 0 || h.Every <= 0 || h.RetryAfter <= 0:
+		return fmt.Errorf("foundry.heal poll_interval, every and retry_after must be positive")
+	case h.Lease < 30*time.Second:
+		// Renewed every third of it; shorter would lapse on a slow renewal.
+		return fmt.Errorf("foundry.heal.lease must be at least 30s")
+	}
+	return nil
 }
 
 // NotifyConfig drives the foundry-notify-worker, which emails people
@@ -141,6 +415,69 @@ func (n NotifyConfig) Validate() error {
 		return fmt.Errorf("foundry.notify.site_url: %w", err)
 	case origin != n.SiteURL:
 		return fmt.Errorf("foundry.notify.site_url %q must be an origin, such as https://foundry.helix-db.com, with no path", n.SiteURL)
+	}
+	return nil
+}
+
+// RemindersConfig drives the reminders a person asks for on Foundry's
+// landing page, from a phone, to try Foundry on a computer
+// (foundry_reminders, package reminder): the API takes them from the
+// foundry-events door, for the site, and the foundry-notify-worker sends
+// them on ports.TopicFoundryReminder. Every part reads it, so Config.Validate
+// checks it everywhere.
+type RemindersConfig struct {
+	// SecretSHA256 is the lowercase hex SHA-256 of the secret the site sends
+	// the door as its bearer (the site's FOUNDRY_REMINDERS_SECRET), so no
+	// part of Foundry holds the secret itself. Empty, Foundry takes no new
+	// reminder (FAILED_PRECONDITION, the door's 404); those already
+	// scheduled are still sent.
+	SecretSHA256 string `koanf:"secret_sha256"`
+	// MaxNewPerHour is about how many addresses may start a schedule in an
+	// hour, across the deployment: past it a request is refused
+	// RESOURCE_EXHAUSTED. It bounds what a flood past the site's bot check
+	// could send. Asking again while a schedule runs counts nothing.
+	MaxNewPerHour int `koanf:"max_new_per_hour"`
+	// MaxNewPerClientPerHour is how many schedules one client (the site's
+	// key for a visitor's network address) may start in an hour: past it
+	// its request is refused RESOURCE_EXHAUSTED, so one visitor can't spend
+	// the hour's cap. It counts the addresses that client started or
+	// started again within the hour.
+	MaxNewPerClientPerHour int `koanf:"max_new_per_client_per_hour"`
+	// GapDays are the days from each reminder to the next: the schedule
+	// sends len(GapDays)+1 reminders in all, the first at the next weekday
+	// 09:00 in the person's zone, each later one at the first weekday 09:00
+	// on or after its gap (reminder.After).
+	GapDays []int `koanf:"gap_days"`
+	// MinGapDays is the least time, in days, from an address's last
+	// reminder to the first of a new schedule it asks for once one ended or
+	// stopped: however often it asks, an address gets at most one reminder
+	// in that many days.
+	MinGapDays int `koanf:"min_gap_days"`
+}
+
+// maxReminderGapDays bounds each gap: a reminder a year off reminds no one.
+const maxReminderGapDays = 365
+
+// Validate checks the reminders' settings.
+func (r RemindersConfig) Validate() error {
+	if r.SecretSHA256 != "" && (len(r.SecretSHA256) != 64 ||
+		strings.IndexFunc(r.SecretSHA256, func(c rune) bool { return (c < '0' || c > '9') && (c < 'a' || c > 'f') }) >= 0) {
+		return fmt.Errorf("foundry.reminders.secret_sha256 must be the lowercase hex SHA-256 of the site's secret (64 characters), or empty")
+	}
+	switch {
+	case r.MaxNewPerHour < 1:
+		return fmt.Errorf("foundry.reminders.max_new_per_hour must be positive")
+	case r.MaxNewPerClientPerHour < 1 || r.MaxNewPerClientPerHour > r.MaxNewPerHour:
+		return fmt.Errorf("foundry.reminders.max_new_per_client_per_hour must be 1 to max_new_per_hour")
+	case r.MinGapDays < 1 || r.MinGapDays > maxReminderGapDays:
+		return fmt.Errorf("foundry.reminders.min_gap_days must be 1 to %d", maxReminderGapDays)
+	case len(r.GapDays) > 10:
+		return fmt.Errorf("foundry.reminders.gap_days holds at most 10 gaps, for 11 reminders")
+	}
+	for _, days := range r.GapDays {
+		if days < 1 || days > maxReminderGapDays {
+			return fmt.Errorf("foundry.reminders.gap_days must each be 1 to %d days, not %d", maxReminderGapDays, days)
+		}
 	}
 	return nil
 }
@@ -316,8 +653,11 @@ type GraphConfig struct {
 	// so it must be at least twice HelixTimeoutSecs.
 	Lease time.Duration `koanf:"lease"`
 	// Timeout bounds one attempt: downloads, Ingest and Extract.
-	Timeout     time.Duration `koanf:"timeout"`
-	MaxAttempts int           `koanf:"max_attempts"`
+	Timeout time.Duration `koanf:"timeout"`
+	// MaxAttempts caps a job's attempts at a failure a retry may fix; the
+	// agent's internal error (INTERNAL) gets at most
+	// ontologyagent.InternalAttempts.
+	MaxAttempts int `koanf:"max_attempts"`
 	// RetryBackoff is the first retry's wait, doubling after. It must exceed
 	// twice the agent's Helix timeout, so a write that timed out has settled.
 	RetryBackoff time.Duration `koanf:"retry_backoff"`
@@ -385,6 +725,9 @@ type AskConfig struct {
 	// Concurrency is how many questions one worker runs at once; the
 	// sidecar's --max-concurrent-asks matches it.
 	Concurrency int `koanf:"concurrency"`
+	// MaxAttempts caps a question's attempts at a failure a retry may fix;
+	// the agent's internal error (INTERNAL) gets at most
+	// ontologyagent.InternalAttempts.
 	MaxAttempts int `koanf:"max_attempts"`
 	// RetryBackoff is the wait before a failed attempt's retry.
 	RetryBackoff time.Duration `koanf:"retry_backoff"`
@@ -393,18 +736,36 @@ type AskConfig struct {
 	Defer time.Duration `koanf:"defer"`
 	// Agent is the sidecar's gRPC address.
 	Agent AskAgentConfig `koanf:"agent"`
-	// HelixTimeoutSecs is how long the agent waits for one Helix read.
+	// HelixTimeoutSecs is how long the agent waits for one Helix request
+	// (the agent's helix.timeout_secs). A read of the graph may make several.
 	HelixTimeoutSecs int `koanf:"helix_timeout_secs"`
 	// MaxUSD, MaxSteps and MaxWallSecs cap one question.
 	MaxUSD      float64 `koanf:"max_usd"`
 	MaxSteps    int     `koanf:"max_steps"`
 	MaxWallSecs int     `koanf:"max_wall_secs"`
+	// ReadWallMS and ReadScanEntities cap each read of the graph a question
+	// makes (the agent's limits.read: wall_ms and scan_entities): its wall
+	// time, in milliseconds, at most MaxWallSecs; and the matches a query may
+	// read into memory before it is too broad. A read stopped at one fails
+	// its step with an error naming the field and its value, and the agent
+	// reads narrower or says it can't answer. The defaults are the agent's
+	// own, 5,000 ms and 20,000 matches. Each Helix request of a read still
+	// ends at HelixTimeoutSecs, so a wall time past it helps only reads of
+	// several requests. A helix_query read runs inside Helix, past both: only
+	// HelixTimeoutSecs and MaxWallSecs bound it.
+	ReadWallMS       int `koanf:"read_wall_ms"`
+	ReadScanEntities int `koanf:"read_scan_entities"`
 	// MonthlyUSD is a workspace's monthly budget for questions, separate
 	// from foundry.graph.monthly_usd; MaxRunning and PerHour bound its
 	// questions at once and asked in an hour.
 	MonthlyUSD float64 `koanf:"monthly_usd"`
 	MaxRunning int     `koanf:"max_running"`
 	PerHour    int     `koanf:"per_hour"`
+	// GranteeMonthlyUSD and GranteePerHour bound one grantee of a workspace's
+	// source grants (a member, or an agent's key) within those, so one of them
+	// can't spend the workspace's questions.
+	GranteeMonthlyUSD float64 `koanf:"grantee_monthly_usd"`
+	GranteePerHour    int     `koanf:"grantee_per_hour"`
 }
 
 // AskAgentConfig is the ontology agent sidecar of the ask worker.
@@ -442,16 +803,516 @@ func (a AskConfig) MaxMicros() int64 { return int64(math.Round(a.MaxUSD * 1e6)) 
 // of a US dollar.
 func (a AskConfig) MonthlyMicros() int64 { return int64(math.Round(a.MonthlyUSD * 1e6)) }
 
+// GranteeMonthlyMicros is one grantee's monthly budget, GranteeMonthlyUSD, in
+// millionths of a US dollar.
+func (a AskConfig) GranteeMonthlyMicros() int64 { return int64(math.Round(a.GranteeMonthlyUSD * 1e6)) }
+
 func (a AskConfig) validate() error {
 	switch {
 	case a.MaxUSD <= 0 || a.MaxSteps < 1 || a.MaxWallSecs < 1:
 		return fmt.Errorf("foundry.ask max_usd, max_steps and max_wall_secs must be positive")
 	case a.MaxWallSecs >= AskWallSecsLimit:
 		return fmt.Errorf("foundry.ask.max_wall_secs must be under %d, which the agent refuses", AskWallSecsLimit)
+	case a.ReadWallMS < 1 || a.ReadScanEntities < 1:
+		return fmt.Errorf("foundry.ask read_wall_ms and read_scan_entities must be positive")
+	case a.ReadWallMS > a.MaxWallSecs*1000:
+		return fmt.Errorf("foundry.ask.read_wall_ms (%d) must be at most max_wall_secs (%ds) in milliseconds: the agent refuses a read that may outlast its question",
+			a.ReadWallMS, a.MaxWallSecs)
 	case a.MonthlyUSD < a.MaxUSD:
 		return fmt.Errorf("foundry.ask.monthly_usd must be at least max_usd")
 	case a.MaxRunning < 1 || a.PerHour < 1:
 		return fmt.Errorf("foundry.ask max_running and per_hour must be positive")
+	case a.GranteeMonthlyUSD < a.MaxUSD:
+		return fmt.Errorf("foundry.ask.grantee_monthly_usd must be at least max_usd")
+	case a.GranteePerHour < 1:
+		return fmt.Errorf("foundry.ask.grantee_per_hour must be positive")
+	}
+	return nil
+}
+
+// AssistantConfig is the Assistant (foundry.agent): Foundry's own agent,
+// which a person talks to in the site and which prepares actions they run
+// with a click. The foundry-agent-worker runs its turns on the workspace's
+// model provider (the ask model) and Foundry's tools, under budgets of its
+// own, apart from questions'. Off unless enabled: hosted, sends are refused
+// and the worker idles; a standalone install turns it on.
+type AssistantConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// HTTP is the worker's health listener.
+	HTTP         ServiceHTTPConfig `koanf:"http"`
+	PollInterval time.Duration     `koanf:"poll_interval"`
+	// Lease is how long a claimed turn stays owned without a renewal.
+	Lease time.Duration `koanf:"lease"`
+	// Concurrency is how many turns one worker runs at once.
+	Concurrency int `koanf:"concurrency"`
+	// MaxAttempts caps a turn's attempts; a turn that stopped resumes from
+	// what its transcript committed.
+	MaxAttempts  int           `koanf:"max_attempts"`
+	RetryBackoff time.Duration `koanf:"retry_backoff"`
+	// Defer is how long a turn held back by its workspace's running turns or
+	// their reservations waits before it is tried again.
+	Defer time.Duration `koanf:"defer"`
+	// MaxUSD, MaxSteps and MaxWallSecs cap one turn: its spend, model calls
+	// and time.
+	MaxUSD      float64 `koanf:"max_usd"`
+	MaxSteps    int     `koanf:"max_steps"`
+	MaxWallSecs int     `koanf:"max_wall_secs"`
+	// PerHour is how many messages one user may send in an hour;
+	// MonthlyUSD a workspace's monthly budget, reserved as each turn is
+	// claimed; MaxRunning its turns at once.
+	PerHour    int     `koanf:"per_hour"`
+	MonthlyUSD float64 `koanf:"monthly_usd"`
+	MaxRunning int     `koanf:"max_running"`
+	// ContextTokens is about how much of the transcript a call sends: the
+	// oldest turns past it are left out (the first message stays).
+	ContextTokens int `koanf:"context_tokens"`
+	// MaxPendingActions is how many prepared actions a thread may wait on
+	// its person for at once.
+	MaxPendingActions int `koanf:"max_pending_actions"`
+}
+
+// MaxMicros is a turn's cap, MaxUSD, in millionths of a US dollar.
+func (a AssistantConfig) MaxMicros() int64 { return int64(math.Round(a.MaxUSD * 1e6)) }
+
+// MonthlyMicros is a workspace's monthly budget, in millionths of a US dollar.
+func (a AssistantConfig) MonthlyMicros() int64 { return int64(math.Round(a.MonthlyUSD * 1e6)) }
+
+// AttemptTimeout bounds one attempt of a turn: its wall time and a minute
+// for its last tool call and settling.
+func (a AssistantConfig) AttemptTimeout() time.Duration {
+	return time.Duration(a.MaxWallSecs)*time.Second + time.Minute
+}
+
+func (a AssistantConfig) validate() error {
+	switch {
+	case a.MaxUSD <= 0 || a.MaxSteps < 1 || a.MaxWallSecs < 1:
+		return fmt.Errorf("foundry.agent max_usd, max_steps and max_wall_secs must be positive")
+	case a.MonthlyUSD < a.MaxUSD:
+		return fmt.Errorf("foundry.agent.monthly_usd must be at least max_usd")
+	case a.PerHour < 1 || a.MaxRunning < 1 || a.MaxPendingActions < 1:
+		return fmt.Errorf("foundry.agent per_hour, max_running and max_pending_actions must be positive")
+	case a.ContextTokens < 8000:
+		return fmt.Errorf("foundry.agent.context_tokens must be at least 8000")
+	}
+	return nil
+}
+
+// SlackConfig is Helix's own Slack app, Helix Foundry (foundry.slack),
+// which brings the Assistant (foundry.agent) to Slack: owners and admins
+// install it into their Slack workspace by OAuth, people link their Slack
+// accounts to their Foundry ones, and the foundry-slack-worker turns their
+// mentions and direct messages into the Assistant's turns and posts what
+// those say. Slack reaches it through the foundry-events door
+// (EventsEndpointConfig.Slack), which holds no secret: the API verifies
+// every request with SigningSecret.
+//
+// Off unless enabled: the door answers Slack's routes not found, the API
+// refuses its methods and the worker idles. Who reads what: the API and the
+// worker need the app's identity and secrets (hosted; Validate), the worker
+// its own settings, and the door only Enabled and Relay.Enabled.
+type SlackConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// InstallAllowlist is the Foundry workspaces that may add the app, until
+	// Slack authorizes its commercial distribution; empty lets every
+	// workspace (InstallAllowed).
+	InstallAllowlist []string `koanf:"install_allowlist"`
+	// ClientID and AppID name the stamp's Slack app; they are not secret.
+	ClientID string `koanf:"client_id"`
+	AppID    string `koanf:"app_id"`
+	// ClientSecret exchanges an install's code for its bot token and
+	// uninstalls it; SigningSecret verifies Slack's requests. Both are
+	// secrets (HELIX_FOUNDRY__SLACK__CLIENT_SECRET,
+	// HELIX_FOUNDRY__SLACK__SIGNING_SECRET), held by a hosted deployment
+	// only: a standalone install reaches Slack through Helix's relay.
+	ClientSecret  string `koanf:"client_secret"`
+	SigningSecret string `koanf:"signing_secret"`
+	// SiteURL is the Foundry site's origin, such as
+	// https://foundry.helix-db.com: Slack returns an install to its
+	// /slack/installed, link prompts open its /slack/link, and only links
+	// under it show as links in Slack.
+	SiteURL string `koanf:"site_url"`
+	// HTTP is the worker's health listener.
+	HTTP ServiceHTTPConfig `koanf:"http"`
+	// PollInterval is how often the worker claims Slack's messages and
+	// reads the turns it follows.
+	PollInterval time.Duration `koanf:"poll_interval"`
+	// Lease is how long a claimed message or followed turn stays the
+	// worker's without a renewal; a follow renews it on every read, a
+	// message's claim never: at least MinSlackLease.
+	Lease time.Duration `koanf:"lease"`
+	// Concurrency is how many messages and follows one worker handles at
+	// once.
+	Concurrency int `koanf:"concurrency"`
+	// MaxAttempts caps a message's attempts to start its turn;
+	// RetryBackoff is the wait before the next, doubling.
+	MaxAttempts  int           `koanf:"max_attempts"`
+	RetryBackoff time.Duration `koanf:"retry_backoff"`
+	// APIShare is the share of each of Slack's rate limits (per app, Slack
+	// workspace and method) one worker uses: 1 over the worker's replicas.
+	APIShare float64 `koanf:"api_share"`
+	// BusyWait is how long a message waits on a thread whose turn is still
+	// running before it is turned away: at least a turn's attempt
+	// (AssistantConfig.AttemptTimeout).
+	BusyWait time.Duration `koanf:"busy_wait"`
+	// Retention is how long Slack's data stays.
+	Retention SlackRetentionConfig `koanf:"retention"`
+	// Feed is the Slack data connector on the app's install, and Follow the
+	// bot's answers to replies that don't mention it. Either one makes the
+	// app read channel messages (ReadsHistory). Both are off on hosted until
+	// Slack confirms in writing that the app may keep copies of them.
+	Feed   SlackFeedConfig   `koanf:"feed"`
+	Follow SlackFollowConfig `koanf:"follow"`
+	// Backfill paces the worker's reads of a feed's history from Slack.
+	Backfill SlackBackfillConfig `koanf:"backfill"`
+	// Relay bounds what hosted holds of a relayed install's feed until the
+	// install takes it.
+	Relay SlackRelayConfig `koanf:"relay"`
+	// Bot bounds an install's shared bot (bot mode).
+	Bot SlackBotConfig `koanf:"bot"`
+}
+
+// SlackBotConfig bounds an install's shared bot, which a whole Slack
+// workspace talks to as one principal (foundry.slack.bot).
+type SlackBotConfig struct {
+	// PerHour is how many messages the bot may send Founder in an hour, in
+	// place of foundry.agent.per_hour, which bounds one person.
+	PerHour int `koanf:"per_hour"`
+	// PerUserPerHour is how many of them one Slack user may ask in an hour.
+	PerUserPerHour int `koanf:"per_user_per_hour"`
+	// ProposalTTL is how long an action the bot proposes waits for an owner
+	// or admin to run it: at most MaxSlackThreadRetention, the longest its
+	// thread is kept.
+	ProposalTTL time.Duration `koanf:"proposal_ttl"`
+}
+
+// ReadsHistory reports whether the app reads channel messages, as the
+// feed or the bot's follow-ups need: only then does it ask Slack for
+// history scopes and message events.
+func (s SlackConfig) ReadsHistory() bool {
+	return s.Feed.Enabled || s.Follow.Enabled
+}
+
+// SlackFeedConfig is the Slack data connector whose credential is the
+// app's install (foundry.slack.feed): Slack's events about the channels the
+// bot is in are buffered (foundry_slack_feed), folded into a mirror of each
+// channel-day, and synced from it into the connector's rows and documents.
+type SlackFeedConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// Spacing is how long after a buffer's first waiting row its connector
+	// syncs, so a burst syncs once.
+	Spacing time.Duration `koanf:"spacing"`
+	// ReadBudget bounds one fold of the buffer; past it the connector syncs
+	// again at once.
+	ReadBudget SlackFeedReadBudget `koanf:"read_budget"`
+	// MaxBufferedRows is how many rows may wait to be folded per connector;
+	// past it a batch is recorded as a gap, for the backfill to read again.
+	MaxBufferedRows int `koanf:"max_buffered_rows"`
+	// BackendInFlight is how many channel messages one API replica takes
+	// at once; past it it refuses at once rather than wait, so mentions and
+	// clicks keep their database connections: at most
+	// MaxSlackFeedBackendInFlight.
+	BackendInFlight int `koanf:"backend_in_flight"`
+	// DirectoryEvery is how often a sync lists the team's users, channels
+	// and members again: at least 5 minutes.
+	DirectoryEvery time.Duration `koanf:"directory_every"`
+	// RedocumentEvery is how often a closed day that keeps changing (its
+	// threads' replies) offers its document again: at least an hour.
+	RedocumentEvery time.Duration `koanf:"redocument_every"`
+	// CloseAt is how long after midnight UTC yesterday's days close: at
+	// least MinSlackFeedCloseAt, past Slack's last retry of an event.
+	CloseAt time.Duration `koanf:"close_at"`
+	// GapThreadLookback is how long before a gap a thread's latest reply
+	// may be for the backfill to read its replies again too.
+	GapThreadLookback time.Duration `koanf:"gap_thread_lookback"`
+	// OrphanRetention is how long a feed whose install is gone keeps its
+	// data before it is deleted.
+	OrphanRetention time.Duration `koanf:"orphan_retention"`
+}
+
+// SlackFeedReadBudget bounds one fold of a feed's buffer, by its rows and
+// their payloads' bytes: Bytes is at least SlackEventsBodyBytes, so the
+// largest row always fits.
+type SlackFeedReadBudget struct {
+	Rows  int   `koanf:"rows"`
+	Bytes int64 `koanf:"bytes"`
+}
+
+// SlackFollowConfig is the bot's answers to replies in a thread that don't
+// mention it (foundry.slack.follow): taken only while the bot posted last
+// there, apart from the person replying, within Window.
+type SlackFollowConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// Window is how long after the bot's last post in a thread a reply
+	// reaches it unmentioned: at most foundry.slack.retention.threads.
+	Window time.Duration `koanf:"window"`
+}
+
+// SlackBackfillConfig paces the foundry-slack-worker's reads of a feed's
+// history (conversations.history and conversations.replies), which Slack
+// allows an app outside its Marketplace once a minute per method and
+// workspace, 15 messages a page. The slots are shared by every replica;
+// for a relayed install, hosted's values bind and a local install's can
+// only narrow them.
+type SlackBackfillConfig struct {
+	// HistoryPerMinute and RepliesPerMinute are each method's calls a
+	// minute per Slack workspace: 1 to 50.
+	HistoryPerMinute int `koanf:"history_per_minute"`
+	RepliesPerMinute int `koanf:"replies_per_minute"`
+	// PageLimit is the messages a call asks for: 1 to 999.
+	PageLimit int `koanf:"page_limit"`
+	// RepliesDays is how many of the newest days have their threads'
+	// replies read: 1 to MaxSlackAppHistoryDays.
+	RepliesDays int `koanf:"replies_days"`
+	// GapCallsPerDay caps the calls a connector spends repairing gaps a day;
+	// past it a gap's days are published as missing messages. 0 repairs none.
+	GapCallsPerDay int `koanf:"gap_calls_per_day"`
+	// MaxAttempts caps a read's attempts after errors; RetryBackoff is the
+	// wait before the next, doubling.
+	MaxAttempts  int           `koanf:"max_attempts"`
+	RetryBackoff time.Duration `koanf:"retry_backoff"`
+	// PollInterval is how often the worker looks for reads due.
+	PollInterval time.Duration `koanf:"poll_interval"`
+}
+
+// SlackRelayConfig is hosted's relay (foundry.slack.relay): standalone
+// installs linked to a Helix workspace, whose Slack requests hosted holds
+// until they claim them, and whose calls to Slack it makes for them, as
+// their installs (relayed installs). Off unless Enabled: the door answers
+// its routes not found and the API refuses its methods.
+type SlackRelayConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// ClaimWait is the longest a claim waits for something to arrive: at
+	// most MaxSlackRelayClaimWait, within the door's call. ClaimPoll is how
+	// often it looks meanwhile, a plain indexed read: at most ClaimWait.
+	ClaimWait time.Duration `koanf:"claim_wait"`
+	ClaimPoll time.Duration `koanf:"claim_poll"`
+	// DeliveryTTL is how long a bot's request (a mention, a message, a
+	// click) waits for its install before it expires unanswered.
+	DeliveryTTL time.Duration `koanf:"delivery_ttl"`
+	// CallsPerMinute caps one link's calls to Slack on one API replica, an
+	// abuse cap beside Slack's own limits; MaxCallBytes caps one call's
+	// body: from MinSlackRelayCallBytes to MaxSlackRelayCallBytes.
+	CallsPerMinute int   `koanf:"calls_per_minute"`
+	MaxCallBytes   int64 `koanf:"max_call_bytes"`
+	// What follows bounds the channel messages hosted holds for a relayed
+	// install until it claims them.
+	// FeedTTL is how long a row waits to be claimed before it is deleted
+	// and recorded as a gap.
+	FeedTTL time.Duration `koanf:"feed_ttl"`
+	// FeedBatch and FeedBatchBytes bound one claim's rows: FeedBatchBytes
+	// is at least SlackEventsBodyBytes, so the largest row always fits.
+	FeedBatch      int   `koanf:"feed_batch"`
+	FeedBatchBytes int64 `koanf:"feed_batch_bytes"`
+	// FeedMaxRows is how many rows may wait per install; past it a row is
+	// recorded as a gap instead.
+	FeedMaxRows int `koanf:"feed_max_rows"`
+}
+
+// MaxSlackRelayClaimWait bounds foundry.slack.relay.claim_wait: a claim is
+// one unary call, which the door and the load balancers in front hold open.
+const MaxSlackRelayClaimWait = 20 * time.Second
+
+// The bounds of foundry.slack.relay.max_call_bytes: a message the bot posts
+// (50 blocks of 3,000 characters, with its JSON) fits the least; the most is
+// what the door reads of a call.
+const (
+	MinSlackRelayCallBytes = 16 << 10
+	MaxSlackRelayCallBytes = 1 << 20
+)
+
+// MaxSlackAppHistoryDays bounds the history the app reads for a feed:
+// Slack's free plans keep 90 days, and data from them mustn't stay
+// reachable longer.
+const MaxSlackAppHistoryDays = 90
+
+// MaxSlackFeedBackendInFlight bounds foundry.slack.feed.backend_in_flight:
+// half the 25 connections each replica's database pool opens (a standalone
+// install's, and hosted's db.max_open by default), so channel messages
+// never hold the connections mentions and clicks need.
+const MaxSlackFeedBackendInFlight = 25 / 2
+
+// MinSlackFeedCloseAt bounds foundry.slack.feed.close_at from below: Slack
+// retries an event at once, a minute later and five minutes later, so a day
+// closed earlier may still be sent one of its messages.
+const MinSlackFeedCloseAt = 6 * time.Minute
+
+// SlackRetentionConfig is how long Foundry keeps what came from Slack, as
+// little as it can (Slack's API terms): a message's text leaves its intake
+// row once handled, whatever these say.
+type SlackRetentionConfig struct {
+	// Threads is how long after its last message an Assistant thread
+	// started from Slack keeps its text: at most MaxSlackThreadRetention.
+	Threads time.Duration `koanf:"threads"`
+	// Intake is how long a handled message's row stays, so Slack's retries
+	// of it are known: at least MinSlackIntakeRetention.
+	Intake time.Duration `koanf:"intake"`
+	// Replies is how long a reply's row stays after its turn ended.
+	Replies time.Duration `koanf:"replies"`
+}
+
+// MaxSlackThreadRetention bounds foundry.slack.retention.threads: the
+// Slack app's listing and Foundry's privacy policy promise that text from
+// Slack is gone 30 days after a thread's last message.
+const MaxSlackThreadRetention = 30 * 24 * time.Hour
+
+// MinSlackLease bounds foundry.slack.lease from below. A message's claim is
+// never renewed, and a card's Run waits for its action for up to
+// model.FoundryAgentExecutingFor, around which come the session and Slack's
+// calls (10 s each at most): a claim that ran out meanwhile would be handled
+// again by another worker, and its reply lost or posted twice.
+const MinSlackLease = model.FoundryAgentExecutingFor + time.Minute
+
+// MinSlackIntakeRetention bounds foundry.slack.retention.intake from below:
+// Slack retries an event for minutes after it is sent, and a retry whose
+// row is gone would be taken as a new message.
+const MinSlackIntakeRetention = time.Hour
+
+// The foundry-events door's caps on Slack's request bodies, by route:
+// Slack's own payloads, which the app doesn't choose. The Slack gate
+// (EventsEndpointConfig.Slack) weighs a body of unknown length as the
+// larger.
+const (
+	SlackEventsBodyBytes        = 512 << 10
+	SlackInteractivityBodyBytes = 1 << 20
+)
+
+// InstallAllowed reports whether the Foundry workspace workspaceID may add
+// the Slack app: any workspace while InstallAllowlist is empty, else those
+// it lists.
+func (s SlackConfig) InstallAllowed(workspaceID string) bool {
+	return len(s.InstallAllowlist) == 0 || slices.Contains(s.InstallAllowlist, workspaceID)
+}
+
+// validate checks what the roles read of an enabled app: the app's
+// identity and secrets where the API or the worker runs hosted (a
+// standalone install holds none: validateLocal), the feed's, the
+// follow-ups', the backfill's and the relay's where they are on and the
+// API or a worker reads them, and the worker's own settings where it runs.
+// The feed and the follow-ups need the app on, whatever the roles. The door
+// reads Enabled alone. agent is foundry.agent, whose turns a message waits
+// on.
+func (s SlackConfig) validate(roles Roles, local bool, agent AssistantConfig) error {
+	if !s.Enabled {
+		if s.ReadsHistory() {
+			return fmt.Errorf("foundry.slack.feed.enabled and foundry.slack.follow.enabled need foundry.slack.enabled")
+		}
+		return nil
+	}
+	if (roles.API || roles.SlackWorker) && !local {
+		for _, required := range []struct{ name, value string }{
+			{"client_id", s.ClientID}, {"app_id", s.AppID}, {"client_secret", s.ClientSecret}, {"signing_secret", s.SigningSecret},
+		} {
+			if strings.TrimSpace(required.value) == "" {
+				return fmt.Errorf("foundry.slack.%s must be set when foundry.slack is enabled", required.name)
+			}
+		}
+		switch origin, err := validatedApplicationOrigin(s.SiteURL); {
+		case s.SiteURL == "":
+			return fmt.Errorf("foundry.slack.site_url must be set when foundry.slack is enabled: the Foundry site's origin, such as https://foundry.helix-db.com")
+		case err != nil:
+			return fmt.Errorf("foundry.slack.site_url: %w", err)
+		case origin != s.SiteURL:
+			return fmt.Errorf("foundry.slack.site_url %q must be an origin, such as https://foundry.helix-db.com, with no path", s.SiteURL)
+		}
+		for i, id := range s.InstallAllowlist {
+			switch {
+			case strings.TrimSpace(id) != id || id == "":
+				return fmt.Errorf("foundry.slack.install_allowlist[%d] %q must be a workspace id, with no spaces", i, id)
+			case slices.Contains(s.InstallAllowlist[:i], id):
+				return fmt.Errorf("foundry.slack.install_allowlist lists %q twice", id)
+			}
+		}
+	}
+	// The relay is hosted's: the API claims and calls for linked installs,
+	// the Slack worker tells their conversations when they are offline.
+	if (roles.API || roles.SlackWorker) && !local && s.Relay.Enabled {
+		switch r := s.Relay; {
+		case r.ClaimWait <= 0 || r.ClaimWait > MaxSlackRelayClaimWait:
+			return fmt.Errorf("foundry.slack.relay.claim_wait is %s; it must be above 0 and at most %s", r.ClaimWait, MaxSlackRelayClaimWait)
+		case r.ClaimPoll <= 0 || r.ClaimPoll > r.ClaimWait:
+			return fmt.Errorf("foundry.slack.relay.claim_poll is %s; it must be above 0 and at most claim_wait (%s)", r.ClaimPoll, r.ClaimWait)
+		case r.DeliveryTTL <= 0 || r.CallsPerMinute < 1:
+			return fmt.Errorf("foundry.slack.relay delivery_ttl and calls_per_minute must be positive")
+		case r.MaxCallBytes < MinSlackRelayCallBytes || r.MaxCallBytes > MaxSlackRelayCallBytes:
+			return fmt.Errorf("foundry.slack.relay.max_call_bytes is %d; it must be from %d to %d", r.MaxCallBytes, MinSlackRelayCallBytes,
+				MaxSlackRelayCallBytes)
+		}
+	}
+	// Bot mode is hosted only: the API bounds its turns, the agent worker
+	// its proposals, the Slack worker its people.
+	if (roles.API || roles.AgentWorker || roles.SlackWorker) && !local {
+		switch b := s.Bot; {
+		case b.PerHour < 1 || b.PerUserPerHour < 1:
+			return fmt.Errorf("foundry.slack.bot per_hour and per_user_per_hour must be positive")
+		case b.ProposalTTL <= 0 || b.ProposalTTL > MaxSlackThreadRetention:
+			return fmt.Errorf("foundry.slack.bot.proposal_ttl is %s; it must be above 0 and at most %s, while its thread may be kept",
+				b.ProposalTTL, MaxSlackThreadRetention)
+		}
+	}
+	// Channel messages reach the API, the sync worker folds them and the
+	// Slack worker reads history and sweeps: each checks all of it, the
+	// relay's too (a standalone install's are never read).
+	if (roles.API || roles.SyncWorker || roles.SlackWorker) && s.ReadsHistory() {
+		f, b, rl := s.Feed, s.Backfill, s.Relay
+		switch {
+		case f.BackendInFlight < 1 || f.BackendInFlight > MaxSlackFeedBackendInFlight:
+			return fmt.Errorf("foundry.slack.feed.backend_in_flight is %d; it must be from 1 to %d, half a replica's database connections",
+				f.BackendInFlight, MaxSlackFeedBackendInFlight)
+		case s.Follow.Enabled && (s.Follow.Window <= 0 || s.Follow.Window > s.Retention.Threads):
+			return fmt.Errorf("foundry.slack.follow.window is %s; it must be above 0 and at most foundry.slack.retention.threads (%s), while the thread is kept",
+				s.Follow.Window, s.Retention.Threads)
+		case rl.FeedTTL <= 0 || rl.FeedBatch < 1 || rl.FeedMaxRows < 1:
+			return fmt.Errorf("foundry.slack.relay feed_ttl, feed_batch and feed_max_rows must be positive")
+		case rl.FeedBatchBytes < SlackEventsBodyBytes:
+			return fmt.Errorf("foundry.slack.relay.feed_batch_bytes is %d; it must be at least %d, or the largest row is never delivered",
+				rl.FeedBatchBytes, SlackEventsBodyBytes)
+		case !f.Enabled:
+			// The rest is the feed's alone.
+		case f.Spacing <= 0 || f.ReadBudget.Rows < 1 || f.MaxBufferedRows < 1 || f.GapThreadLookback < 0 || f.OrphanRetention <= 0:
+			return fmt.Errorf("foundry.slack.feed spacing, read_budget.rows, max_buffered_rows and orphan_retention must be positive, and gap_thread_lookback not negative")
+		case f.ReadBudget.Bytes < SlackEventsBodyBytes:
+			return fmt.Errorf("foundry.slack.feed.read_budget.bytes is %d; it must be at least %d, or the largest row is never folded",
+				f.ReadBudget.Bytes, SlackEventsBodyBytes)
+		case f.DirectoryEvery < 5*time.Minute:
+			return fmt.Errorf("foundry.slack.feed.directory_every is %s; it must be at least 5m0s", f.DirectoryEvery)
+		case f.RedocumentEvery < time.Hour:
+			return fmt.Errorf("foundry.slack.feed.redocument_every is %s; it must be at least 1h0m0s", f.RedocumentEvery)
+		case f.CloseAt < MinSlackFeedCloseAt || f.CloseAt >= 24*time.Hour:
+			return fmt.Errorf("foundry.slack.feed.close_at is %s; it must be from %s, past Slack's last retry, to under 24h after midnight UTC",
+				f.CloseAt, MinSlackFeedCloseAt)
+		case b.HistoryPerMinute < 1 || b.HistoryPerMinute > 50 || b.RepliesPerMinute < 1 || b.RepliesPerMinute > 50:
+			return fmt.Errorf("foundry.slack.backfill history_per_minute and replies_per_minute must be from 1 to 50")
+		case b.PageLimit < 1 || b.PageLimit > 999:
+			return fmt.Errorf("foundry.slack.backfill.page_limit is %d; it must be from 1 to 999", b.PageLimit)
+		case b.RepliesDays < 1 || b.RepliesDays > MaxSlackAppHistoryDays:
+			return fmt.Errorf("foundry.slack.backfill.replies_days is %d; it must be from 1 to %d", b.RepliesDays, MaxSlackAppHistoryDays)
+		case b.GapCallsPerDay < 0 || b.MaxAttempts < 1 || b.RetryBackoff <= 0 || b.PollInterval <= 0:
+			return fmt.Errorf("foundry.slack.backfill max_attempts, retry_backoff and poll_interval must be positive, and gap_calls_per_day not negative")
+		}
+	}
+	if !roles.SlackWorker {
+		return nil
+	}
+	r := s.Retention
+	switch {
+	case s.HTTP.Listen == "":
+		return fmt.Errorf("foundry.slack.http.listen must be set when 'foundry-slack-worker' is in tasks")
+	case s.PollInterval <= 0 || s.Concurrency < 1 || s.MaxAttempts < 1 || s.RetryBackoff <= 0:
+		return fmt.Errorf("foundry.slack poll_interval, concurrency, max_attempts and retry_backoff must be positive")
+	case s.Lease < MinSlackLease:
+		return fmt.Errorf("foundry.slack.lease is %s; it must be at least %s, past a card's run and the Slack calls around it", s.Lease, MinSlackLease)
+	case !(s.APIShare > 0 && s.APIShare <= 1):
+		// Written so NaN is refused too.
+		return fmt.Errorf("foundry.slack.api_share is %v; it must be above 0 and at most 1", s.APIShare)
+	case s.BusyWait < agent.AttemptTimeout():
+		return fmt.Errorf("foundry.slack.busy_wait %s must be at least a turn's attempt, foundry.agent.max_wall_secs plus a minute (%s)",
+			s.BusyWait, agent.AttemptTimeout())
+	case r.Threads <= 0 || r.Threads > MaxSlackThreadRetention:
+		return fmt.Errorf("foundry.slack.retention.threads is %s; it must be above 0 and at most %s", r.Threads, MaxSlackThreadRetention)
+	case r.Intake < MinSlackIntakeRetention:
+		return fmt.Errorf("foundry.slack.retention.intake is %s; it must be at least %s, past Slack's retries", r.Intake, MinSlackIntakeRetention)
+	case r.Replies <= 0:
+		return fmt.Errorf("foundry.slack.retention.replies must be positive")
 	}
 	return nil
 }
@@ -537,14 +1398,32 @@ type OntologyConfig struct {
 	// Lease is how long a claimed generation stays owned without a renewal.
 	Lease time.Duration `koanf:"lease"`
 	// Timeout bounds one attempt: the downloads and the agent's turn.
-	Timeout     time.Duration `koanf:"timeout"`
-	MaxAttempts int           `koanf:"max_attempts"`
+	Timeout time.Duration `koanf:"timeout"`
+	// MaxAttempts caps a generation's attempts at a failure a retry may fix;
+	// the agent's internal error (INTERNAL) gets at most
+	// ontologyagent.InternalAttempts.
+	MaxAttempts int `koanf:"max_attempts"`
 	// MaxTables caps the tables, synced and table files, one generation reads.
 	MaxTables int `koanf:"max_tables"`
 	// PerHour caps the generations a workspace may start in an hour; the
 	// backend checks it when one is requested.
-	PerHour int         `koanf:"per_hour"`
-	Agent   AgentConfig `koanf:"agent"`
+	PerHour int `koanf:"per_hour"`
+	// AnswerDays is how long a generation waits for answers to the agent's
+	// questions: after it, the worker answers each with the agent's default
+	// and carries on, so an ontology is never held by questions no one
+	// answers. The API says when (answers_due_at).
+	AnswerDays int `koanf:"answer_days"`
+	// MaxQuestionRounds caps the rounds of questions one generation may
+	// ask: each answer pays for another turn, which counts toward no hourly
+	// cap, so a turn that asks once the generation has had this many fails
+	// it.
+	MaxQuestionRounds int         `koanf:"max_question_rounds"`
+	Agent             AgentConfig `koanf:"agent"`
+}
+
+// AnswerWait is AnswerDays as a duration.
+func (o OntologyConfig) AnswerWait() time.Duration {
+	return time.Duration(o.AnswerDays) * 24 * time.Hour
 }
 
 // AgentConfig is the ontology agent the worker drafts with: a
@@ -620,6 +1499,12 @@ type AIModels struct {
 // (AskReadyWait, and its probeTail and finishTimeout). The lease covers it
 // all, so no other replica probes the same key while one still is.
 const AIProbeOverhead = time.Minute
+
+// AIToolCheckTimeout bounds the Assistant's tool check of a setting the
+// sidecar passed (llm.CheckTools, its few calls together), which the
+// foundry-ask-worker runs while foundry.agent is on: the lease covers it
+// too, past AIProbeOverhead, so a slow probe never leaves it no time.
+const AIToolCheckTimeout = 2 * time.Minute
 
 // AIProbe is how the foundry-ask-worker tests a saved choice: it
 // polls every PollInterval, a probe runs at most Timeout under a Lease of at
@@ -752,6 +1637,9 @@ func (s SyncConfig) validateLimits() error {
 // token, looked up again past ValidatedFor. Its bounds are checked only
 // where the role runs (Validate); PublicURL wherever the config loads, since
 // the MCP reads it.
+//
+// Slack's routes (foundry.slack) pass a gate of their own, Slack, so a flood
+// of either never refuses the other.
 type EventsEndpointConfig struct {
 	// GRPC and HTTP are the role's listeners; HTTP takes the pieces.
 	GRPC ServiceGRPCConfig `koanf:"grpc"`
@@ -789,6 +1677,84 @@ type EventsEndpointConfig struct {
 	// without looking it up again. The backend reads the token again on every
 	// send, so a revoked token's sends are refused at once all the same.
 	ValidatedFor time.Duration `koanf:"validated_for"`
+	// Slack is the gate of Slack's routes, its bodies capped at
+	// SlackEventsBodyBytes and SlackInteractivityBodyBytes. Slack sends from
+	// few addresses, so its address bounds are wide.
+	Slack DoorGateConfig `koanf:"slack"`
+	// SlackFeed and SlackReply are the gates of Slack's channel messages
+	// (slack.ClassFeed) and of replies in threads (slack.ClassReply), each
+	// held until the backend answers, so a flood of a channel's messages
+	// never refuses a mention, a click or a reply to the bot. Only events
+	// are sorted into them, so their bodies are capped at
+	// SlackEventsBodyBytes.
+	SlackFeed  DoorGateConfig `koanf:"slack_feed"`
+	SlackReply DoorGateConfig `koanf:"slack_reply"`
+	// Relay is the gate of the Slack relay's calls from linked installs
+	// (foundry.slack.relay), apart from Slack's and the sends', its bodies
+	// capped at MaxSlackRelayCallBytes. A claim, which waits up to
+	// claim_wait, holds one of RelayMaxWaiting places instead, and a link
+	// has one claim waiting per pod.
+	Relay           DoorGateConfig `koanf:"relay"`
+	RelayMaxWaiting int            `koanf:"relay_max_waiting"`
+}
+
+// DoorGateConfig is one gate of the foundry-events door: what a pod admits
+// of one class of its routes, apart from the others'. A request is charged
+// to its address's bucket, then takes one of its address's places in
+// flight, then the pod's place, its body's bytes and the pod's bucket; past
+// any bound it is refused, never queued.
+type DoorGateConfig struct {
+	// AddressRequestsPerSecond and AddressBurstRequests bound each client
+	// address's requests on a pod.
+	AddressRequestsPerSecond int `koanf:"address_requests_per_second"`
+	AddressBurstRequests     int `koanf:"address_burst_requests"`
+	// AddressMaxInFlight is how many requests one client address may have
+	// in flight on a pod, held until each is answered: below MaxInFlight,
+	// and that many of the largest bodies below MaxBytesInFlight, so one
+	// address never holds all of a pod's room.
+	AddressMaxInFlight int `koanf:"address_max_in_flight"`
+	// RequestsPerSecond and BurstRequests bound a pod's requests.
+	RequestsPerSecond int `koanf:"requests_per_second"`
+	BurstRequests     int `koanf:"burst_requests"`
+	// MaxInFlight is how many requests a pod serves at once, and
+	// MaxBytesInFlight how many bytes of their bodies it holds, a body of
+	// unknown length weighing the largest a body may be.
+	MaxInFlight      int   `koanf:"max_in_flight"`
+	MaxBytesInFlight int64 `koanf:"max_bytes_in_flight"`
+}
+
+// SendGate is the gate of the door's sends and reminders: the endpoint's
+// own bounds, its bodies capped at MaxBodyBytes.
+func (d EventsEndpointConfig) SendGate() DoorGateConfig {
+	return DoorGateConfig{
+		AddressRequestsPerSecond: d.AddressRequestsPerSecond, AddressBurstRequests: d.AddressBurstRequests, AddressMaxInFlight: d.AddressMaxInFlight,
+		RequestsPerSecond: d.RequestsPerSecond, BurstRequests: d.BurstRequests, MaxInFlight: d.MaxInFlight, MaxBytesInFlight: d.MaxBytesInFlight,
+	}
+}
+
+// validate checks g, named by prefix, for bodies of at most maxBody bytes.
+func (g DoorGateConfig) validate(prefix string, maxBody int64) error {
+	for _, v := range []struct {
+		name  string
+		value int64
+	}{
+		{"address_requests_per_second", int64(g.AddressRequestsPerSecond)}, {"address_burst_requests", int64(g.AddressBurstRequests)},
+		{"address_max_in_flight", int64(g.AddressMaxInFlight)},
+		{"requests_per_second", int64(g.RequestsPerSecond)}, {"burst_requests", int64(g.BurstRequests)},
+		{"max_in_flight", int64(g.MaxInFlight)}, {"max_bytes_in_flight", g.MaxBytesInFlight},
+	} {
+		if v.value <= 0 {
+			return fmt.Errorf("%s.%s must be positive", prefix, v.name)
+		}
+	}
+	switch {
+	case g.MaxBytesInFlight < maxBody:
+		return fmt.Errorf("%s.max_bytes_in_flight must be at least max_body_bytes, or the largest body is always refused", prefix)
+	case g.AddressMaxInFlight >= g.MaxInFlight || int64(g.AddressMaxInFlight)*maxBody >= g.MaxBytesInFlight:
+		return fmt.Errorf("%s.address_max_in_flight is %d; it must be below max_in_flight (%d), and that many bodies of max_body_bytes below max_bytes_in_flight (%d), so one address never holds all of a pod's room",
+			prefix, g.AddressMaxInFlight, g.MaxInFlight, g.MaxBytesInFlight)
+	}
+	return nil
 }
 
 // EventEnvelopeBytes is the least room foundry.events.endpoint.max_body_bytes
@@ -803,21 +1769,9 @@ const MaxEventValidatedFor = 5 * time.Minute
 // Validate checks the door's bounds where the foundry-events role runs.
 // sendBytes is foundry.events.max_send_bytes, a send's compacted data, which
 // a body must hold with its envelope; a body stays within MaxEventSendBytes,
-// as the request the door forwards it in does.
+// as the request the door forwards it in does. Its Slack gates are checked
+// whether or not foundry.slack is on.
 func (d EventsEndpointConfig) Validate(sendBytes int) error {
-	for _, v := range []struct {
-		name  string
-		value int64
-	}{
-		{"address_requests_per_second", int64(d.AddressRequestsPerSecond)}, {"address_burst_requests", int64(d.AddressBurstRequests)},
-		{"address_max_in_flight", int64(d.AddressMaxInFlight)},
-		{"requests_per_second", int64(d.RequestsPerSecond)}, {"burst_requests", int64(d.BurstRequests)},
-		{"max_in_flight", int64(d.MaxInFlight)}, {"max_bytes_in_flight", d.MaxBytesInFlight},
-	} {
-		if v.value <= 0 {
-			return fmt.Errorf("foundry.events.endpoint.%s must be positive", v.name)
-		}
-	}
 	switch least := int64(sendBytes) + EventEnvelopeBytes; {
 	case d.GRPC.Listen == "" || d.HTTP.Listen == "":
 		return fmt.Errorf("foundry.events.endpoint grpc.listen and http.listen must be set when 'foundry-events' is in services")
@@ -826,15 +1780,25 @@ func (d EventsEndpointConfig) Validate(sendBytes int) error {
 	case d.MaxBodyBytes < least || d.MaxBodyBytes > MaxEventSendBytes:
 		return fmt.Errorf("foundry.events.endpoint.max_body_bytes is %d; it must be from foundry.events.max_send_bytes plus %d (%d) to %d",
 			d.MaxBodyBytes, EventEnvelopeBytes, least, MaxEventSendBytes)
-	case d.MaxBytesInFlight < d.MaxBodyBytes:
-		return fmt.Errorf("foundry.events.endpoint.max_bytes_in_flight must be at least max_body_bytes, or the largest body is always refused")
-	case d.AddressMaxInFlight >= d.MaxInFlight || int64(d.AddressMaxInFlight)*d.MaxBodyBytes >= d.MaxBytesInFlight:
-		return fmt.Errorf("foundry.events.endpoint.address_max_in_flight is %d; it must be below max_in_flight (%d), and that many bodies of max_body_bytes below max_bytes_in_flight (%d), so one address never holds all of a pod's room",
-			d.AddressMaxInFlight, d.MaxInFlight, d.MaxBytesInFlight)
 	case d.ValidatedFor <= 0 || d.ValidatedFor > MaxEventValidatedFor:
 		return fmt.Errorf("foundry.events.endpoint.validated_for is %s; it must be above 0 and at most %s", d.ValidatedFor, MaxEventValidatedFor)
 	}
-	return nil
+	if err := d.SendGate().validate("foundry.events.endpoint", d.MaxBodyBytes); err != nil {
+		return err
+	}
+	if err := d.Slack.validate("foundry.events.endpoint.slack", max(SlackEventsBodyBytes, SlackInteractivityBodyBytes)); err != nil {
+		return err
+	}
+	if err := d.SlackFeed.validate("foundry.events.endpoint.slack_feed", SlackEventsBodyBytes); err != nil {
+		return err
+	}
+	if err := d.SlackReply.validate("foundry.events.endpoint.slack_reply", SlackEventsBodyBytes); err != nil {
+		return err
+	}
+	if d.RelayMaxWaiting < 1 {
+		return fmt.Errorf("foundry.events.endpoint.relay_max_waiting must be positive")
+	}
+	return d.Relay.validate("foundry.events.endpoint.relay", MaxSlackRelayCallBytes)
 }
 
 // EventsConfig drives event sources (connector kind events), which
@@ -989,6 +1953,15 @@ type ConnectorsConfig struct {
 	// backend and sync worker chain through it. Empty turns IAM role access
 	// off, leaving access keys.
 	S3RoleARN string `koanf:"s3_role_arn"`
+	// SignInReturnTo are the site callbacks a connector sign-in may return
+	// to, such as https://foundry.helix-db.com/connect/callback; each must
+	// also be a redirect URI the broker (WorkOS) lists. Empty refuses every
+	// sign-in.
+	SignInReturnTo []string `koanf:"sign_in_return_to"`
+	// GitHubAppInstallURL installs the GitHub App that signed-in GitHub
+	// connectors read through, on an account or organization, for its private
+	// repositories.
+	GitHubAppInstallURL string `koanf:"github_app_install_url"`
 }
 
 var iamRoleARN = regexp.MustCompile(`^arn:aws:iam::\d{12}:role/[\w+=,.@/-]+$`)
@@ -999,6 +1972,20 @@ func (c ConnectorsConfig) Enabled() bool { return c.CurrentKey != "" }
 func (c ConnectorsConfig) validate() error {
 	if c.S3RoleARN != "" && !iamRoleARN.MatchString(c.S3RoleARN) {
 		return fmt.Errorf("foundry.connectors.s3_role_arn must be an IAM role ARN, like arn:aws:iam::123456789012:role/name")
+	}
+	// The broker matches a sign-in's return_to to its redirect URIs exactly,
+	// and with no query string.
+	for _, callback := range c.SignInReturnTo {
+		u, err := url.Parse(callback)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("foundry.connectors.sign_in_return_to %q must be an absolute URL with no query, such as "+
+				"https://foundry.helix-db.com/connect/callback", callback)
+		}
+	}
+	if install := c.GitHubAppInstallURL; install != "" {
+		if u, err := url.Parse(install); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("foundry.connectors.github_app_install_url %q must be an https URL", install)
+		}
 	}
 	if !c.Enabled() && c.CurrentKeyID == "" && c.PreviousKeyID == "" && c.PreviousKey == "" {
 		return nil
@@ -1058,7 +2045,7 @@ var CaptureMethods = []string{"full", "cursor", "events", "log"}
 // DefaultPlans is Free, Pro and Max, none of them sold.
 func DefaultPlans() []PlanConfig {
 	// Free has the SaaS kinds and event sources, whose rows Helix holds.
-	free := []string{"stripe", "workos", "posthog", "github", "linear", "calcom", "granola", "slack", "notion", "google", "events"}
+	free := []string{"stripe", "workos", "posthog", "github", "linear", "calcom", "granola", "slack", "notion", "google", "databuddy", "attio", "events"}
 	every := append(slices.Clone(free), "postgres", "mysql", "s3")
 	return []PlanConfig{
 		{Code: "free", DisplayName: "Free", Kinds: free, Sync: SyncRulesConfig{
@@ -1207,15 +2194,27 @@ type Roles struct {
 	Read, Events bool
 	// The workers, by their tasks: foundry-sync-worker,
 	// foundry-document-worker, foundry-ontology-worker, foundry-graph-worker,
-	// foundry-ask-worker, foundry-enrichment-worker and
-	// foundry-notify-worker.
-	SyncWorker, DocumentWorker, OntologyWorker, GraphWorker, AskWorker, EnrichmentWorker, NotifyWorker bool
+	// foundry-ask-worker, foundry-enrichment-worker,
+	// foundry-notify-worker and foundry-heal-worker.
+	SyncWorker, DocumentWorker, OntologyWorker, GraphWorker, AskWorker, EnrichmentWorker, NotifyWorker, HealWorker bool
+	// AgentWorker is the foundry-agent-worker, the Assistant's turns.
+	AgentWorker bool
+	// AutomationWorker is the foundry-automation-worker: it fires
+	// automations and walks their runs, its Assistant steps queued as the
+	// Assistant's turns, so it calls no model itself.
+	AutomationWorker bool
+	// SlackWorker is the foundry-slack-worker: it turns Slack's messages
+	// into the Assistant's turns and posts what they say, so it calls no
+	// model itself.
+	SlackWorker bool
 }
 
 // modelCalls reports whether the roles call models: the workers that draft,
-// load and answer, and foundry-read, which titles. The API only reads and
-// saves the setting.
-func (r Roles) modelCalls() bool { return r.OntologyWorker || r.GraphWorker || r.AskWorker || r.Read }
+// load and answer, the Assistant's, and foundry-read, which titles. The API
+// only reads and saves the setting.
+func (r Roles) modelCalls() bool {
+	return r.OntologyWorker || r.GraphWorker || r.AskWorker || r.AgentWorker || r.Read
+}
 
 // Validate checks c for a process that runs roles, beyond what each value's
 // type says: a standalone install's own rules first (Host.Local), then each
@@ -1233,7 +2232,8 @@ func (c *Config) Validate(roles Roles) error {
 		return err
 	}
 	f := c.Foundry
-	for _, check := range []func() error{c.Billing.validate, f.Documents.validate, f.Connectors.validate, f.Sync.validateLimits, f.Events.Validate} {
+	for _, check := range []func() error{c.Billing.validate, f.Documents.validate, f.Connectors.validate, f.Sync.validateLimits, f.Events.Validate,
+		f.Reminders.Validate} {
 		if err := check(); err != nil {
 			return err
 		}
@@ -1280,6 +2280,16 @@ func (c *Config) validateLocal() error {
 	if c.Foundry.Events.Endpoint.PublicURL != "" {
 		return fmt.Errorf("local mode has no API sources HTTP door: remove foundry.events.endpoint.public_url")
 	}
+	// Reminders come through that door, from the hosted site's landing
+	// page, which an install doesn't have.
+	if c.Foundry.Reminders.SecretSHA256 != "" {
+		return fmt.Errorf("local mode takes no reminders: remove foundry.reminders.secret_sha256")
+	}
+	// Slack reaches an install through Helix's relay, which holds the app's
+	// secrets.
+	if c.Foundry.Slack.ClientSecret != "" || c.Foundry.Slack.SigningSecret != "" {
+		return fmt.Errorf("local mode has no Slack app of its own: remove foundry.slack.client_secret and signing_secret")
+	}
 	return nil
 }
 
@@ -1306,6 +2316,17 @@ func (c *Config) validateRoles(roles Roles) error {
 	if roles.NotifyWorker {
 		if err := f.Notify.Validate(); err != nil {
 			return err
+		}
+	}
+	if roles.HealWorker && f.Heal.Enabled {
+		g := f.Graph
+		switch err := f.Heal.Validate(); {
+		case err != nil:
+			return err
+		case g.Agent.Addr == "" || !loopback(g.Agent.Addr):
+			return fmt.Errorf("foundry.graph.agent.addr must be a loopback address when 'foundry-heal-worker' is in tasks: it audits on the graph worker's sidecar")
+		case g.HelixTimeoutSecs < 1:
+			return fmt.Errorf("foundry.graph.helix_timeout_secs must be positive when 'foundry-heal-worker' is in tasks")
 		}
 	}
 	if roles.SyncWorker {
@@ -1396,6 +2417,12 @@ func (c *Config) validateRoles(roles Roles) error {
 			return err
 		}
 	}
+	// The graph worker advises; the API reports advice's cap.
+	if roles.GraphWorker || roles.API {
+		if err := f.Reviews.Advise.validate(); err != nil {
+			return err
+		}
+	}
 	if roles.AskWorker {
 		a := f.Ask
 		switch {
@@ -1414,10 +2441,58 @@ func (c *Config) validateRoles(roles Roles) error {
 			return fmt.Errorf("foundry.ask.lease %s must be at least twice helix_timeout_secs (%ds)", a.Lease, a.HelixTimeoutSecs)
 		}
 	}
+	if roles.API {
+		if err := f.Onboarding.Research.validate(); err != nil {
+			return err
+		}
+	}
 	// The API checks a workspace's limits when a question is asked; the worker when it claims one.
 	if roles.API || roles.AskWorker {
 		if err := f.Ask.validate(); err != nil {
 			return err
+		}
+		if err := f.Workflows.Assess.validate(); err != nil {
+			return err
+		}
+	}
+	if roles.AgentWorker && f.Agent.Enabled {
+		a := f.Agent
+		switch {
+		case a.HTTP.Listen == "":
+			return fmt.Errorf("foundry.agent.http.listen must be set when 'foundry-agent-worker' is in tasks")
+		case a.PollInterval <= 0 || a.Lease < 30*time.Second || a.Concurrency < 1 || a.MaxAttempts < 1 || a.RetryBackoff <= 0 || a.Defer <= 0:
+			return fmt.Errorf("foundry.agent poll_interval, concurrency, max_attempts, retry_backoff and defer must be positive, and lease at least 30s")
+		}
+	}
+	// The API checks a user's limits when they send; the worker when it claims.
+	if (roles.API || roles.AgentWorker) && f.Agent.Enabled {
+		if err := f.Agent.validate(); err != nil {
+			return err
+		}
+	}
+	// The API and the automation worker check automations' caps, and the
+	// agent worker claims their turns under them, whether or not automations
+	// are on here: another process may queue them.
+	if (roles.API || roles.AutomationWorker) && f.Automations.Enabled || roles.AgentWorker && f.Agent.Enabled {
+		if err := f.Automations.validate(); err != nil {
+			return err
+		}
+	}
+	if err := f.Slack.validate(roles, c.Host.Local, f.Agent); err != nil {
+		return err
+	}
+	if roles.SlackWorker && f.Slack.Enabled && f.Slack.Feed.Enabled && f.Sync.DataBucket == "" {
+		// The worker folds each feed's days into its mirror there.
+		return fmt.Errorf("foundry.sync.data_bucket must be set when 'foundry-slack-worker' is in tasks and foundry.slack.feed is on: it holds the feeds' day mirror")
+	}
+	if roles.AutomationWorker && f.Automations.Enabled {
+		a := f.Automations
+		switch {
+		case a.HTTP.Listen == "":
+			return fmt.Errorf("foundry.automations.http.listen must be set when 'foundry-automation-worker' is in tasks")
+		case a.PollInterval <= 0 || a.Lease < MinAutomationLease || a.MaxAttempts < 1 || a.RetryBackoff <= 0 || a.Settle <= 0 || a.WatchEvery <= 0 ||
+			a.WatchBatch < 1 || a.FailureBackoff <= 0 || a.StepWait <= 0:
+			return fmt.Errorf("foundry.automations poll_interval, max_attempts, retry_backoff, settle, watch_every, watch_batch, failure_backoff and step_wait must be positive, and lease at least %s (twice an action step's timeout)", MinAutomationLease)
 		}
 	}
 	// The API reads and saves the setting; the workers and foundry-read
@@ -1427,8 +2502,18 @@ func (c *Config) validateRoles(roles Roles) error {
 			return err
 		}
 	}
+	if p := f.AI.Probe; roles.AskWorker && f.Agent.Enabled && p.Lease < p.Timeout+AIProbeOverhead+AIToolCheckTimeout {
+		return fmt.Errorf("foundry.ai.probe.lease %s must be at least its timeout %s plus %s, and %s for Founder's tool check while foundry.agent is on",
+			p.Lease, p.Timeout, AIProbeOverhead, AIToolCheckTimeout)
+	}
 	if roles.API && f.Ontology.PerHour < 1 {
 		return fmt.Errorf("foundry.ontology.per_hour must be positive")
+	}
+	if (roles.API || roles.OntologyWorker || roles.NotifyWorker) && f.Ontology.AnswerDays < 1 {
+		return fmt.Errorf("foundry.ontology.answer_days must be positive")
+	}
+	if roles.OntologyWorker && f.Ontology.MaxQuestionRounds < 1 {
+		return fmt.Errorf("foundry.ontology.max_question_rounds must be positive")
 	}
 	if roles.EnrichmentWorker {
 		if f.Sync.DataBucket == "" {
@@ -1478,6 +2563,51 @@ func Defaults() Config {
 			MaxInFlight:              32,
 			MaxBytesInFlight:         32 << 20,
 			ValidatedFor:             30 * time.Second,
+			// Slack sends every install's events from a few addresses, so
+			// one address may take half of a pod's room.
+			Slack: DoorGateConfig{
+				AddressRequestsPerSecond: 100,
+				AddressBurstRequests:     200,
+				AddressMaxInFlight:       32,
+				RequestsPerSecond:        200,
+				BurstRequests:            400,
+				MaxInFlight:              64,
+				MaxBytesInFlight:         64 << 20,
+			},
+			// Channel messages come in bursts: 400 a second, 16 held, 32
+			// MiB of bodies.
+			SlackFeed: DoorGateConfig{
+				AddressRequestsPerSecond: 200,
+				AddressBurstRequests:     400,
+				AddressMaxInFlight:       8,
+				RequestsPerSecond:        400,
+				BurstRequests:            800,
+				MaxInFlight:              16,
+				MaxBytesInFlight:         32 << 20,
+			},
+			// Replies in threads: 100 a second, 8 held; their bytes are
+			// bound by their places alone (8 of the largest body).
+			SlackReply: DoorGateConfig{
+				AddressRequestsPerSecond: 50,
+				AddressBurstRequests:     100,
+				AddressMaxInFlight:       4,
+				RequestsPerSecond:        100,
+				BurstRequests:            200,
+				MaxInFlight:              8,
+				MaxBytesInFlight:         8 * SlackEventsBodyBytes,
+			},
+			// Linked installs call from their owners' machines, each a few
+			// calls a minute: 64 held, 16 of the largest bodies each.
+			Relay: DoorGateConfig{
+				AddressRequestsPerSecond: 10,
+				AddressBurstRequests:     20,
+				AddressMaxInFlight:       4,
+				RequestsPerSecond:        200,
+				BurstRequests:            400,
+				MaxInFlight:              64,
+				MaxBytesInFlight:         16 * MaxSlackRelayCallBytes,
+			},
+			RelayMaxWaiting: 512,
 		},
 		MaxSourcesPerWorkspace:     20,
 		MaxTokensPerSource:         10,
@@ -1511,6 +2641,10 @@ func Defaults() Config {
 		MaxAttempts:  3,
 		MaxTables:    50,
 		PerHour:      10,
+		AnswerDays:   7,
+		// MaxQuestionRounds is 3: a draft rarely needs more, and a fourth
+		// ask means the goal is too thin to draft from.
+		MaxQuestionRounds: 3,
 		// Limits fit the 15m timeout with AgentAttemptMargin to spare; a
 		// deployment that lets turns run longer raises both.
 		Agent: AgentConfig{
@@ -1525,7 +2659,7 @@ func Defaults() Config {
 		Kinds:       []string{"anthropic"},
 		CallTimeout: 10 * time.Minute,
 		Probe: AIProbe{
-			PollInterval: 2 * time.Second, Timeout: 2 * time.Minute, Lease: 3 * time.Minute, PerHour: 10, MaxAttempts: 3,
+			PollInterval: 2 * time.Second, Timeout: 2 * time.Minute, Lease: 5 * time.Minute, PerHour: 10, MaxAttempts: 3,
 		},
 	}, Documents: DocumentsConfig{
 		MaxBytes:        1 << 20,
@@ -1577,9 +2711,15 @@ func Defaults() Config {
 		MaxUSD:           0.5,
 		MaxSteps:         20,
 		MaxWallSecs:      240,
+		ReadWallMS:       5000,
+		ReadScanEntities: 20000,
 		MonthlyUSD:       30,
 		MaxRunning:       2,
 		PerHour:          30,
+		// A third of the workspace's: several grantees can ask in the same
+		// month, and none of them can spend it all.
+		GranteeMonthlyUSD: 10,
+		GranteePerHour:    10,
 	}, Enrichment: EnrichmentConfig{
 		HTTP:                 ServiceHTTPConfig{Listen: ":8100"},
 		Provider:             EnrichmentFake,
@@ -1602,7 +2742,108 @@ func Defaults() Config {
 		FollowUpAfter:  24 * time.Hour,
 		FollowUpWindow: 72 * time.Hour,
 		MaxAttempts:    5,
-	}},
+	}, Onboarding: OnboardingConfig{
+		Research: CompanyResearchConfig{PerUserPerHour: 20, MonthlyUSD: 2},
+	}, Reminders: RemindersConfig{
+		MaxNewPerHour:          300,
+		MaxNewPerClientPerHour: 5,
+		GapDays:                []int{7, 14, 28},
+		MinGapDays:             7,
+	}, Heal: HealConfig{
+		PollInterval: time.Minute,
+		Every:        24 * time.Hour,
+		RetryAfter:   15 * time.Minute,
+		Lease:        2 * time.Minute,
+	}, Dashboards: DashboardsConfig{
+		PublicEnabled: true,
+	}, Agent: AssistantConfig{
+		HTTP:              ServiceHTTPConfig{Listen: ":8102"},
+		PollInterval:      time.Second,
+		Lease:             time.Minute,
+		Concurrency:       4,
+		MaxAttempts:       3,
+		RetryBackoff:      10 * time.Second,
+		Defer:             15 * time.Second,
+		MaxUSD:            0.5,
+		MaxSteps:          20,
+		MaxWallSecs:       240,
+		PerHour:           30,
+		MonthlyUSD:        30,
+		MaxRunning:        2,
+		ContextTokens:     100_000,
+		MaxPendingActions: 3,
+	}, Automations: AutomationsConfig{
+		HTTP:               ServiceHTTPConfig{Listen: ":8103"},
+		PollInterval:       5 * time.Second,
+		Lease:              5 * time.Minute,
+		MaxAttempts:        3,
+		RetryBackoff:       30 * time.Second,
+		Settle:             2 * time.Minute,
+		WatchEvery:         30 * time.Second,
+		WatchBatch:         200,
+		MaxPerWorkspace:    50,
+		RunsPerDay:         200,
+		MonthlyUSD:         20,
+		MaxUSD:             0.5,
+		MaxRunning:         2,
+		PauseAfterFailures: 3,
+		FailureBackoff:     5 * time.Minute,
+		StepWait:           5 * time.Second,
+	}, Slack: SlackConfig{
+		HTTP:         ServiceHTTPConfig{Listen: ":8104"},
+		PollInterval: time.Second,
+		Lease:        MinSlackLease,
+		Concurrency:  16,
+		MaxAttempts:  5,
+		RetryBackoff: 10 * time.Second,
+		APIShare:     0.5,
+		BusyWait:     15 * time.Minute,
+		Retention: SlackRetentionConfig{
+			Threads: MaxSlackThreadRetention,
+			Intake:  7 * 24 * time.Hour,
+			Replies: 7 * 24 * time.Hour,
+		},
+		Feed: SlackFeedConfig{
+			Spacing:           2 * time.Minute,
+			ReadBudget:        SlackFeedReadBudget{Rows: 50_000, Bytes: 64 << 20},
+			MaxBufferedRows:   200_000,
+			BackendInFlight:   8,
+			DirectoryEvery:    time.Hour,
+			RedocumentEvery:   24 * time.Hour,
+			CloseAt:           10 * time.Minute,
+			GapThreadLookback: 24 * time.Hour,
+			OrphanRetention:   7 * 24 * time.Hour,
+		},
+		Follow: SlackFollowConfig{Window: 24 * time.Hour},
+		// Slack's pace for apps outside its Marketplace.
+		Backfill: SlackBackfillConfig{
+			HistoryPerMinute: 1,
+			RepliesPerMinute: 1,
+			PageLimit:        15,
+			RepliesDays:      30,
+			GapCallsPerDay:   60,
+			MaxAttempts:      5,
+			RetryBackoff:     time.Minute,
+			PollInterval:     5 * time.Second,
+		},
+		Relay: SlackRelayConfig{
+			ClaimWait: 20 * time.Second, ClaimPoll: 2 * time.Second, DeliveryTTL: 10 * time.Minute, CallsPerMinute: 60, MaxCallBytes: 64 << 10,
+			FeedTTL: 24 * time.Hour, FeedBatch: 500, FeedBatchBytes: 4 << 20, FeedMaxRows: 100_000,
+		},
+		Bot: SlackBotConfig{PerHour: 120, PerUserPerHour: 20, ProposalTTL: 24 * time.Hour},
+	}, Reviews: ReviewsConfig{Advise: ReviewAdviceConfig{
+		MonthlyUSD:   10,
+		MaxPerLoad:   200,
+		CardsPerCall: 5,
+	}}, Workflows: WorkflowsConfig{Assess: WorkflowAssessConfig{
+		Enabled:      true,
+		MonthlyUSD:   20,
+		MaxUSD:       1,
+		PollInterval: 5 * time.Second,
+		Lease:        2 * time.Minute,
+		MaxAttempts:  3,
+		RetryBackoff: time.Minute,
+	}}},
 		Billing: Billing{Plans: DefaultPlans()},
 	}
 }

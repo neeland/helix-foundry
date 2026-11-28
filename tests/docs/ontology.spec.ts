@@ -6,6 +6,7 @@ import {
   dataTree,
   expect,
   file,
+  finishCompany,
   mock,
   signIn,
   test,
@@ -113,7 +114,7 @@ test("ontology: the panel, the overview and a new one", async ({ page }) => {
     page.getByRole("heading", { level: 2, name: "Version 1" }),
   ).toBeVisible();
   await expect(
-    ontologiesPanel(page).getByRole("link", { name: /^Documents/ }),
+    ontologiesPanel(page).getByRole("link", { name: "Connections" }),
   ).toBeVisible();
   // The rail and the panel's top: the ontologies, the open one's pages.
   await shot(page, "ontology", "ontologies", {
@@ -137,17 +138,13 @@ test("ontology: the panel, the overview and a new one", async ({ page }) => {
   await ontologiesPanel(page)
     .getByRole("link", { name: "New ontology" })
     .click();
-  await page.getByLabel("Ontology name").fill("Orders");
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByRole("radio", { name: "orders in Production" }).check();
+  // Its company: the site read, and what it can't tell asked, each with a
+  // guess.
+  await page.getByLabel("Company website").fill("acme.com");
+  await page.getByRole("button", { name: "Research" }).click();
+  await expect(page.locator(".on-focus-count")).toBeVisible();
   await shot(page, "ontology", "new-ontology");
-  await page.getByRole("radio", { name: "Create a new one" }).click();
-  await choose(page.getByRole("combobox", { name: /^Project/ }), "Staging");
-  await page.getByLabel("Database name").fill("orders-graph");
-  await shot(page, "ontology", "new-database");
-  await page.getByRole("radio", { name: "Use an existing one" }).click();
-  await page.getByRole("radio", { name: "orders in Production" }).check();
-  await page.getByRole("button", { name: "Continue" }).click();
+  await finishCompany(page);
   // One step for what it drafts from: tables, API sources and documents.
   await expect(
     page.getByRole("list", { name: "Connectors" }).getByRole("checkbox"),
@@ -163,8 +160,21 @@ test("ontology: the panel, the overview and a new one", async ({ page }) => {
   await shot(page, "ontology", "new-ontology-data");
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByLabel("Goal").fill(GOAL);
+  // The goal, written from the answers and the data chosen.
+  await expect(
+    page.getByText("Foundry wrote the goal from your answers."),
+  ).toBeVisible();
+  await shot(page, "ontology", "new-ontology-goal");
   await page.getByRole("button", { name: "Continue" }).click();
+  // The review's Advanced: the name, and the database (a new one unless
+  // one is chosen).
+  await page.getByText("Advanced: name and database").click();
+  await page.getByLabel("Ontology name").fill("Orders");
+  await choose(page.getByRole("combobox", { name: /^Project/ }), "Staging");
+  await page.getByLabel("Database name").fill("orders-graph");
+  await shot(page, "ontology", "new-database");
+  await page.getByRole("radio", { name: "Use an existing one" }).click();
+  await page.getByRole("radio", { name: "orders in Production" }).check();
   await expect(
     page.getByRole("button", { name: "Create and generate" }),
   ).toBeEnabled();
@@ -241,7 +251,7 @@ test("ontology: video", async ({ browser, page }) => {
   );
   await caption(video, "Generate asks Foundry's agent for a new draft");
   await click(video.getByRole("link", { name: "Generate", exact: true }));
-  await caption(video, "Say what it should serve, in your words");
+  await caption(video, "Describe the questions you want to answer");
   await type(video.getByLabel("Goal"), GOAL);
   await caption(video, "Choose the connectors whose synced tables it reads");
   await click(video.getByRole("button", { name: "Show Stripe’s tables" }));
@@ -291,12 +301,21 @@ test("ontology: create video", async ({ browser }) => {
   await click(
     ontologiesPanel(video).getByRole("link", { name: "New ontology" }),
   );
-  await caption(video, "Name it, then go step by step");
-  await type(video.getByLabel("Ontology name"), "Orders");
-  await click(video.getByRole("button", { name: "Continue" }));
-  await caption(video, "Choose the Helix database its loads write into");
-  await click(video.getByRole("radio", { name: "orders in Production" }));
-  await click(video.getByRole("button", { name: "Continue" }));
+  await caption(
+    video,
+    "Foundry reads your company’s site and asks a few questions",
+  );
+  await type(video.getByLabel("Company website"), "acme.com");
+  await click(video.getByRole("button", { name: "Research" }));
+  const count = video.locator(".on-focus-count");
+  await expect(count).toBeVisible();
+  await video.waitForTimeout(1800);
+  await caption(video, "Check what it found, one thing at a time");
+  const n = Number((await count.textContent())!.match(/of (\d+)/)![1]);
+  for (let i = 1; i <= n; i++) {
+    await click(video.getByRole("button", { name: "This looks right to me" }));
+    await video.waitForTimeout(600);
+  }
   await caption(
     video,
     "Choose what it drafts from: synced tables, API sources, documents",
@@ -314,9 +333,17 @@ test("ontology: create video", async ({ browser }) => {
   ).toBeChecked({ timeout: 15_000 });
   await video.waitForTimeout(1500);
   await click(video.getByRole("button", { name: "Continue" }));
-  await caption(video, "Say what it should serve, in your words");
-  await type(video.getByLabel("Goal"), GOAL);
+  await caption(video, "Foundry has written the goal from your answers");
+  await expect(
+    video.getByText("Foundry wrote the goal from your answers."),
+  ).toBeVisible();
+  await video.waitForTimeout(1800);
   await click(video.getByRole("button", { name: "Continue" }));
+  await caption(video, "Advanced holds its name and Helix database");
+  await click(video.getByText("Advanced: name and database"));
+  await type(video.getByLabel("Ontology name"), "Orders");
+  await click(video.getByRole("radio", { name: "Use an existing one" }));
+  await click(video.getByRole("radio", { name: "orders in Production" }));
   await caption(video, "Review, then create it with its first draft", 1800);
   await poster(video, "ontology", "create-an-ontology");
   await click(video.getByRole("button", { name: "Create and generate" }));

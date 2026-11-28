@@ -49,7 +49,19 @@ const TASKS: readonly {
   {
     task: "FOUNDRY_USAGE_TASK_QUESTIONS",
     label: "Questions",
-    hint: "Answering questions in the Analyst",
+    hint: "Answering questions about the data",
+    within: false,
+  },
+  {
+    task: "FOUNDRY_USAGE_TASK_WORKFLOW_ASSESSMENTS",
+    label: "Run assessments",
+    hint: "Assessing how much your ontologies helped your use cases’ runs",
+    within: false,
+  },
+  {
+    task: "FOUNDRY_USAGE_TASK_REVIEW_ADVICE",
+    label: "Review suggestions",
+    hint: "Founder’s model suggesting choices where the review rules can’t",
     within: false,
   },
 ];
@@ -95,7 +107,7 @@ const PLACEHOLDER = "—";
  *     reservedUsdMicros: "500000", capUsdMicros: "15000000" }],
  * });
  * // { total: "$4.25", resets: "November 1", rows: [{ task: "FOUNDRY_USAGE_TASK_QUESTIONS",
- * //   label: "Questions", hint: "Answering questions in the Analyst", within: false, spent: "$0.25",
+ * //   label: "Questions", hint: "Answering questions about the data", within: false, spent: "$0.25",
  * //   cap: { of: "of $15.00", fill: 0.05, level: "room" }, held: "$0.50" }] }
  */
 export function usageView(usage: FoundryUsage | undefined): UsageView {

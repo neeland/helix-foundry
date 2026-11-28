@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -29,6 +30,9 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/jwt"
 	"golang.org/x/time/rate"
+
+	"github.com/helixdb/helix-foundry/backend/config"
+	"github.com/helixdb/helix-foundry/backend/transcript"
 )
 
 var _ PassKind = (*googleKind)(nil)
@@ -52,12 +56,26 @@ const (
 	// its retries takes well under this.
 	googleTokenMargin = 5 * time.Minute
 	// googleExportTimeout bounds one export, which Drive makes of up to
-	// 10 MB as it is asked, slower than a page of a list.
+	// 10 MB as it is asked, slower than a page of a list, and one download
+	// of a transcript.
 	googleExportTimeout = 2 * time.Minute
-	// googleExportFailures is how many Docs in a row Drive may fail to
-	// export, each skipped, before the read fails: that many is Drive
-	// failing, not the Docs.
+	// googleExportFailures is how many Docs, transcripts and PDFs in a row
+	// Drive may fail to export or download, each skipped, before the read
+	// fails: that many is Drive failing, not the files.
 	googleExportFailures = 3
+	// googleTranscriptType is the type Drive gives a WebVTT file.
+	googleTranscriptType = "text/vtt"
+	// googleTranscriptMaxBytes is the largest transcript downloaded, as large
+	// as the Markdown Drive exports of a Doc: hours of a meeting are well
+	// under it, and the syncer keeps a document's first
+	// foundry.documents.max_bytes.
+	googleTranscriptMaxBytes = 10 << 20
+	// googlePDFType is the type Drive gives a PDF.
+	googlePDFType = "application/pdf"
+	// googlePDFMaxBytes is the largest PDF downloaded: the most
+	// foundry.documents.max_pdf_bytes may be, past which the syncer drops a
+	// PDF, since a PDF is never cut.
+	googlePDFMaxBytes = config.MaxDocumentBytes
 )
 
 var (
@@ -70,7 +88,7 @@ var (
 
 var googleDocsSkipped = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "foundry_connector_google_docs_skipped_total",
-	Help: "Google Docs a sync left as their set holds them because Drive failed to export them; the next sync exports them again.",
+	Help: "Google Docs, transcripts and PDFs a sync left as their sets hold them because Drive failed to export or download them; the next sync tries again.",
 })
 
 // googleLimits are the reasons Google gives a 403 or 429 for a rate limit or
@@ -128,6 +146,21 @@ var googleDocsStream = Stream{Name: "docs", Table: "files", Title: "Docs", Forma
 	Description: "Each Google Doc the connection's user can open and download in Drive, as Markdown: its title, owner, last " +
 		"modified time and file id, then the Doc's text as Drive exports it, with its headings, lists, tables and links; its " +
 		"images are left out, keeping their alt text, and a Doc whose export is over Drive's 10 MB limit is its plain text."}
+
+// googleTranscriptsStream is every WebVTT transcript in the files table: a
+// file of type text/vtt, or named .vtt, that is no Google file.
+var googleTranscriptsStream = Stream{Name: "transcripts", Table: "files", Title: "Transcripts", Format: WebVTT,
+	Description: "Each WebVTT transcript (.vtt file) of a meeting or call that the connection's user can open and download in " +
+		"Drive, as its recording exported it: a note of its file name, owner, last modified time and file id, then its cues, " +
+		"which are read as one line per turn with its start, its speaker when the file names them, and the words said."}
+
+// googlePDFsStream is every PDF in the files table that the user may
+// download, of at most googlePDFMaxBytes: the file itself, whose text the
+// document worker reads once, as it reads an uploaded PDF's.
+var googlePDFsStream = Stream{Name: "pdfs", Table: "files", Title: "PDFs", Format: PDF,
+	Description: "Each PDF of at most 3 MiB that the connection's user can open and download in Drive, as the file itself: " +
+		"its text is read once, page by page, as an uploaded PDF's is (up to 150 pages). A scan with no text layer, or an " +
+		"encrypted or damaged PDF, is kept but has no text to read."}
 
 var (
 	// errUnreadable is an API the connection can't read; its refusal's
@@ -189,8 +222,13 @@ func parseGoogleKey(secret string) (key googleKey, ok bool) {
 	return key, err == nil
 }
 
+var _ Identifier = (*googleKind)(nil)
+
+// Prepare checks a service account's key and the user it acts as. A
+// signed-in source reads as the user who signed in: it takes no key of
+// ours to check, and no user to act as.
 func (k *googleKind) Prepare(src Source) (json.RawMessage, error) {
-	if _, ok := parseGoogleKey(src.Secret); !ok {
+	if _, ok := parseGoogleKey(src.Secret); !ok && !src.SignIn {
 		return nil, invalid("paste the service account's JSON key")
 	}
 	var s GoogleSettings
@@ -200,8 +238,14 @@ func (k *googleKind) Prepare(src Source) (json.RawMessage, error) {
 		return nil, invalid("this connector takes only its key, the user it acts as and how many days of past events to keep")
 	}
 	s.Subject = strings.ToLower(strings.TrimSpace(s.Subject))
-	if address, err := mail.ParseAddress(s.Subject); err != nil || address.Address != s.Subject || strings.Count(s.Subject, "@") != 1 {
-		return nil, invalid("enter the email of the Workspace user Foundry acts as")
+	switch {
+	case src.SignIn && s.Subject != "":
+		return nil, invalid("a signed-in Google Workspace connector reads as the user who signed in, and acts as no other")
+	case src.SignIn:
+	default:
+		if address, err := mail.ParseAddress(s.Subject); err != nil || address.Address != s.Subject || strings.Count(s.Subject, "@") != 1 {
+			return nil, invalid("enter the email of the Workspace user Foundry acts as")
+		}
 	}
 	switch {
 	case s.EventDays == 0:
@@ -212,8 +256,10 @@ func (k *googleKind) Prepare(src Source) (json.RawMessage, error) {
 	return json.Marshal(s)
 }
 
-// Streams are the Docs, always.
-func (k *googleKind) Streams(Source) []Stream { return []Stream{googleDocsStream} }
+// Streams are the Docs, the transcripts and the PDFs, always.
+func (k *googleKind) Streams(Source) []Stream {
+	return []Stream{googleDocsStream, googleTranscriptsStream, googlePDFsStream}
+}
 
 // Discover exchanges the key for each API's token and lists one item of
 // each, concurrently. A scope the admin didn't delegate, an API the
@@ -253,7 +299,10 @@ func (k *googleKind) Discover(ctx context.Context, src Source) (Discovery, error
 		return Discovery{}, err
 	}
 	d := saasDiscovery(googleObjects, func(name string) bool { return readable[googleAPIOf[name].name] }, googleForeignKeys)
-	if len(d.Tables) == 0 {
+	switch {
+	case len(d.Tables) == 0 && c.signIn:
+		return Discovery{}, refused(nil, "this sign-in cannot read Drive, Calendar or the Directory; sign it in again, allowing them")
+	case len(d.Tables) == 0:
 		return Discovery{}, refused(nil, "the service account cannot read Drive, Calendar or the Directory as %s; "+
 			"check its domain-wide delegation and test again", c.settings.Subject)
 	}
@@ -268,6 +317,36 @@ func (k *googleKind) Discover(ctx context.Context, src Source) (Discovery, error
 		d.Tables[i].Windowed = WindowedTable("google", t.Name)
 	}
 	return d, nil
+}
+
+// Identity is the email of the user the credential reads as, from Drive's
+// about; its id is the user's Drive permission id, else the email.
+func (k *googleKind) Identity(ctx context.Context, src Source) (string, string, error) {
+	c, err := k.client(src)
+	if err != nil {
+		return "", "", err
+	}
+	const about = "/drive/v3/about?fields=user"
+	status, body, err := c.get(ctx, c.k.http, googleDrive, about)
+	if err == nil {
+		err = c.status(status, body, googleDrive, about)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	var reply struct {
+		User struct {
+			EmailAddress string `json:"emailAddress"`
+			PermissionID string `json:"permissionId"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return "", "", fmt.Errorf("decode google drive about: %w", err)
+	}
+	if reply.User.EmailAddress == "" {
+		return "", "", errors.New("google drive about names no user")
+	}
+	return reply.User.EmailAddress, cmp.Or(reply.User.PermissionID, reply.User.EmailAddress), nil
 }
 
 // Hint is the key's service account and the last four characters of its
@@ -323,12 +402,16 @@ func (k *googleKind) SyncPass(ctx context.Context, src Source, tables []Table, r
 }
 
 // googleClient is one read's requests as the settings' user, paced together
-// under one limit, with a token per API's scope.
+// under one limit, with a token per API's scope; or, signed in, as the user
+// who signed in, with the token the broker vended for every API.
 type googleClient struct {
 	k        *googleKind
 	settings GoogleSettings
 	tokens   map[string]*googleToken // by scope
-	pace     *rate.Limiter
+	// signIn is a signed-in source's client, and vended its token.
+	signIn bool
+	vended string
+	pace   *rate.Limiter
 	// exports is the kind's HTTP client with googleExportTimeout.
 	exports *http.Client
 }
@@ -343,22 +426,27 @@ type googleToken struct {
 
 // client reads the prepared settings and the key. A subject is required:
 // without one the assertion names no user, and the service account would
-// read as itself.
+// read as itself. A signed-in source has neither key nor subject: its
+// vended token reads as the user who signed in.
 func (k *googleKind) client(src Source) (*googleClient, error) {
-	key, ok := parseGoogleKey(src.Secret)
-	if !ok {
-		return nil, invalid("paste the service account's JSON key")
-	}
 	var s GoogleSettings
 	if err := json.Unmarshal(src.Settings, &s); err != nil {
 		return nil, invalid("Google Workspace settings are malformed")
 	}
-	if s.Subject == "" {
-		return nil, invalid("enter the email of the Workspace user Foundry acts as")
-	}
 	exports := *k.http
 	exports.Timeout = googleExportTimeout
 	c := &googleClient{k: k, settings: s, tokens: map[string]*googleToken{}, pace: rate.NewLimiter(rate.Every(googleInterval), 1), exports: &exports}
+	if src.SignIn {
+		c.signIn, c.vended = true, strings.TrimSpace(src.Secret)
+		return c, nil
+	}
+	key, ok := parseGoogleKey(src.Secret)
+	if !ok {
+		return nil, invalid("paste the service account's JSON key")
+	}
+	if s.Subject == "" {
+		return nil, invalid("enter the email of the Workspace user Foundry acts as")
+	}
 	for _, api := range googleAPIOf {
 		c.tokens[api.scope] = &googleToken{config: &jwt.Config{Email: key.ClientEmail, PrivateKey: []byte(key.PrivateKey),
 			PrivateKeyID: key.PrivateKeyID, Scopes: []string{api.scope}, TokenURL: k.tokenURL, Subject: s.Subject}}
@@ -372,6 +460,13 @@ func (k *googleKind) client(src Source) (*googleClient, error) {
 // retries. A scope the admin didn't delegate is unreadable; a user Google
 // doesn't know, or a key it doesn't, is refused.
 func (c *googleClient) token(ctx context.Context, api googleAPI, rejected string) (string, error) {
+	if c.signIn {
+		// No API takes an empty token: the broker's is rejected.
+		if c.vended == "" {
+			return "", rejectedCredential("Google", nil, "Google rejected the access this connector signed in with; sign it in again")
+		}
+		return c.vended, nil
+	}
 	t := c.tokens[api.scope]
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -469,7 +564,8 @@ func (c *googleClient) get(ctx context.Context, hc *http.Client, api googleAPI, 
 		limited := status == http.StatusTooManyRequests ||
 			status == http.StatusForbidden && slices.ContainsFunc(reasons, func(r string) bool { return slices.Contains(googleLimits, r) })
 		switch {
-		case status == http.StatusUnauthorized && rejected == "" && attempt < maxRetries:
+		// A vended token is the only one: the broker renews it, not this read.
+		case status == http.StatusUnauthorized && rejected == "" && attempt < maxRetries && !c.signIn:
 			rejected = token
 			continue
 		case (limited || status >= 500) && attempt < maxRetries:
@@ -484,10 +580,36 @@ func (c *googleClient) get(ctx context.Context, hc *http.Client, api googleAPI, 
 			if seconds, err := strconv.Atoi(header.Get("Retry-After")); err == nil && seconds > 0 {
 				when = "after " + time.Now().Add(time.Duration(seconds)*time.Second).UTC().Format("15:04 UTC")
 			}
-			return 0, nil, refused(nil, "this service account has used up its Google rate limit; try again %s", when)
+			return 0, nil, refused(nil, "%s has used up its Google rate limit; try again %s", c.credential(), when)
 		}
 		return status, body, nil
 	}
+}
+
+// who is the user the client reads as: the settings' subject, or the user
+// who signed in.
+func (c *googleClient) who() string {
+	if c.signIn {
+		return "the signed-in user"
+	}
+	return c.settings.Subject
+}
+
+// credential is what the client reads with, as its messages name it.
+func (c *googleClient) credential() string {
+	if c.signIn {
+		return "this sign-in"
+	}
+	return "this service account"
+}
+
+// project is the Google Cloud project whose APIs the client reads through:
+// the service account's, or the signed-in app's, which is Helix's.
+func (c *googleClient) project() string {
+	if c.signIn {
+		return "Helix Foundry's Google Cloud project"
+	}
+	return "the service account's Google Cloud project"
 }
 
 // status says what an answer other than a success means for api's target:
@@ -500,16 +622,28 @@ func (c *googleClient) status(status int, body []byte, api googleAPI, target str
 	path, _, _ := strings.Cut(target, "?")
 	reasons, message := googleError(body)
 	switch {
+	case status == http.StatusUnauthorized && c.signIn:
+		return rejectedCredential("Google", nil, "Google rejected the access this connector signed in with; sign it in again")
+	// Only a Workspace admin reads the Directory: a signed-in user who isn't
+	// one, or whose account is no Workspace's, finds its first request
+	// refused. A refusal past the first page is the listing stopping part
+	// way (pages), and any other answer says what it says; an API not
+	// enabled is said as such below.
+	case api == googleDirectory && c.signIn && (status == http.StatusForbidden || status == http.StatusNotFound) &&
+		!strings.Contains(target, "pageToken=") && !slices.ContainsFunc(reasons, func(r string) bool {
+		return slices.Contains(googleLimits, r) || r == "accessNotConfigured" || r == "SERVICE_DISABLED"
+	}):
+		return refused(errUnreadable, "the signed-in user is not a Workspace admin, so the Directory's users can't be read")
 	// The token endpoint took the key, and get tried a new token, so the
 	// key is not the fault.
 	case status == http.StatusUnauthorized:
 		return refused(nil, "Google refused the %s API's access token for %s; try again", api.name, c.settings.Subject)
 	case status == http.StatusForbidden && (slices.Contains(reasons, "accessNotConfigured") || slices.Contains(reasons, "SERVICE_DISABLED")):
-		return refused(errUnreadable, "enable the %s API in the service account's Google Cloud project", api.name)
-	case status == http.StatusForbidden && api == googleDirectory && strings.Contains(message, "Not Authorized to access this resource/api"):
+		return refused(errUnreadable, "enable the %s API in %s", api.name, c.project())
+	case status == http.StatusForbidden && api == googleDirectory && !c.signIn && strings.Contains(message, "Not Authorized to access this resource/api"):
 		return refused(errUnreadable, "%s is not an admin, so the Directory's users can't be read", c.settings.Subject)
 	case status == http.StatusForbidden || status == http.StatusNotFound:
-		return refused(errNoAccess, "this service account cannot read %s as %s; check its access and test again", path, c.settings.Subject)
+		return refused(errNoAccess, "%s cannot read %s as %s; check its access and test again", c.credential(), path, c.who())
 	// Calendar's answer to a sync token it no longer takes.
 	case status == http.StatusGone:
 		return refused(errTokenGone, "Google no longer holds the changes of %s; try again", path)
@@ -561,7 +695,7 @@ func (c *googleClient) pages(ctx context.Context, api googleAPI, path string, qu
 		}
 		if err := c.status(status, body, api, target); err != nil {
 			if page > 0 && errors.Is(err, errNoAccess) {
-				return "", refused(nil, "Google stopped listing %s as %s part way through; try again", path, c.settings.Subject)
+				return "", refused(nil, "Google stopped listing %s as %s part way through; try again", path, c.who())
 			}
 			return "", err
 		}
@@ -581,7 +715,7 @@ func (c *googleClient) pages(ctx context.Context, api googleAPI, path string, qu
 		case err != nil || fields == nil:
 			return "", fmt.Errorf("google %s: the answer is not a complete page of %s", path, field)
 		case incomplete:
-			return "", refused(nil, "Drive searched only part of what %s can read; try again later", c.settings.Subject)
+			return "", refused(nil, "Drive searched only part of what %s can read; try again later", c.who())
 		case next != "" && next == query.Get("pageToken"):
 			return "", fmt.Errorf("google %s: a page gives back the token it was asked with", path)
 		}
@@ -643,19 +777,41 @@ func (c *googleClient) users(ctx context.Context, w RowWriter) error {
 	return err
 }
 
-// googleDoc is a listed Google Doc: what its document is made of besides
-// its export, the time that orders it, and its version. A withheld Doc is
-// one its owner keeps viewers from downloading, and so exporting: it can't
+// googleDoc is a listed file that is a document of stream: a Google Doc
+// (googleDocsStream), a transcript (googleTranscriptsStream) or a PDF
+// (googlePDFsStream). It is what the document is made of besides the file's
+// bytes, the time that orders it, and its version. A withheld file is one
+// its owner keeps viewers from downloading, and so exporting, a transcript
+// over googleTranscriptMaxBytes, a PDF listed with no size or over
+// googlePDFMaxBytes, or, in a change read, a file the Transcripts or PDFs
+// stream holds that is no longer of its kind (googleNotOfStream): it can't
 // be a document, and has no time.
 type googleDoc struct {
+	stream                         string
 	id, name, owner, link, version string
 	modified                       time.Time
 	withheld                       bool
 }
 
-// googleFile is a listed file's row and, for a Doc, its document's parts;
-// nil for any other file. A Doc the user may download must be listed with
-// its modifiedTime, which orders its document.
+// googleNotOfStream is the version a change read gives a file the
+// Transcripts or PDFs stream holds that is no transcript or PDF now,
+// withheld so that it loses its document: no document's version
+// (googleFile's, from 1|).
+const googleNotOfStream = "0|not-of-stream"
+
+// googleTranscript reports a listed file that is a WebVTT transcript:
+// Drive's type for one, or a name ending .vtt on a file that is no Google
+// file (Drive types a file it doesn't know by its bytes).
+func googleTranscript(f map[string]any) bool {
+	mimeType, _ := f["mimeType"].(string)
+	name, _ := f["name"].(string)
+	return mimeType == googleTranscriptType ||
+		strings.EqualFold(path.Ext(name), ".vtt") && !strings.HasPrefix(mimeType, "application/vnd.google-apps.")
+}
+
+// googleFile is a listed file's row and, for a Doc, a transcript or a PDF,
+// its document's parts; nil for any other file. One the user may download
+// must be listed with its modifiedTime, which orders its document.
 func googleFile(id string, f map[string]any) (map[string]any, *googleDoc, error) {
 	owner, _ := firstOf(f["owners"]).(map[string]any)
 	modifier, _ := f["lastModifyingUser"].(map[string]any)
@@ -669,27 +825,41 @@ func googleFile(id string, f map[string]any) (map[string]any, *googleDoc, error)
 		"created_at": googleTime(f["createdTime"]), "modified_at": googleTime(f["modifiedTime"]), "size": size,
 		"web_view_link": f["webViewLink"], "shared": f["shared"] == true, "starred": f["starred"] == true,
 	}
-	if f["mimeType"] != googleDocType {
+	doc := &googleDoc{id: id}
+	switch {
+	case f["mimeType"] == googleDocType:
+		doc.stream = googleDocsStream.Name
+	case f["mimeType"] == googlePDFType:
+		doc.stream = googlePDFsStream.Name
+	case googleTranscript(f):
+		doc.stream = googleTranscriptsStream.Name
+	default:
 		return row, nil, nil
 	}
 	raw, _ := f["modifiedTime"].(string)
-	doc := &googleDoc{id: id}
 	doc.name, _ = f["name"].(string)
 	doc.owner, _ = row["owner_email"].(string)
 	doc.link, _ = f["webViewLink"].(string)
-	// The version is a render revision, the Doc's modified time and Drive's
+	// The version is a render revision, the file's modified time and Drive's
 	// version of it, then a digest of what the document shows beside the
-	// export, which may change without either: an owner's email renamed.
+	// file's bytes, which may change without either: an owner's email
+	// renamed. A PDF shows none of them in its bytes, so a rename changes
+	// its document in place, and keeps its read.
 	version, _ := f["version"].(string)
 	shown := sha256.Sum256([]byte(doc.name + "\x00" + doc.owner + "\x00" + doc.link))
 	doc.version = "1|" + raw + "|" + version + "|" + hex.EncodeToString(shown[:8])
-	if capabilities, _ := f["capabilities"].(map[string]any); capabilities["canDownload"] == false {
+	listed, _ := f["size"].(string)
+	sizeBytes, _ := strconv.ParseInt(listed, 10, 64)
+	if capabilities, _ := f["capabilities"].(map[string]any); capabilities["canDownload"] == false ||
+		doc.stream == googleTranscriptsStream.Name && sizeBytes > googleTranscriptMaxBytes ||
+		doc.stream == googlePDFsStream.Name && (sizeBytes < 1 || sizeBytes > googlePDFMaxBytes) {
 		doc.withheld = true
 		return row, doc, nil
 	}
 	modified, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return row, nil, fmt.Errorf("google /drive/v3/files: Doc %s is listed without its modifiedTime", id)
+		what := map[string]string{googleDocsStream.Name: "Doc", googleTranscriptsStream.Name: "transcript", googlePDFsStream.Name: "PDF"}[doc.stream]
+		return row, nil, fmt.Errorf("google /drive/v3/files: %s %s is listed without its modifiedTime", what, id)
 	}
 	doc.modified = modified
 	return row, doc, nil
@@ -702,8 +872,9 @@ func googleFile(id string, f map[string]any) (map[string]any, *googleDoc, error)
 // user in many shared drives, on every attempt, so each is listed alone. A
 // shared drive whose first page is refused, one the user left since the
 // drives were listed, is skipped. Once the listing is whole, it offers each
-// Doc's document, newest first (googleExporter). A withheld Doc is not
-// offered, so the read, always in full, removes what the stream holds of it.
+// Doc's, transcript's and PDF's document, newest first (googleExporter). A
+// withheld one is not offered, so the read, always in full, removes what
+// its stream holds of it.
 func (c *googleClient) files(ctx context.Context, w RowWriter, docs DocumentWriter) error {
 	var listed []googleDoc
 	seen := map[string]bool{}
@@ -761,10 +932,12 @@ func (c *googleClient) drives(ctx context.Context) ([]string, error) {
 	return drives, err
 }
 
-// googleExporter offers a read's Docs to its documents and exports the ones
-// they want (export): an unchanged Doc costs nothing. One Drive refuses to
-// export now is dropped. One Drive fails to export is skipped and counted,
-// keeping what the stream holds of it until a later sync exports it, unless
+// googleExporter offers a read's Docs, transcripts and PDFs to their
+// documents, exports the Docs they want (export) and downloads the
+// transcripts and PDFs (download): an unchanged one costs nothing. One
+// Drive refuses to export or download now is dropped, as is a .vtt file
+// that holds no WebVTT. One Drive fails to give is skipped and counted,
+// keeping what the stream holds of it until a later sync gets it, unless
 // googleExportFailures fail in a row.
 type googleExporter struct {
 	c      *googleClient
@@ -772,12 +945,23 @@ type googleExporter struct {
 	failed int // in a row
 }
 
+// errNotTranscript is a .vtt file whose bytes are no WebVTT.
+var errNotTranscript = errors.New("google: the file holds no WebVTT")
+
 // offer offers doc, which is not withheld.
 func (e *googleExporter) offer(ctx context.Context, doc googleDoc) error {
-	if !e.docs.Want(googleDocsStream.Name, doc.id, doc.version) {
+	if !e.docs.Want(doc.stream, doc.id, doc.version) {
 		return nil
 	}
-	export, err := e.c.export(ctx, doc.id, "text/markdown")
+	read := e.docText
+	switch doc.stream {
+	case googleTranscriptsStream.Name:
+		read = e.transcriptText
+	case googlePDFsStream.Name:
+		// The file as Drive holds it: the syncer drops one over its cap.
+		read = func(ctx context.Context, doc googleDoc) ([]byte, error) { return e.c.download(ctx, doc.id) }
+	}
+	text, err := read(ctx, doc)
 	if errors.Is(err, errUnreachable) {
 		if e.failed++; e.failed == googleExportFailures {
 			return err
@@ -787,14 +971,24 @@ func (e *googleExporter) offer(ctx context.Context, doc googleDoc) error {
 	}
 	e.failed = 0
 	switch {
-	case errors.Is(err, errNoAccess):
-		return e.docs.Drop(googleDocsStream.Name, doc.id)
+	case errors.Is(err, errNoAccess), errors.Is(err, errNotTranscript):
+		return e.docs.Drop(doc.stream, doc.id)
 	case err != nil:
 		return err
 	}
-	name := strings.Join(strings.Fields(doc.name), " ")
+	return e.docs.Put(ctx, doc.stream, Document{ExternalID: doc.id, Version: doc.version, At: doc.modified,
+		Title: strings.Join(strings.Fields(doc.name), " "), URL: doc.link, Text: text})
+}
+
+// docText is a Doc's document: its title, owner, last modified time and
+// file id, then its export as Markdown.
+func (e *googleExporter) docText(ctx context.Context, doc googleDoc) ([]byte, error) {
+	export, err := e.c.export(ctx, doc.id, "text/markdown")
+	if err != nil {
+		return nil, err
+	}
 	var text strings.Builder
-	fmt.Fprintf(&text, "# %s\n\n", cmp.Or(name, "Untitled document"))
+	fmt.Fprintf(&text, "# %s\n\n", cmp.Or(strings.Join(strings.Fields(doc.name), " "), "Untitled document"))
 	if doc.owner != "" {
 		fmt.Fprintf(&text, "Owner: %s\n", doc.owner)
 	}
@@ -802,8 +996,45 @@ func (e *googleExporter) offer(ctx context.Context, doc googleDoc) error {
 	if export = strings.TrimSpace(export); export != "" {
 		text.WriteString("\n" + export + "\n")
 	}
-	return e.docs.Put(ctx, googleDocsStream.Name, Document{ExternalID: doc.id, Version: doc.version, At: doc.modified,
-		Title: name, URL: doc.link, Text: []byte(text.String())})
+	return []byte(text.String()), nil
+}
+
+// transcriptText is a transcript's document: the file as Drive holds it,
+// with a note of its name, owner, last modified time and file id after its
+// header (transcript.WithNote), which its read shows above its turns;
+// errNotTranscript for a file that holds no WebVTT.
+func (e *googleExporter) transcriptText(ctx context.Context, doc googleDoc) ([]byte, error) {
+	body, err := e.c.download(ctx, doc.id)
+	if err != nil {
+		return nil, err
+	}
+	note := []string{cmp.Or(strings.Join(strings.Fields(doc.name), " "), "Untitled transcript")}
+	if doc.owner != "" {
+		note = append(note, "Owner: "+doc.owner)
+	}
+	note = append(note, "Last modified: "+doc.modified.UTC().Format("2006-01-02 15:04 UTC"), "File id: "+doc.id)
+	text, ok := transcript.WithNote(body, note...)
+	if !ok {
+		return nil, errNotTranscript
+	}
+	return text, nil
+}
+
+// download is file id's bytes, under googleExportTimeout. err wraps
+// errNoAccess when Drive won't give them to the user (its owner keeps
+// viewers from downloading it, or it is gone or unshared since the
+// listing), and errUnreachable when Drive gave no answer, or a server error
+// after the retries; any other fails the read.
+func (c *googleClient) download(ctx context.Context, id string) ([]byte, error) {
+	target := "/drive/v3/files/" + url.PathEscape(id) + "?" + url.Values{"alt": {"media"}, "supportsAllDrives": {"true"}}.Encode()
+	status, body, err := c.get(ctx, c.exports, googleDrive, target)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.status(status, body, googleDrive, target); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 // export is Doc id's text as Drive exports it as mediaType, under

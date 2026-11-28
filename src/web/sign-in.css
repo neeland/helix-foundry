@@ -69,6 +69,33 @@
 .hf-gate-alert strong {
   font-weight: 600;
 }
+/* An app's built-in browser: open the page in the phone's own. */
+.hf-gate-notice {
+  display: grid;
+  gap: 4px;
+  margin-top: var(--hf-space-3);
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--hf-info) 25%, transparent);
+  border-radius: var(--hf-radius);
+  background: var(--hf-info-soft);
+  color: var(--hf-info-text);
+  font-size: var(--hf-text-base);
+  line-height: 1.5;
+}
+.hf-gate-notice strong {
+  font-weight: 600;
+}
+.hf-gate-notice code {
+  font-family: var(--hf-font-mono);
+  font-size: var(--hf-text-sm);
+  overflow-wrap: anywhere;
+}
+.hf-gate-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
 .hf-gate-fine {
   margin: var(--hf-space-3) 0 0;
   color: var(--hf-muted);
@@ -80,6 +107,43 @@
   text-decoration: underline;
   text-decoration-color: var(--hf-border-strong);
   text-underline-offset: 3px;
+}
+/* A button in a gate's fine print, as its links read. */
+.hf-gate-link {
+  padding: 0;
+  color: var(--hf-text-2);
+  border: 0;
+  background: none;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--hf-border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+/* Fields in a gate's form: the form's gap spaces them. */
+.hf-gate-body .hf-field {
+  margin-top: 0;
+}
+.hf-gate-body .hf-form-error {
+  margin: 0;
+}
+/* "or" between the providers and the email form, on a rule. */
+.hf-gate-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: var(--hf-space-3) 0 0;
+  color: var(--hf-muted);
+  font-size: var(--hf-text-sm);
+}
+.hf-gate-or::before,
+.hf-gate-or::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--hf-border);
+}
+.hf-gate-or + .hf-gate-body {
+  margin-top: var(--hf-space-2);
 }
 .hf-provider-logo {
   flex: none;
@@ -168,4 +232,75 @@
 }
 .hf-ws-option > svg {
   color: var(--hf-faint);
+}
+
+/* What Foundry is, beside every hosted sign-in: under the card on a
+   phone, beside it on a wide screen, both centred as one group. */
+.hf-gate.has-aside {
+  align-content: center;
+  gap: var(--hf-space-5);
+}
+.hf-gate-pitch {
+  width: 100%;
+  max-width: 400px;
+  padding-top: var(--hf-space-4);
+  border-top: 1px solid var(--hf-border);
+}
+@media (min-width: 900px) {
+  .hf-gate.has-aside {
+    grid-template-columns: minmax(0, 400px) minmax(0, 340px);
+    justify-content: center;
+    column-gap: var(--hf-space-8);
+  }
+  .hf-gate-pitch {
+    padding: 0 0 0 var(--hf-space-5);
+    border-top: 0;
+    border-left: 1px solid var(--hf-border);
+  }
+}
+.hf-gate-pitch-title {
+  margin: 0;
+  font-family: var(--hf-font-display);
+  font-size: var(--hf-text-xl);
+  font-weight: 400;
+  letter-spacing: -0.3px;
+  line-height: 1.3;
+  color: var(--hf-text);
+}
+.hf-gate-pitch-list {
+  display: grid;
+  gap: 10px;
+  margin: var(--hf-space-2) 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-md);
+  line-height: 1.5;
+}
+.hf-gate-pitch-list li {
+  display: flex;
+  gap: 10px;
+}
+.hf-gate-pitch-list svg {
+  flex: none;
+  margin-top: 4px;
+  color: var(--hf-muted);
+}
+.hf-gate-pitch-list code {
+  font-family: var(--hf-font-mono);
+  font-size: 0.92em;
+}
+.hf-gate-pitch-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: var(--hf-space-3);
+  color: var(--hf-text-2);
+  font-size: var(--hf-text-base);
+  text-decoration: underline;
+  text-decoration-color: var(--hf-border-strong);
+  text-underline-offset: 3px;
+}
+.hf-gate-pitch-link:hover {
+  color: var(--hf-text);
 }

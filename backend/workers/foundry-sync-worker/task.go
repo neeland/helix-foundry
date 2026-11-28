@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/dig"
 
+	"github.com/helixdb/helix-foundry/backend/ai"
 	"github.com/helixdb/helix-foundry/backend/config"
 	"github.com/helixdb/helix-foundry/backend/connector"
 	"github.com/helixdb/helix-foundry/backend/document"
@@ -27,6 +28,7 @@ import (
 	"github.com/helixdb/helix-foundry/backend/ports"
 	"github.com/helixdb/helix-foundry/backend/server/endpoint"
 	"github.com/helixdb/helix-foundry/backend/server/tasks"
+	"github.com/helixdb/helix-foundry/backend/slack"
 	"github.com/helixdb/helix-foundry/backend/snapshot"
 	"github.com/helixdb/helix-foundry/backend/store"
 	"github.com/helixdb/helix-foundry/backend/store/model"
@@ -46,6 +48,12 @@ type Deps struct {
 	// sync; nil where none is sold.
 	Plans ports.PlanReader `optional:"true"`
 	AWS   aws.Config       `optional:"true"`
+	// Accounts gives signed-in connectors their tokens; nil where none sign in.
+	Accounts ports.ProviderAccounts `optional:"true"`
+	// SlackRelay calls Slack for a standalone install's installs of Helix's
+	// Slack app, through Helix's relay; nil hosted, where each install's
+	// own token does.
+	SlackRelay syncer.SlackCallers `optional:"true"`
 }
 
 type syncQueue interface {
@@ -62,6 +70,9 @@ type syncQueue interface {
 	DeleteConnectorChangeBatch(ctx context.Context, id string) error
 	ListDueFoundryRefreshes(ctx context.Context, afterDue time.Time, afterID string, limit int) ([]*model.FoundryOntology, error)
 	QueueFoundryRefresh(ctx context.Context, workspaceID, ontologyID string, job *model.FoundryGraphJob) (bool, error)
+	ListFoundryRereads(ctx context.Context, classes []string, afterID string, limit int) ([]*model.FoundryOntology, error)
+	QueueFoundryReread(ctx context.Context, workspaceID, ontologyID string, classes []string, job *model.FoundryGraphJob,
+		budget model.FoundryGraphBudget, now time.Time) (bool, error)
 	ListStrandedConnectorCursors(ctx context.Context, kinds []string, limit int) ([]*model.Connector, error)
 	ListFoundryDocumentPurges(ctx context.Context, before time.Time, limit int) ([]*model.FoundryDocumentPurge, error)
 	DeleteFoundryDocumentPurge(ctx context.Context, documentID string) error
@@ -149,6 +160,11 @@ type Task struct {
 	// sourcesPurged is the last deleted event source the purge is done
 	// with, every one deleted before it done too (purgeEvents).
 	sourcesPurged model.FoundryEventSourcePurge
+	// accounts is the store's side of signed-in connectors' accounts, and
+	// broker the host's (Deps.Accounts): nil where none sign in, and
+	// keepAccounts does nothing.
+	accounts accountQueue
+	broker   ports.ProviderAccounts
 }
 
 func New(d Deps) (*Task, error) {
@@ -164,10 +180,27 @@ func New(d Deps) (*Task, error) {
 	snapshots := snapshot.NewS3(client, d.Cfg.Foundry.Sync.DataBucket)
 	documents := document.New(client, d.Cfg.Foundry.Sync.DataBucket)
 	ev := d.Cfg.Foundry.Events
-	catalog := connector.NewCatalog(connector.DefaultEndpoints(), connector.Guard{AllowPrivate: d.Cfg.Foundry.Connectors.AllowPrivateHosts},
+	endpoints := connector.DefaultEndpoints()
+	endpoints.GitHubAppInstall = d.Cfg.Foundry.Connectors.GitHubAppInstallURL
+	catalog := connector.NewCatalog(endpoints, connector.Guard{AllowPrivate: d.Cfg.Foundry.Connectors.AllowPrivateHosts},
 		connector.NewS3Options(d.Cfg, d.AWS), connector.EventsOptions{Batches: d.DB, Objects: snapshots,
 			Budget:    events.ReadBudget{Batches: ev.MaxBatchesPerSync, Pieces: ev.MaxPiecesPerSync, Bytes: ev.MaxBytesPerSync},
 			Extracted: ev.MaxExtracted})
+	// Slack connectors read through Helix's Slack app fold its feed into
+	// their day mirror, beside the snapshots; hosted holds the installs'
+	// bot tokens they read with, and a standalone install reaches Slack
+	// through Helix's relay (Deps.SlackRelay).
+	sl := d.Cfg.Foundry.Slack
+	var slackApps syncer.SlackApps
+	if sl.Enabled && sl.Feed.Enabled {
+		catalog = catalog.WithSlackFeed(connector.SlackFeedOptions{Feed: d.DB, Objects: snapshots,
+			Budget:     model.SlackFeedBudget{Rows: sl.Feed.ReadBudget.Rows, Bytes: sl.Feed.ReadBudget.Bytes},
+			HelixAppID: sl.AppID, DirectoryEvery: sl.Feed.DirectoryEvery, RedocumentEvery: sl.Feed.RedocumentEvery, RepliesDays: sl.Backfill.RepliesDays})
+		if !d.Cfg.Host.Local || d.SlackRelay != nil {
+			slackApps = syncer.HostedSlackApps{DB: d.DB, Keys: keys, AppID: sl.AppID, Required: slack.FeedScopes(sl.Feed.Enabled, sl.Follow.Enabled),
+				OrphanRetention: sl.Feed.OrphanRetention, Caller: d.SlackRelay}
+		}
+	}
 	planCatalog, err := foundryplan.NewCatalog(d.Cfg.Billing.Plans, connector.KindNames())
 	if err != nil {
 		return nil, err
@@ -183,18 +216,21 @@ func New(d Deps) (*Task, error) {
 		MaxBytes:         d.Cfg.Foundry.Sync.MaxTableBytes,
 		Documents:        documents,
 		MaxDocumentBytes: d.Cfg.Foundry.Documents.MaxBytes,
+		MaxPDFBytes:      d.Cfg.Foundry.Documents.MaxPDFBytes,
 		MaxPerStream:     d.Cfg.Foundry.Documents.MaxPerStream,
 		PurgeGrace:       d.Cfg.Foundry.Sync.ReplacedSnapshotGrace,
 		MonthBudget:      d.Cfg.Foundry.Graph.MonthBudget,
 		Allowances:       d.Cfg.Foundry.SetAllowances(),
 		Plans:            d.Plans,
+		Accounts:         d.Accounts,
+		SlackApps:        slackApps,
 	}
 	return &Task{
 		deps: d, cfg: d.Cfg.Foundry.Sync, queue: d.DB, runner: s,
 		workerID: id.NewWorkerID(), now: time.Now, tempDir: os.TempDir(),
 		snapshots: snapshots, documents: documents, jitter: rand.Float64, lag: syncLag, releaser: s, releaseKinds: s.ReleaserKinds(),
 		spacing:     model.EventSyncSpacing{After: ev.SyncAfter, PerMillionRows: ev.SyncAfterPerMillionRows},
-		persistWait: time.Second,
+		persistWait: time.Second, accounts: d.DB, broker: d.Accounts,
 	}, nil
 }
 
@@ -203,13 +239,14 @@ func (t *Task) Name() string { return Name }
 func (t *Task) Start(ctx context.Context) error {
 	t.sweepTemp(ctx)
 	return t.worker.Run(ctx, Name, t.cfg.HTTP.Listen, t.deps.Health, t.deps.Logger, func(ctx context.Context) error {
-		// A sync can run for hours; the schedule, the refreshes, the sweep and the purge tick beside it.
+		// A sync can run for hours; the schedule and the accounts it keeps,
+		// the refreshes, the sweep and the purge tick beside it.
 		var side sync.WaitGroup
 		for _, tick := range []struct {
 			every time.Duration
 			fn    func(context.Context)
-		}{{t.cfg.SchedulePoll, t.schedule}, {t.cfg.RefreshPoll, t.refresh}, {sweepEvery, t.sweep}, {sweepEvery, t.purgeEvents},
-			{releaseEvery, t.release}} {
+		}{{t.cfg.SchedulePoll, t.schedule}, {t.cfg.SchedulePoll, t.keepAccounts}, {t.cfg.RefreshPoll, t.refresh}, {t.cfg.RefreshPoll, t.reread}, {sweepEvery, t.sweep},
+			{sweepEvery, t.purgeEvents}, {releaseEvery, t.release}} {
 			side.Add(1)
 			go func() {
 				defer side.Done()
@@ -312,6 +349,7 @@ func (t *Task) process(ctx context.Context, sync *model.ConnectorSync) {
 		}
 		if c != nil {
 			result.SyncEverySeconds = c.SyncEverySeconds
+			result.AccountGeneration = syncer.AccountGeneration(c)
 			if c.ChangeCursor == nil && slices.Contains(t.releaseKinds, c.Kind) {
 				releaseCtx, cancel := context.WithTimeout(ctx, releaseTimeout)
 				if releaseErr := t.releaser.Release(releaseCtx, c); releaseErr != nil {
@@ -421,9 +459,10 @@ func (t *Task) renewLease(ctx context.Context, cancel context.CancelFunc, syncID
 // backoff that doubles from a minute, or failed for good, and with a terminal
 // one the connector's next scheduled sync.
 //
-// An event source (a Pushed kind, every sync of which is origin events) has
-// no interval: it syncs when pieces arrive, a send scheduling a sync when
-// none is. After a sync, it syncs again by what waits beyond its cursor:
+// A pushed connector (an event source, every sync of which is origin
+// events, or a Slack connection through Helix's Slack app, whose syncs are
+// the scheduler's or a settings change's) has no interval: it syncs when
+// its data arrives, an arrival scheduling a sync when none is. After a sync, it syncs again by what waits beyond its cursor:
 // with nothing, it keeps what a send scheduled; with less than one read
 // takes, it syncs after the spacing; with more, at once. The spacing grows
 // with its table's rows, since each merge rewrites the table. Giving up on
@@ -437,7 +476,8 @@ func (t *Task) outcome(ctx context.Context, sync *model.ConnectorSync, result sy
 		outcome := model.ConnectorSyncOutcome{Status: model.ConnectorSyncSucceeded, RowsSynced: &rows, Mode: result.Mode}
 		switch pushed := result.Pushed; {
 		case pushed == nil:
-			outcome.Schedule = &model.ConnectorScheduleOutcome{NextSyncAt: t.next(result), Every: result.SyncEverySeconds}
+			outcome.Schedule = &model.ConnectorScheduleOutcome{NextSyncAt: t.next(result), Every: result.SyncEverySeconds,
+				Generation: result.AccountGeneration}
 		case pushed.Backlog == connector.BacklogNone:
 			outcome.Schedule = &model.ConnectorScheduleOutcome{Pushed: model.PushedKeep{}}
 		case pushed.Backlog == connector.BacklogMore:
@@ -463,16 +503,20 @@ func (t *Task) outcome(ctx context.Context, sync *model.ConnectorSync, result sy
 	case failure.PlanRequired:
 		// Buying the plan again is the fix, and nothing tells the schedule; it checks back daily.
 		day := t.now().Add(24 * time.Hour)
-		schedule = &model.ConnectorScheduleOutcome{NextSyncAt: &day, Paused: message, Every: result.SyncEverySeconds}
+		schedule = &model.ConnectorScheduleOutcome{NextSyncAt: &day, Paused: message, Every: result.SyncEverySeconds,
+			Generation: result.AccountGeneration}
 	case failure.Permanent:
 		// The same refusal comes back every time until the owner changes something.
-		schedule = &model.ConnectorScheduleOutcome{Paused: message, Every: result.SyncEverySeconds}
-	case sync.Origin == model.ConnectorSyncEvents:
+		schedule = &model.ConnectorScheduleOutcome{Paused: message, Every: result.SyncEverySeconds, Generation: result.AccountGeneration}
+	case sync.Origin == model.ConnectorSyncEvents || result.PushedConnector:
+		// Arrivals schedule a sync only when none is due: the plan's
+		// interval would hold back what they buffer until then.
 		message = fmt.Sprintf("%s (gave up after %d attempts)", failure.Message, sync.Attempts)
 		schedule = &model.ConnectorScheduleOutcome{Pushed: model.PushedNotBefore{At: t.now().Add(t.spacing.For(max(result.StoredRows, rows)))}}
 	default:
 		message = fmt.Sprintf("%s (gave up after %d attempts)", failure.Message, sync.Attempts)
-		schedule = &model.ConnectorScheduleOutcome{NextSyncAt: t.next(result), Every: result.SyncEverySeconds}
+		schedule = &model.ConnectorScheduleOutcome{NextSyncAt: t.next(result), Every: result.SyncEverySeconds,
+			Generation: result.AccountGeneration}
 	}
 	return model.ConnectorSyncOutcome{Status: model.ConnectorSyncFailed, Error: message, RowsSynced: &rows, Mode: result.Mode, Schedule: schedule}
 }
@@ -545,6 +589,45 @@ func (t *Task) refresh(ctx context.Context) {
 		}
 		last := due[len(due)-1]
 		afterDue, afterID = *last.RefreshDueAt, last.ID
+	}
+}
+
+// reread queues a re-read of each current load's documents the model left
+// unread for a reason that passes on its own (ai.RereadFailures: the
+// provider's quota or account, or a busy provider) once it is due:
+// 15 minutes after the job that left them, then twice as long after each
+// re-read that left some still unread, up to 6 hours, for about a week
+// (model.FoundryLoadUnread.RereadAt). An ontology with a live job waits for
+// its end; a month whose budget for work no one started is spent waits for
+// the next. Choosing this over a "read again" action a person takes: the
+// failure is the provider's, which no owner fixes on Helix's key, a
+// re-read the model refuses again costs nothing, and a person may never
+// notice (the loads of 2026-11-14 sat unread for days).
+func (t *Task) reread(ctx context.Context) {
+	classes := ai.RereadFailures()
+	afterID := ""
+	for ctx.Err() == nil {
+		owed, err := t.queue.ListFoundryRereads(ctx, classes, afterID, t.cfg.ScheduleBatch)
+		if err != nil {
+			log.From(ctx).Error("list foundry re-reads failed", "err", err)
+			return
+		}
+		for _, o := range owed {
+			queued, err := t.queue.QueueFoundryReread(ctx, o.WorkspaceID, o.ID, classes, &model.FoundryGraphJob{ID: id.New()},
+				t.deps.Cfg.Foundry.Graph.MonthBudget(t.now()), t.now())
+			if err != nil {
+				log.From(ctx).Warn("queue foundry re-read failed", "ontology", o.ID, "err", err)
+				continue
+			}
+			if queued {
+				rereadsQueued.Inc()
+				log.From(ctx).Info("queued a re-read of documents the model left unread", "ontology", o.ID, "load", *o.CurrentLoadID)
+			}
+		}
+		if len(owed) < t.cfg.ScheduleBatch {
+			return
+		}
+		afterID = owed[len(owed)-1].ID
 	}
 }
 

@@ -1,7 +1,20 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { dataTree, expect, explorer, mock, signIn, test } from "./support/mock";
+import {
+  CONTRACT,
+  dataTree,
+  expect,
+  file,
+  loadVersion3,
+  makeContractsCurrent,
+  mock,
+  openAdvanced,
+  postToWfe,
+  signIn,
+  signInToNewWorkspace,
+  test,
+  uploadInData,
+} from "./support/mock";
 
 // Every main page in both themes: a screenshot of each for review, saved in
 // test-results/themes/<page>.<theme>.png, and a check that its text keeps
@@ -85,7 +98,7 @@ test("every main page in both themes", async ({ page }, info) => {
   test.setTimeout(240_000);
   // Animations off: what is checked is where they end.
   await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "light" });
-  await mock.configure({ loadStepMs: 100, askStepMs: 100 });
+  await mock.configure({ loadStepMs: 100, askStepMs: 100, agentStepMs: 100 });
   const failures: string[] = [];
   const shoot = async (name: string) => {
     for (const theme of THEMES) {
@@ -112,46 +125,13 @@ test("every main page in both themes", async ({ page }, info) => {
   };
 
   await visit("sign-in", "/login");
-  await visit("sign-in-error", "/login?error=callback");
+  await visit("sign-in-error", "/login?error=missing_flow_cookie");
   await signIn(page);
 
   // A current agent draft, a document and a load, so every page has data.
-  await page.goto(`${O}/versions/ver_seed_3`);
-  await page.getByRole("button", { name: "Make current" }).click();
-  await page
-    .getByRole("dialog", { name: "Make version 3 current?" })
-    .getByRole("button", { name: "Make current" })
-    .click();
-  await expect(page.getByText("Version 3 is now current.")).toBeVisible();
-  await page.goto("/data");
-  await explorer(page)
-    .getByLabel("Choose documents")
-    .setInputFiles({
-      name: "contract.md",
-      mimeType: "text/markdown",
-      buffer: readFileSync(
-        new URL("../../mock/fixtures/contract.md", import.meta.url),
-      ),
-    });
-  await expect(
-    page.getByRole("list", { name: "Uploads" }).getByRole("listitem").first(),
-  ).toContainText("Uploaded");
-  await page.goto(`${O}#loads`);
-  await page
-    .getByRole("main")
-    .getByRole("button", { name: "Load data" })
-    .first()
-    .click();
-  await page
-    .getByRole("dialog", { name: "Load version 3 into contracts?" })
-    .getByRole("button", { name: "Load" })
-    .click();
-  // On the load's page: the overview's "isn’t loaded yet" would pass for
-  // "Loaded", and leaving it would drop the load before it is created.
-  await expect(page).toHaveURL(/\/loads\/load_/);
-  await expect(
-    page.getByRole("status").filter({ hasText: "Loaded" }).first(),
-  ).toBeVisible({ timeout: 20_000 });
+  await makeContractsCurrent(page);
+  await uploadInData(page, [file("contract.md", CONTRACT)]);
+  await loadVersion3(page);
   const load = new URL(page.url()).pathname;
 
   await visit("data", "/data");
@@ -174,6 +154,17 @@ test("every main page in both themes", async ({ page }, info) => {
 
   await visit("ontologies", "/ontology");
   await visit("ontology-new", "/ontology/new");
+  // Its company researched: the company, its pages, and its first question
+  // with its guess and chips.
+  await page.getByLabel("Company website").fill("globex.com");
+  await page.getByRole("button", { name: "Research" }).click();
+  await expect(page.locator(".on-focus-count")).toBeVisible();
+  await settle(page);
+  await shoot("ontology-new-company");
+  await page.goto("/ontology/new?step=review");
+  await openAdvanced(page);
+  await settle(page);
+  await shoot("ontology-new-review");
   await visit("ontology-schema", O);
   await visit("versions", `${O}#versions`);
   await visit("version-agent", `${O}/versions/ver_seed_2`);
@@ -184,7 +175,7 @@ test("every main page in both themes", async ({ page }, info) => {
   await visit("loads", `${O}#loads`);
   await visit("load", load);
 
-  await visit("documents", `${O}/documents`);
+  await visit("connections", `${O}/connections`);
   await page.getByRole("link", { name: "contract.md" }).first().click();
   await settle(page);
   await shoot("document");
@@ -210,21 +201,169 @@ test("every main page in both themes", async ({ page }, info) => {
   await settle(page);
   await shoot("entity");
 
-  // Ask: a new thread, then a thread with its answer.
+  // Founder's page: a new chat, then a chat with the Analyst's answer
+  // inline, then that answer's Analyst thread, read only.
   await visit("ask", "/ask/ont_acme_contracts");
-  const form = page.getByRole("form", { name: "Ask a question" });
+  const form = page
+    .getByRole("main")
+    .getByRole("form", { name: "Message Founder" });
   await form
-    .getByRole("textbox", { name: /^Question/ })
-    .fill("Who signed the services agreement?");
-  await form.getByRole("button", { name: "Ask", exact: true }).click();
+    .getByRole("textbox", { name: "Message" })
+    .fill("Which customers have unpaid or overdue invoices?");
+  await form.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByRole("region", { name: "Answer" })).toBeVisible({
     timeout: 20_000,
   });
+  await expect(
+    page.getByText(
+      "That's the answer, from the current load of Customer contracts.",
+    ),
+  ).toBeVisible({ timeout: 20_000 });
   await settle(page);
   await shoot("ask-thread");
+  await page.getByRole("link", { name: "Open the full answer" }).click();
+  await expect(page).toHaveURL(/\?thread=/);
+  await expect(page.getByRole("region", { name: "Answer" })).toBeVisible();
+  await settle(page);
+  await shoot("ask-analyst-thread");
+
+  // Founder's dock (Founder's page has none), with an answer and its step
+  // opened.
+  await page.goto(O);
+  await expect(
+    page.getByRole("button", { name: "Founder", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+j");
+  const dock = page.getByRole("complementary", { name: "Founder" });
+  await dock
+    .getByRole("textbox", { name: "Message" })
+    .fill("What ontologies do I have?");
+  await dock.getByRole("textbox", { name: "Message" }).press("Enter");
+  await expect(dock.getByText(/^This workspace has \d+ ontolog/)).toBeVisible({
+    timeout: 20_000,
+  });
+  // The dock holds the page's thread: its newest step.
+  await dock.getByText("Listed the ontologies").last().click();
+  await settle(page);
+  await shoot("assistant");
+  await page.keyboard.press("ControlOrMeta+j");
+
+  // Automations: the overview and its templates, a new one's conversation,
+  // a template's draft on the canvas, one with a run, its settings.
+  await mock.configure({ automationStepMs: 100, agentStepMs: 60 });
+  await visit("automations-empty", "/workflows");
+  await visit("automation-new-chat", "/workflows/new");
+  await visit("automation-new", "/workflows/new?template=check-documents");
+  const A = "/v1/workspaces/ws_acme/foundry/automations";
+  const made = (
+    await postToWfe(page, A, {
+      name: "Morning summary",
+      clientToken: "theme",
+      specJson: JSON.stringify({
+        v: 1,
+        nodes: [
+          {
+            id: "start",
+            kind: "trigger",
+            config: { kind: "manual" },
+            position: { x: 0, y: 0 },
+          },
+          {
+            id: "ask",
+            kind: "assistant",
+            config: { instruction: "Summarise overdue invoices." },
+            position: { x: 0, y: 150 },
+          },
+          {
+            id: "tell",
+            kind: "notify",
+            config: { message: "Summary" },
+            position: { x: 0, y: 300 },
+          },
+        ],
+        edges: [
+          { from: "start", to: "ask" },
+          { from: "ask", to: "tell" },
+        ],
+      }),
+    })
+  ).automation;
+  await visit("automation-unapproved", `/workflows/${made.id}`);
+  await postToWfe(page, `${A}/${made.id}:approve`, {
+    expectedRevision: made.revision,
+  });
+  const ran = (
+    await postToWfe(page, `${A}/${made.id}:run`, { clientToken: "theme" })
+  ).run;
+  await page.goto(`/workflows/${made.id}/runs/${ran.id}`);
+  await expect(
+    page.getByRole("main").getByText("Succeeded", { exact: true }).first(),
+  ).toBeVisible({ timeout: 20_000 });
+  await settle(page);
+  await shoot("automation-run");
+  await visit("automation", `/workflows/${made.id}`);
+  await visit("automation-settings", `/workflows/${made.id}?tab=settings`);
+  await visit("automations", "/workflows");
 
   await visit("settings", "/settings");
   await visit("members", "/settings/members");
+  await visit("access", "/settings/access?tab=people");
+  await page.getByRole("button", { name: "Sources for Eve Adler" }).click();
+  await shoot("access-sources");
+  await page.keyboard.press("Escape");
+  await visit("slack", "/settings/slack");
+  // Helix's Slack app added, lacking new permissions, with a Slack
+  // connection through it, its callouts, and the form binding one.
+  await page.getByRole("button", { name: "Add to Slack" }).click();
+  await page.waitForURL(/\/mock\/slack\/authorize\?/);
+  await page.getByRole("button", { name: "Allow" }).click();
+  await expect(page).toHaveURL(/\/settings\/slack$/);
+  await visit("slack-data-form", "/data?add=slack");
+  const slackConnection = (
+    await postToWfe(page, "/v1/workspaces/ws_acme/foundry/connectors", {
+      name: "Acme Slack",
+      config: { slack: { historyDays: 30, helixApp: { noticeVersion: 1 } } },
+    })
+  ).connector.id;
+  await mock.configure({
+    slackScopesOld: true,
+    slackEventsLimited: true,
+    slackLossyDays: 2,
+  });
+  await visit("slack-installed", "/settings/slack");
+  // The shared bot, its key refused: the mode cards and its error.
+  await page.getByRole("radio", { name: "Shared bot" }).check();
+  await page
+    .getByRole("dialog", { name: /^Turn on the shared bot/ })
+    .getByRole("button", { name: "Turn on" })
+    .click();
+  await expect(page.getByRole("heading", { name: "Shared bot" })).toBeVisible();
+  await mock.configure({ slackBotBroken: true });
+  await visit("slack-bot", "/settings/slack");
+  await visit("slack-connection", `/data/connections/${slackConnection}`);
+  // A Foundry on someone's computer asking to be linked through Helix's relay.
+  await visit(
+    "relay-link",
+    `/relay/link?${new URLSearchParams({
+      state: "s".repeat(16),
+      code_challenge: "c".repeat(43),
+      redirect_uri: "http://localhost:3999/settings/slack",
+      name: "Ada’s laptop",
+    })}`,
+  );
+  // A partner app asking to read the workspace, then the apps connected.
+  await mock.configure({ partnerAppInstalled: true });
+  await visit(
+    "partner-authorize",
+    `/oauth/authorize#${new URLSearchParams({
+      client_id: "hlxpc_" + "northwind-insights".padEnd(43, "0"),
+      redirect_uri: "https://northwind.example/helix/callback",
+      scope: "foundry.read foundry.ask",
+      state: "partner-state",
+      code_challenge: "c".repeat(43),
+    })}`,
+  );
+  await visit("connected-apps", "/settings/apps");
   await visit("billing", "/settings/billing");
   await page.getByRole("button", { name: "Switch to Max" }).click();
   await shoot("billing-switch");
@@ -240,6 +379,14 @@ test("every main page in both themes", async ({ page }, info) => {
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Account" }).click();
   await shoot("account-menu");
+  await page.keyboard.press("Escape");
+
+  // A new workspace's onboarding, Get started: its two cards and the
+  // sample's link.
+  await page.context().clearCookies();
+  await signInToNewWorkspace(page);
+  await settle(page);
+  await shoot("get-started");
 
   expect(failures).toEqual([]);
 });

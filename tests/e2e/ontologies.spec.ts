@@ -8,6 +8,8 @@ import {
   expect,
   finishOntology,
   mock,
+  openAdvanced,
+  reviewOntology,
   signIn,
   signInToNewWorkspace,
   startOntology,
@@ -54,17 +56,19 @@ test("creates an ontology on an existing database and explores what it holds", a
   await expect(
     panel.getByRole("link", { name: "New ontology" }),
   ).toHaveAttribute("aria-current", "page");
-  // One step at a time, the current one open, the step in the URL: name,
-  // database, sources (connected data or documents, one step), goal and
-  // review.
+  // One step at a time, the current one open, the step in the URL: the
+  // company, sources (connected data or documents, one step), goal and
+  // review, whose Advanced holds the name and the database.
   const steps = page.getByRole("list", { name: "Steps" });
-  await expect(steps.getByRole("listitem")).toHaveCount(5);
-  await expect(steps.locator('[aria-current="step"]')).toContainText("Name");
-  await page.getByLabel("Ontology name").fill("Orders");
-  await page.getByRole("button", { name: "Continue" }).click();
-  await expect(page).toHaveURL(/\/ontology\/new\?step=database$/);
-  await expect(steps.getByRole("listitem").first()).toContainText("Orders");
+  await expect(steps.getByRole("listitem")).toHaveCount(4);
+  await expect(steps.locator('[aria-current="step"]')).toContainText(
+    "Your company",
+  );
+  await page.getByRole("button", { name: "Skip" }).click();
+  await expect(page).toHaveURL(/\/ontology\/new\?step=sources$/);
+  await reviewOntology(page, "Orders");
   // Every live database of every project; one ontology per database.
+  await page.getByRole("radio", { name: "Use an existing one" }).click();
   const databases = page.getByRole("list", { name: "Databases" });
   await expect(databases.getByRole("listitem")).toHaveCount(5);
   await expect(
@@ -83,15 +87,17 @@ test("creates an ontology on an existing database and explores what it holds", a
   await orders.check();
   // Back keeps what was chosen; the browser's Back and Forward too. Back is
   // a history entry of its own, so the browser's Back returns from it.
-  await page.getByRole("button", { name: "Back" }).click();
-  await expect(page).toHaveURL(/\/ontology\/new$/);
-  await expect(page.getByLabel("Ontology name")).toHaveValue("Orders");
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(page).toHaveURL(/\/ontology\/new\?step=goal$/);
   await page.goBack();
-  await expect(page).toHaveURL(/\/ontology\/new\?step=database$/);
+  await expect(page).toHaveURL(/\/ontology\/new\?step=review$/);
+  await openAdvanced(page);
+  await expect(page.getByLabel("Ontology name")).toHaveValue("Orders");
   await expect(orders).toBeChecked();
   await page.goBack();
-  await expect(page.getByLabel("Ontology name")).toHaveValue("Orders");
+  await expect(page).toHaveURL(/\/ontology\/new\?step=goal$/);
   await page.goForward();
+  await openAdvanced(page);
   await expect(orders).toBeChecked();
   await finishOntology(page);
   expect((await sent).postDataJSON()).toEqual({
@@ -100,31 +106,36 @@ test("creates an ontology on an existing database and explores what it holds", a
     clientToken: expect.any(String),
   });
   // Its first draft, from every synced connector, no documents, no goal.
+  // A new ontology's first draft is made current and loaded once stored.
   expect((await drafted).postDataJSON()).toEqual({
     connectorIds: ["conn_acme_stripe", "conn_acme_shop"],
     documentSetIds: [],
+    loadWhenReady: true,
   });
   await page.goto(await createdOntology(page));
   await expect(
     page.getByRole("heading", { level: 1, name: "Orders" }),
   ).toBeVisible();
 
-  // Its pages sit under its row in the panel; the Explorer, a section of
-  // its own, opens it: with nothing loaded it says to finish setting it up,
-  // and reads the database the team already filled as Other data.
-  const nav = page.getByRole("navigation", { name: "Main navigation" });
+  // Its pages sit under its row in the panel; its Explorer opens from
+  // there: with nothing loaded it says to finish setting it up, and reads
+  // nothing of what the team already put in the database.
   await expect(list.locator(".on-panel-row")).toHaveCount(4);
   await expect(list.getByRole("link", { name: /^Orders/ })).toHaveAttribute(
     "aria-current",
     "true",
   );
-  // Its Overview, then Documents, what it reads of the workspace's, with
-  // its count.
+  // Its Overview, then its Explorer, then Connections, what it reads, then
+  // Review and Usage.
   await expect(list.locator(".hf-subnav-link")).toHaveText([
     "Overview",
-    /^Documents\d*$/,
+    "Explorer",
+    "Connections",
+    "Review",
+    "Usage",
   ]);
-  await nav.getByRole("link", { name: "Explorer" }).click();
+  await list.getByRole("link", { name: "Explorer" }).click();
+  await expect(page).toHaveURL(/\/explore\/ont_\w+$/);
   await expect(
     page.getByRole("heading", { level: 1, name: "Explorer" }),
   ).toBeVisible();
@@ -132,27 +143,7 @@ test("creates an ontology on an existing database and explores what it holds", a
     .getByRole("main")
     .getByRole("link", { name: "Finish setting up" })
     .waitFor();
-  await page.goto(`${new URL(page.url()).pathname}?load=other`);
-  await expect(
-    page.getByRole("application", {
-      name: "Graph of orders: 7 nodes, 4 edges",
-    }),
-  ).toBeVisible({ timeout: 15_000 });
-  const labels = page.getByRole("complementary", { name: "Labels" });
-  await expect(labels).toContainText("Account");
-  await expect(labels).toContainText("PLACED");
-  await labels.getByRole("button", { name: /^Order node label/ }).click();
-  const inspector = page.getByRole("complementary", { name: "Inspector" });
-  await expect(inspector).toContainText("Node label");
-  await expect(inspector).toContainText("In the database4");
-  // Every read went through query-read for this database; nothing wrote.
-  const reads = (await mock.stats()).requests.filter((r) =>
-    r.includes("/v1/databases:"),
-  );
-  expect(reads.length).toBeGreaterThan(0);
-  expect(new Set(reads)).toEqual(
-    new Set(["POST /v1/databases:query-read 200"]),
-  );
+  await expect(page.getByRole("application")).toHaveCount(0);
 });
 
 test("lists the ontologies beside the sidebar, with the open one's pages", async ({
@@ -167,10 +158,10 @@ test("lists the ontologies beside the sidebar, with the open one's pages", async
   await nav.getByRole("link", { name: "Ontologies" }).click();
   await expect(page).toHaveURL(/\/ontology\/ont_acme_contracts$/);
   await expect(nav.locator(".hf-nav-link")).toHaveText([
-    "Analyst",
+    "Founder",
+    "Dashboards",
+    "Workflows",
     "Ontologies",
-    "Explorer",
-    "Connectors",
   ]);
   await expect(panel).toBeVisible();
   await expect(nav.getByRole("link", { name: "Ontologies" })).toHaveAttribute(
@@ -186,17 +177,23 @@ test("lists the ontologies beside the sidebar, with the open one's pages", async
     "aria-label",
     /^(Loaded|Not loaded|Failed|Loading|Queued)$/,
   );
-  // Only the open one's pages show, the page open marked: its Overview and
-  // Documents, with its documents as a file system under it (none yet).
-  const pages = list.locator(".hf-subnav-link");
-  await expect(pages).toHaveText(["Overview", /^Documents\d*$/]);
-  await expect(list).toContainText("No documents yet");
+  // Only the open one's pages show, the page open marked: its Overview,
+  // Explorer, Connections, Review and Usage; no
+  // documents under Connections.
+  const pages = list.locator(".hf-subnav-link"),
+    names = ["Overview", "Explorer", "Connections", "Review", "Usage"];
+  await expect(pages).toHaveText(names);
+  await expect(list.getByRole("tree")).toHaveCount(0);
   const current = list.locator('.hf-subnav-link[aria-current="page"]');
   await expect(current).toHaveText("Overview");
-  // Documents opens the list, the panel otherwise as it was.
-  await list.getByRole("link", { name: /^Documents/ }).click();
-  await expect(page).toHaveURL(/\/ontology\/ont_acme_contracts\/documents$/);
-  await expect(current).toHaveText(/^Documents/);
+  await expect(list.getByRole("link", { name: "Explorer" })).toHaveAttribute(
+    "href",
+    "/explore/ont_acme_contracts",
+  );
+  // Connections opens its page, the panel otherwise as it was.
+  await list.getByRole("link", { name: "Connections" }).click();
+  await expect(page).toHaveURL(/\/ontology\/ont_acme_contracts\/connections$/);
+  await expect(current).toHaveText("Connections");
   await expect(list.locator(".on-panel-row")).toHaveCount(3);
   await page.goto("/ontology/ont_acme_contracts");
   await expect(current).toHaveText("Overview");
@@ -216,7 +213,7 @@ test("lists the ontologies beside the sidebar, with the open one's pages", async
     page.getByRole("heading", { level: 1, name: "Renewals" }),
   ).toBeVisible();
   await expect(renewals).toHaveAttribute("aria-current", "true");
-  await expect(pages).toHaveText(["Overview", /^Documents\d*$/]);
+  await expect(pages).toHaveText(names);
   await expect(current).toHaveText("Overview");
   // Nothing toggles the panel: it always shows.
   await expect(
@@ -291,17 +288,16 @@ test("gives a new workspace only the wizard until its first ontology", async ({
     page.getByRole("navigation", { name: "Breadcrumb" }),
   ).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Cancel" })).toHaveCount(0);
-  // Use my own data asks only what to draft from and the goal: no name and
-  // no database, and Back returns to the start.
-  await page.getByRole("button", { name: "Use my own data" }).click();
+  // Set up here walks the one wizard, from the company to the review, and
+  // Back returns to the start.
+  await page.getByRole("button", { name: "Set up here" }).click();
   await expect(
     page.getByRole("heading", { level: 1, name: "Your first ontology" }),
   ).toBeVisible();
   await expect(page.getByRole("list", { name: "Steps" })).toContainText(
-    /^1Connect your data or upload documents.*2Goal.*3Review and create/s,
+    /^1Your company.*2Your data.*3Goal.*4Review/s,
   );
-  await expect(page.getByLabel("Ontology name")).toHaveCount(0);
-  await page.getByRole("button", { name: "Back" }).click();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
   await expect(wizard).toBeVisible();
 
   // Its first ontology, named from what it drafts from, opens every page,
@@ -360,10 +356,12 @@ test("goes back to the wizard once the last ontology is deleted, and tells a mem
   await signIn(page, "alan@example.com");
   await expect(page).toHaveURL(/\/ontology\/new$/);
   await expect(page.getByText("This workspace isn’t set up yet")).toBeVisible();
-  await expect(page.getByLabel("Ontology name")).toHaveCount(0);
-  await expect(
-    page.getByRole("status").filter({ hasText: "Set up with your agent" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Set up here" })).toHaveCount(
+    0,
+  );
+  await expect(page.getByRole("button", { name: "Copy prompt" })).toHaveCount(
+    0,
+  );
 });
 
 test("on a phone, shows the rail and the ontologies in the drawer", async ({
@@ -386,9 +384,8 @@ test("on a phone, shows the rail and the ontologies in the drawer", async ({
     "page",
   );
   const panel = drawer.getByRole("complementary", { name: "Ontologies" });
-  // Its documents are a file system under its Documents (none yet here).
-  await expect(panel.getByRole("link", { name: /^Documents/ })).toBeVisible();
-  await expect(panel).toContainText("No documents yet");
+  await expect(panel.getByRole("link", { name: "Explorer" })).toBeVisible();
+  await expect(panel.getByRole("link", { name: "Connections" })).toBeVisible();
   // Another ontology closes the drawer.
   await panel.getByRole("link", { name: /^Renewals/ }).click();
   await expect(drawer).toHaveCount(0);
@@ -406,8 +403,8 @@ test("creates a database in a new project, on the shared cluster", async ({
   page,
 }) => {
   await signIn(page);
-  await startOntology(page, "Renewals");
-  await page.getByRole("radio", { name: "Create a new one" }).click();
+  await startOntology(page);
+  await reviewOntology(page, "Renewals");
   await choose(
     page.getByRole("combobox", { name: /^Project/ }),
     "A new project…",
@@ -462,8 +459,8 @@ test("gives a new database a suffix when another database has its address", asyn
   page,
 }) => {
   await signIn(page);
-  await startOntology(page, "Contracts again");
-  await page.getByRole("radio", { name: "Create a new one" }).click();
+  await startOntology(page);
+  await reviewOntology(page, "Contracts again");
   // contracts is taken on the shared cluster, which every workspace shares.
   await page.getByLabel("Database name").fill("Contracts");
   const slugs: string[] = [];
@@ -487,10 +484,11 @@ test("gives a new database a suffix when another database has its address", asyn
 test("fits the new-ontology form on a phone", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 800 });
   await signIn(page);
-  await startOntology(page, "Orders");
+  await startOntology(page);
+  await reviewOntology(page, "Orders");
   await expect(
     page.getByRole("radio", { name: "Create a new one" }),
-  ).toBeVisible();
+  ).toBeChecked();
   for (const mode of ["Use an existing one", "Create a new one"]) {
     await page.getByRole("radio", { name: mode }).click();
     expect(
@@ -505,9 +503,10 @@ test("says a new database needs a Helix plan, and offers one the workspace has",
 }) => {
   await mock.configure({ helixSubscription: false });
   await signIn(page);
-  await startOntology(page, "Pipeline");
-  await page.getByRole("radio", { name: "Create a new one" }).click();
-  await page.getByLabel("Database name").fill("pipeline");
+  await startOntology(page);
+  await reviewOntology(page, "Pipeline");
+  // A new database, named as the ontology, by default.
+  await expect(page.getByLabel("Database name")).toHaveValue("Pipeline");
   await finishOntology(page);
   const callout = page.getByRole("alert").filter({
     hasText: "A new database needs a Helix plan",
@@ -520,7 +519,7 @@ test("says a new database needs a Helix plan, and offers one the workspace has",
   expect(
     (await mock.stats()).requests.filter((r) => r.startsWith("POST /v1/")),
   ).toContain("POST /v1/tenants 400");
-  // Back to the database step, the other choices kept.
+  // Advanced's existing databases, the other choices kept.
   await callout.getByRole("button", { name: "Use an existing one" }).click();
   await page.getByRole("radio", { name: "sandbox in Staging" }).check();
   await finishOntology(page);
@@ -540,7 +539,7 @@ test("deletes an ontology and its loads, leaving its database for another", asyn
     name: "Delete Customer contracts?",
   });
   await expect(confirm).toContainText(
-    "deletes what its loads wrote from contracts, with any edges added to those nodes. The database stays in Helix with your own data, and your documents stay in Connectors.",
+    "the data its loads wrote to contracts. Edges attached to those nodes are also deleted. The database, your other data and documents in Connectors are kept.",
   );
   await confirm.getByRole("button", { name: "Delete ontology" }).click();
   // /ontology opens the list's first left, never the one deleted: the
@@ -556,7 +555,9 @@ test("deletes an ontology and its loads, leaving its database for another", asyn
   ).toHaveText([/^Sales graph/, /^Renewals/]);
   await page.goto("/ontology/ont_acme_contracts");
   await expect(page.getByText("This ontology doesn’t exist")).toBeVisible();
-  await startOntology(page, "Contracts");
+  await startOntology(page);
+  await reviewOntology(page, "Contracts");
+  await page.getByRole("radio", { name: "Use an existing one" }).click();
   await expect(
     page.getByRole("radio", { name: "contracts in Production" }),
   ).toBeEnabled();

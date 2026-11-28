@@ -67,10 +67,12 @@ const (
 
 // The reasons front ends tell an event source's FAILED_PRECONDITION refusals apart by.
 const (
-	reasonNotEventSource    = "FOUNDRY_NOT_EVENT_SOURCE"
-	reasonEventSourceFull   = "FOUNDRY_EVENT_SOURCE_FULL"
-	reasonEventSourcePaused = "FOUNDRY_EVENT_SOURCE_PAUSED"
-	reasonEventSourceFields = "FOUNDRY_EVENT_SOURCE_FIELDS"
+	reasonNotEventSource      = "FOUNDRY_NOT_EVENT_SOURCE"
+	reasonEventSourceFull     = "FOUNDRY_EVENT_SOURCE_FULL"
+	reasonEventSourcePaused   = "FOUNDRY_EVENT_SOURCE_PAUSED"
+	reasonEventSourceFields   = "FOUNDRY_EVENT_SOURCE_FIELDS"
+	reasonEventSourceNoText   = "FOUNDRY_EVENT_SOURCE_NO_TEXT_FIELD"
+	reasonEventSourceTooLarge = "FOUNDRY_EVENT_SOURCE_TOO_LARGE"
 )
 
 var (
@@ -122,6 +124,10 @@ type eventSends struct {
 	// slots is the deployment-wide semaphore of send transactions, each of which
 	// holds one of the pool's connections while it runs.
 	slots chan struct{}
+	// reading is the semaphore of lists of pieces (eventPieceLists), each of
+	// which reads a source's waiting batches and its table's snapshot; a
+	// workspace's own (eventWorkspace.reading) comes first.
+	reading chan struct{}
 
 	mu sync.Mutex
 	// sources are by workspace and connector id, so a send naming another
@@ -140,6 +146,7 @@ func newEventSends(cfg *foundryconfig.Config, objects eventObjects, now func() t
 		spacing: foundrymodel.EventSyncSpacing{After: ev.SyncAfter, PerMillionRows: ev.SyncAfterPerMillionRows},
 		objects: objects, now: now,
 		checking: make(chan struct{}, ev.MaxSendsInProgress), slots: make(chan struct{}, ev.SendConcurrency),
+		reading: make(chan struct{}, eventPieceLists),
 		sources: map[string]*eventSource{}, workspaces: map[string]*eventWorkspace{},
 	}
 }
@@ -177,6 +184,10 @@ type eventSource struct {
 type eventWorkspace struct {
 	eventHolders
 	bucket *rate.Limiter
+	// reading is the workspace's one-slot semaphore of lists of pieces: its
+	// lists read one at a time, so no workspace holds every turn of the
+	// backend's.
+	reading chan struct{}
 	// mu guards the day's counters, and is held while they are seeded.
 	mu sync.Mutex
 	// day is the UTC day pieces and bytes count, the zero time until they
@@ -207,7 +218,7 @@ func (e *eventSends) enter(workspaceID, connectorID string) (*eventSource, *even
 	}
 	ws := e.workspaces[workspaceID]
 	if ws == nil {
-		ws = &eventWorkspace{bucket: rate.NewLimiter(rate.Limit(e.cfg.WorkspaceSendsPerSecond), e.cfg.WorkspaceSendsBurst)}
+		ws = &eventWorkspace{bucket: rate.NewLimiter(rate.Limit(e.cfg.WorkspaceSendsPerSecond), e.cfg.WorkspaceSendsBurst), reading: make(chan struct{}, 1)}
 		e.workspaces[workspaceID] = ws
 	}
 	src.holders++
@@ -407,7 +418,16 @@ func (e *eventSends) drop(ctx context.Context, key string) {
 // failed after step 4 gives its limits back. Every send is logged and
 // counted, by its outcome and by the front end it came through (via: the MCP,
 // the HTTP door or another), never with its pieces' content.
+//
+// With workflow_run_id (the MCP's use_case_run_id), the send is recorded,
+// with its pieces' ids, under that open run of a use case of the source's
+// workspace (a workflow in the RPCs' names; trackedRun, checked before the
+// send), once however often its client token replays it.
 func (s *Service) SendFoundryEvents(ctx context.Context, req *foundryv1.SendFoundryEventsRequest) (*foundryv1.SendFoundryEventsResponse, error) {
+	run, err := s.trackedRun(ctx, req.GetWorkspaceId(), "", req.GetWorkflowRunId())
+	if err != nil {
+		return nil, err
+	}
 	resp, err := s.sendFoundryEvents(ctx, req)
 	outcome := eventSendOutcome(resp, err)
 	caller := actor(ctx)
@@ -440,7 +460,15 @@ func (s *Service) SendFoundryEvents(ctx context.Context, req *foundryv1.SendFoun
 		eventNearFullTotal.Inc()
 	}
 	log.From(ctx).Info("foundry event send", attrs...)
-	return resp, err
+	if err != nil {
+		return resp, err
+	}
+	ids := make([]string, len(req.GetPieces()))
+	for i, p := range req.GetPieces() {
+		ids[i] = p.GetId()
+	}
+	s.track(ctx, run, &foundrymodel.FoundryWorkflowSend{ConnectorID: req.GetConnectorId(), Seq: resp.GetBatch().GetSeq(), PieceIDs: ids})
+	return resp, nil
 }
 
 func (s *Service) sendFoundryEvents(ctx context.Context, req *foundryv1.SendFoundryEventsRequest) (*foundryv1.SendFoundryEventsResponse, error) {

@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   CreditCard,
   LogOut,
+  MessageSquare,
   Monitor,
   Moon,
   Settings,
@@ -92,8 +93,9 @@ function Usage({ workspaceId }: { workspaceId: string }) {
 
 // The signed-in user in the sidebar's footer: the workspace's settings,
 // members and plan (only the plan while it is onboarding), this month's AI
-// usage, the theme, and sign out. A local build has only its settings and
-// the theme: it bills nothing.
+// usage, the theme, and sign out; a grantee's only Settings › Slack (hosted:
+// its install and their own link), the theme and sign out. A local build has
+// only its settings and the theme: it bills nothing.
 export function AccountMenu({
   user,
   current,
@@ -105,7 +107,7 @@ export function AccountMenu({
 }) {
   const [theme, setTheme] = useTheme(),
     [leaving, setLeaving] = useState(false),
-    { onboarding } = useWorkspace();
+    { onboarding, grantee } = useWorkspace();
   return (
     <DropdownMenu
       label="Account"
@@ -114,11 +116,11 @@ export function AccountMenu({
       triggerClassName="hf-user-trigger"
       trigger={
         <>
-          <span className="hf-avatar" aria-hidden>
+          <span className="hf-avatar" aria-hidden data-replay-block>
             {initials(user.name)}
           </span>
           {!collapsed && (
-            <span className="hf-user-text">
+            <span className="hf-user-text" data-replay-block>
               <strong>{user.name}</strong>
               <small>{user.email}</small>
             </span>
@@ -126,22 +128,24 @@ export function AccountMenu({
         </>
       }
     >
-      <MenuHeader
-        title={user.name}
-        subtitle={`${roleLabel[current.role]} · ${current.name}`}
-      />
+      <div data-replay-block>
+        <MenuHeader
+          title={user.name}
+          subtitle={`${roleLabel[current.role]} · ${current.name}`}
+        />
+      </div>
       <MenuSeparator />
-      {!onboarding && (
+      {!onboarding && !grantee && (
         <MenuItem icon={Settings} to={paths.settings()}>
           Settings
         </MenuItem>
       )}
-      {!onboarding && !LOCAL && (
+      {!onboarding && !grantee && !LOCAL && (
         <MenuItem icon={Users} to={paths.settings("members")}>
           Members
         </MenuItem>
       )}
-      {!LOCAL && (
+      {!LOCAL && !grantee && (
         <MenuItem
           icon={CreditCard}
           to={paths.settings("billing")}
@@ -150,8 +154,13 @@ export function AccountMenu({
           Plan & billing
         </MenuItem>
       )}
-      <MenuSeparator />
-      {!LOCAL && <Usage workspaceId={current.id} />}
+      {!LOCAL && grantee && (
+        <MenuItem icon={MessageSquare} to={paths.settings("slack")}>
+          Slack
+        </MenuItem>
+      )}
+      {(!grantee || !LOCAL) && <MenuSeparator />}
+      {!LOCAL && !grantee && <Usage workspaceId={current.id} />}
       <MenuLabel>Theme</MenuLabel>
       {themeOptions.map(({ value, label }) => (
         <MenuItem

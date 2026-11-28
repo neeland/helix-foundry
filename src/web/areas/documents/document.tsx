@@ -43,6 +43,7 @@ import {
   Tag,
   cx,
   formatDate,
+  formatNumber,
   formatRelative,
   plural,
   useTabParam,
@@ -52,6 +53,7 @@ import {
   type DocFact,
   type DocumentGraph,
   type Span,
+  snippet,
 } from "../explore/model";
 import { readQueries, startingOf } from "../explore/reads";
 import { DatabaseStarting } from "../explore/starting";
@@ -65,6 +67,9 @@ import {
   useLoadSelection,
 } from "../ontology/load-selection";
 import { POLL_MS, ontologyQueries } from "../ontology/queries";
+import { reviewQueries } from "../reviews/api";
+import { isUndoableLink, releaseStatus, unrejected } from "../reviews/model";
+import { ReviewGroups } from "../reviews/groups";
 import { SavedDecisions, SettleReview } from "../reviews/settle";
 import { ontologyName, useOntology } from "../ontology/scope";
 import { DocumentView, PageBreak, PdfReadCallout } from "./document-view";
@@ -77,11 +82,13 @@ import {
 import {
   documentBadge,
   documentViewer,
+  evidenceShapeText,
   failureText,
   fileRead,
+  nameDecisionText,
+  nameOutcomeText,
   formatBytes,
   formatUsd,
-  reviewCopy,
   segments,
   spanAnchor,
   spanOf,
@@ -589,7 +596,7 @@ export function DocumentPage({ documentId }: { documentId: string }) {
   // another load's is read from the database and found there or not.
   const selection = useLoadSelection(),
     { link } = selection,
-    scope = selection.scope ?? { kind: "load", id: "" },
+    scope = selection.scope ?? { id: "" },
     current =
       selection.choice.kind === "load" && !!selection.choice.load.current;
   const { read: readDb } = useTenantReads();
@@ -604,11 +611,9 @@ export function DocumentPage({ documentId }: { documentId: string }) {
   const sets = useQuery(documentSetQueries.list(id));
   const d = doc.data?.document;
   const setName = sets.data?.find((s) => s.id === d?.setId)?.name || "";
-  // Other data holds no documents (a document is only ever read into a
-  // load), so it reads nothing.
   // Out of scope, a load stores its text and sections, nothing else.
   const read =
-    selection.scope?.kind === "load" &&
+    !!selection.scope &&
     (current
       ? d?.extraction?.status === "extracted" ||
         d?.extraction?.status === "out_of_scope"
@@ -626,14 +631,25 @@ export function DocumentPage({ documentId }: { documentId: string }) {
     ...graphRead,
     enabled: read && !!ontology.tenantId && ready,
   });
-  const x = read && graph.data?.stored ? graph.data : undefined;
+  const stored = read && graph.data?.stored ? graph.data : undefined;
+  // The held claims a person rejected leave the page: their cards, their
+  // marks in the text and its counts. The load still holds their reviews.
+  const decisions = useQuery(reviewQueries.list(id, o));
+  const x = useMemo(
+    () =>
+      stored && {
+        ...stored,
+        reviews: unrejected(stored.reviews, decisions.data ?? []),
+      },
+    [stored, decisions.data],
+  );
   const factsRead = readQueries.documentFacts(
     id,
     o,
     readDb,
     scope,
     documentId,
-    x,
+    stored,
     naming,
   );
   const facts = useQuery(factsRead);
@@ -690,7 +706,7 @@ export function DocumentPage({ documentId }: { documentId: string }) {
   const crumbs = [
     { label: "Ontologies", to: paths.ontologies() },
     { label: ontologyName(ontology), to: paths.ontology(o) },
-    { label: "Documents", to: paths.documents(o) },
+    { label: "Connections", to: paths.ontologyConnections(o) },
   ];
   if (doc.isPending)
     return (
@@ -712,7 +728,9 @@ export function DocumentPage({ documentId }: { documentId: string }) {
           }
           text={doc.error?.message}
           action={
-            <ButtonLink to={paths.documents(o)}>All documents</ButtonLink>
+            <ButtonLink to={paths.ontologyConnections(o)}>
+              Connections
+            </ButtonLink>
           }
         />
       </Page>
@@ -752,7 +770,21 @@ export function DocumentPage({ documentId }: { documentId: string }) {
   const byType = [...new Set([...entities.values()].map((e) => e.type))].sort();
   const factList = facts.data || [],
     reviews = x?.reviews || [];
+  const shownLoad =
+    selection.choice.kind === "load" ? selection.choice.load : undefined;
   const run = x?.sections.find((s) => s.model);
+  // The load's name outcomes here, each said once: two aliases of one name
+  // refused alike read the same.
+  const names = (d.extraction?.names || []).filter(
+    (n, i, all) =>
+      all.findIndex(
+        (o) =>
+          o.decision === n.decision &&
+          o.type === n.type &&
+          o.normName === n.normName &&
+          nameOutcomeText(o) === nameOutcomeText(n),
+      ) === i,
+  );
   return (
     <Page width="wide">
       <PageHeader
@@ -793,18 +825,6 @@ export function DocumentPage({ documentId }: { documentId: string }) {
             loaded={loaded}
             docName={docName}
             setName={setName}
-          />
-        ) : selection.choice.kind === "other" ? (
-          <Callout
-            icon={FileClock}
-            tone="muted"
-            title="Documents are read into loads"
-            text="Other data is what no load wrote, so it holds no documents. A load shows what was read from this one."
-            action={
-              <Button size="sm" onClick={() => selection.select("")}>
-                Show the current load
-              </Button>
-            }
           />
         ) : (
           read &&
@@ -975,7 +995,7 @@ export function DocumentPage({ documentId }: { documentId: string }) {
                         ))}
                         <small>
                           Section {q.section + 1}
-                          {f.confidence !== undefined &&
+                          {!!f.confidence &&
                             ` · ${Math.round(f.confidence * 100)}% confident`}
                           {(f.evidenceCount || 0) > 1 &&
                             ` · ${f.evidenceCount} sources`}
@@ -1042,7 +1062,7 @@ export function DocumentPage({ documentId }: { documentId: string }) {
                               .filter(
                                 (m) =>
                                   m.entity.id === e.id &&
-                                  m.resolvedBy === "adjudicated",
+                                  isUndoableLink(m.resolvedBy),
                               )
                               .map((m) => (
                                 <Link
@@ -1074,54 +1094,69 @@ export function DocumentPage({ documentId }: { documentId: string }) {
                 </p>
               ) : (
                 <ul className="dc-doc-list" aria-label="Needs review">
-                  {reviews.map((r, i) => {
-                    const copy = reviewCopy(r.reason),
-                      item = `review-${i}`;
-                    return (
-                      <li
-                        key={item}
-                        id={item}
-                        className={cx(
-                          "dc-review",
-                          active === item && "is-active",
-                        )}
-                      >
-                        <strong>
-                          {copy.title}
-                          {r.prop && `: ${r.prop}`}
-                        </strong>
-                        <p>{copy.text}</p>
-                        {r.quote && (
-                          <button
-                            type="button"
-                            className="dc-quote"
-                            onClick={() => show(spanAnchor(r.section, r.start))}
-                          >
-                            “{r.quote}”
-                          </button>
-                        )}
-                        <SettleReview
-                          review={r}
-                          link={link}
-                          load={
-                            selection.choice.kind === "load"
-                              ? selection.choice.load
-                              : undefined
-                          }
-                        />
-                        <small>
-                          Section {r.section + 1}
-                          {r.suggestedLink &&
-                            ` · suggested link: ${r.suggestedLink}`}
-                          {r.confidence !== undefined &&
-                            ` · ${Math.round(r.confidence * 100)}% confident`}
-                        </small>
-                      </li>
-                    );
-                  })}
+                  <ReviewGroups
+                    reviews={reviews}
+                    naming={naming}
+                    load={shownLoad}
+                    row={(r, i) => {
+                      // Its index in the document's reviews, as its marks name it.
+                      const item = `review-${i}`;
+                      return (
+                        <li
+                          key={item}
+                          id={item}
+                          className={cx(
+                            "dc-review",
+                            active === item && "is-active",
+                          )}
+                        >
+                          {r.prop && <strong>{r.prop}</strong>}
+                          {r.quote && (
+                            <button
+                              type="button"
+                              className="dc-quote"
+                              onClick={() =>
+                                show(spanAnchor(r.section, r.start))
+                              }
+                            >
+                              “{r.quote}”
+                            </button>
+                          )}
+                          <small>
+                            Section {r.section + 1}
+                            {evidenceShapeText(r.evidenceShape) &&
+                              ` · ${evidenceShapeText(r.evidenceShape)}`}
+                            {r.suggestedLink &&
+                              ` · suggested link: ${r.suggestedLink}`}
+                            {r.endTypes &&
+                              ` · between a ${r.endTypes.subject} and a ${r.endTypes.object}`}
+                            {r.confidence !== undefined &&
+                              ` · ${Math.round(r.confidence * 100)}% confident`}
+                          </small>
+                          <SettleReview
+                            review={r}
+                            link={link}
+                            naming={naming}
+                            load={shownLoad}
+                          />
+                        </li>
+                      );
+                    }}
+                  />
                 </ul>
               )}
-              <SavedDecisions documentId={documentId} />
+              <SavedDecisions
+                documentId={documentId}
+                quoteOf={(section, start, end) => {
+                  const s = x?.sections.find((s) => s.ordinal === section);
+                  return s && snippet(s.text, start, end).match;
+                }}
+                statusOf={
+                  x
+                    ? (d) => releaseStatus(d, reviews, facts.data ?? [])
+                    : undefined
+                }
+              />
             </TabPanel>
             <TabPanel id="details" value={tab} idPrefix="tab">
               <KeyValue
@@ -1139,6 +1174,29 @@ export function DocumentPage({ documentId }: { documentId: string }) {
                       formatDate(d.extraction.finishedAt),
                   },
                   {
+                    label: "Facts written",
+                    value:
+                      d.extraction && formatNumber(d.extraction.facts || 0),
+                  },
+                  {
+                    // Property values it stated, written as evidence.
+                    label: "Values written",
+                    value:
+                      d.extraction &&
+                      formatNumber(d.extraction.attributes || 0),
+                  },
+                  // Names an alias from another document's choice linked
+                  // (contract 4.22.0), when any did.
+                  ...((d.extraction?.resolvedCarried || 0) > 0
+                    ? [
+                        {
+                          label:
+                            "Names linked by a choice made in another document",
+                          value: formatNumber(d.extraction!.resolvedCarried!),
+                        },
+                      ]
+                    : []),
+                  {
                     label: "Cost to read",
                     value: d.extraction && formatUsd(d.extraction.usdMicros),
                   },
@@ -1154,6 +1212,25 @@ export function DocumentPage({ documentId }: { documentId: string }) {
                   { label: "Document ID", value: d.id, mono: true },
                 ]}
               />
+              {names.length > 0 && (
+                <section className="dc-names">
+                  <h3>Name choices this load met</h3>
+                  <ul className="dc-doc-list" aria-label="Name choices">
+                    {names.map((n, i) => (
+                      <li key={i}>
+                        <span>
+                          <strong>{n.normName || "A name"}</strong>
+                          {n.type && <> · {n.type}</>}
+                          {nameDecisionText(n.decision) && (
+                            <> · {nameDecisionText(n.decision)}</>
+                          )}
+                        </span>
+                        <small>{nameOutcomeText(n)}</small>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
             </TabPanel>
           </div>
         </div>

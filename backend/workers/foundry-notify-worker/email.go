@@ -1,9 +1,12 @@
 package foundrynotifyworker
 
 import (
+	"fmt"
 	"html/template"
 	"net/url"
+	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -40,6 +43,28 @@ func (s site) ask(workspaceID, ontologyID string) string {
 // overview is the ontology's page: its versions, loads and what it holds.
 func (s site) overview(workspaceID, ontologyID string) string {
 	return string(s) + "/ontology/" + url.PathEscape(ontologyID) + "?workspace=" + url.QueryEscape(workspaceID)
+}
+
+// review is the walkthrough of what the ontology's current load asks a
+// person to decide.
+func (s site) review(workspaceID, ontologyID string) string {
+	return string(s) + "/ontology/" + url.PathEscape(ontologyID) + "/review?workspace=" + url.QueryEscape(workspaceID)
+}
+
+// home is the site's front page, marked as reached from a reminder
+// (?via=email), which the page welcomes back.
+func (s site) home() string {
+	return string(s) + "/?via=email"
+}
+
+// automation is a workflow's (an automation's) page.
+func (s site) automation(workspaceID, automationID string) string {
+	return string(s) + "/workflows/" + url.PathEscape(automationID) + "?workspace=" + url.QueryEscape(workspaceID)
+}
+
+// automationRun is a run's page, its steps on the workflow's canvas.
+func (s site) automationRun(workspaceID, automationID, runID string) string {
+	return string(s) + "/workflows/" + url.PathEscape(automationID) + "/runs/" + url.PathEscape(runID) + "?workspace=" + url.QueryEscape(workspaceID)
 }
 
 // connect is where a new ontology starts from the workspace's own data.
@@ -131,10 +156,17 @@ func loadReady(start, ask, overview string) message {
 	}}
 }
 
-// loadPartial is a first draft's email once its load stopped at the month's budget.
-func loadPartial(start, ask, overview string) message {
+// loadPartial is a first draft's email once its load left some documents
+// unread, as why (its job's error) says: the month's budget spent, or the
+// model failing them. Without why, it was the budget, as a partial load
+// always was before the model's failures made one.
+func loadPartial(start, why, ask, overview string) message {
+	first := start + " is loaded, though the load stopped at this month's budget, so some of its documents weren't read."
+	if why = sentence(why); why != "" {
+		first = start + " is loaded, though not all of its documents were read: " + why
+	}
 	return message{subject: start + " is ready to ask", paragraphs: []paragraph{
-		{Text: start + " is loaded, though the load stopped at this month's budget, so some of its documents weren't read."},
+		{Text: first},
 		{Text: "Ask it a question:", Link: ask},
 		{Text: "See the load:", Link: overview},
 	}}
@@ -173,6 +205,16 @@ func draftOnly(name, start, overview string) message {
 	}}
 }
 
+// draftQuestions is a first draft's email once its agent asked questions
+// the draft waits on, which take the agent's defaults at due (UTC).
+func draftQuestions(name, start string, due time.Time, overview string) message {
+	return message{subject: start + " has questions for you", paragraphs: []paragraph{
+		{Text: "Foundry's agent is drafting " + name + " and needs a few answers from you before it can finish."},
+		{Text: "Answer them:", Link: overview},
+		{Text: "If no one answers by " + due.UTC().Format("January 2") + ", it carries on with its own best guesses."},
+	}}
+}
+
 // sampleFollowUp asks a person who watched the sample to try their own
 // data; they didn't ask for it, so it goes under ports.TopicFoundryTips.
 func sampleFollowUp(connect string) message {
@@ -182,4 +224,127 @@ func sampleFollowUp(connect string) message {
 		{Text: "Connect your data:", Link: connect},
 		{Text: "If you get stuck, reply to this email and I'll help."},
 	}}
+}
+
+// reminderEmail is the nth reminder (from 1) a person asked for on the
+// landing page, from a phone, to try Foundry on a computer, linking home;
+// last says it is the schedule's last, which it then says. It goes under
+// ports.TopicFoundryReminder, so its person can leave the reminders and
+// keep Foundry's other emails.
+func reminderEmail(n int, last bool, home string) message {
+	m := message{topic: ports.TopicFoundryReminder}
+	switch {
+	case n == 1:
+		m.subject = "Your reminder to try Helix Foundry"
+		m.paragraphs = []paragraph{
+			{Text: "You asked for a reminder to try Helix Foundry on your computer, so here it is."},
+			{Text: "Foundry connects your company's data, from your database and apps to your documents, into one ontology you can explore and ask questions of."},
+			{Text: "The quickest way in is the sample company: Foundry turns its database and documents into an ontology in a couple of minutes, ready for your questions. Open Foundry on your computer:", Link: home},
+		}
+	case last:
+		m.subject = "One last reminder to try Helix Foundry"
+		m.paragraphs = []paragraph{
+			{Text: "Here's the last reminder you asked for to try Helix Foundry on your computer."},
+			{Text: "Whenever you have a few minutes at your computer, Foundry is here, with a sample company to try it on before you connect your own data:", Link: home},
+		}
+	case n == 2:
+		m.subject = "Still want to try Helix Foundry?"
+		m.paragraphs = []paragraph{
+			{Text: "You asked for a reminder to try Helix Foundry on your computer, and here's another."},
+			{Text: "Connect a database or an app, or upload documents, and Foundry drafts an ontology from them and loads it, in a few minutes. Or start with the sample company, which needs nothing of yours:", Link: home},
+		}
+	default:
+		m.subject = "A reminder to try Helix Foundry"
+		m.paragraphs = []paragraph{
+			{Text: "Here's your reminder to try Helix Foundry on your computer."},
+			{Text: "Ask Foundry about your own data in plain words, and get answers you can check: each one cites the rows and documents it read. Open Foundry:", Link: home},
+		}
+	}
+	if last {
+		m.paragraphs = append(m.paragraphs, paragraph{Text: "I won't send another reminder."})
+	}
+	m.paragraphs = append(m.paragraphs, paragraph{Text: "If you get stuck, reply to this email and I'll help."})
+	return m
+}
+
+// links finds what reads as a link in text a model wrote, or what a mail
+// client would make one of: an automation's Assistant step's summary, which
+// may quote what it read. It takes a URL with a scheme (or one of the schemes
+// written without slashes, such as mailto:), www., an email address, an IPv4
+// address, and a bare domain: labels, a dot and a top-level domain of
+// letters, with any port or path after it. A file name such as report.pdf
+// reads as a domain too, and goes with them: Gmail and Outlook link names
+// under top-level domains like .zip and .mov.
+var links = regexp.MustCompile(`(?i)` +
+	`(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S*` +
+	`|\b(?:mailto|tel|sms|callto|javascript|data|file|news|xmpp):\S+` +
+	`|[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+` +
+	`|\b\d{1,3}(?:\.\d{1,3}){3}(?:[:/?#]\S*)?` +
+	`|(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+(?:xn--[a-z0-9-]+|\p{L}{2,63})(?:[:/?#]\S*)?`)
+
+// unlinked is a model's text for an email: on one line per paragraph, with
+// every link taken out, so an email never carries a link that text a
+// workspace's documents planted in an answer put there.
+func unlinked(text string) string {
+	return strings.TrimSpace(links.ReplaceAllString(text, "[link removed]"))
+}
+
+// automationNoticeName is how the emails call a workflow: its name on one
+// line, or "your workflow" without one.
+func automationNoticeName(name string) string {
+	mid, _ := ontologyName(name)
+	if mid == "your ontology" {
+		return "your workflow"
+	}
+	return mid
+}
+
+// automationRunEmail is an automation's notify step's email: its message, what
+// each Assistant step before it said, and the actions they left for the
+// owner, then the run's page.
+func automationRunEmail(name, note string, said []string, pending int, run string) message {
+	m := message{subject: name + ": " + firstLine(note, "what it did")}
+	if note = strings.TrimSpace(note); note != "" {
+		m.paragraphs = append(m.paragraphs, paragraph{Text: note})
+	}
+	for _, s := range said {
+		if s = unlinked(s); s != "" {
+			m.paragraphs = append(m.paragraphs, paragraph{Text: "Founder: " + s})
+		}
+	}
+	switch {
+	case pending == 1:
+		m.paragraphs = append(m.paragraphs, paragraph{Text: "One action waits for you: open the run to see it and run it, or not."})
+	case pending > 1:
+		m.paragraphs = append(m.paragraphs, paragraph{Text: fmt.Sprintf("%d actions wait for you: open the run to see them and run them, or not.", pending)})
+	}
+	m.paragraphs = append(m.paragraphs, paragraph{Text: "See every step of the run:", Link: run})
+	return m
+}
+
+// automationPausedEmail tells an automation's owner it paused itself after
+// failures failed runs in a row, the last saying why.
+func automationPausedEmail(name string, failures int, why, page string) message {
+	first := fmt.Sprintf("Your workflow %s failed %d times in a row, so Foundry paused it.", name, failures)
+	if why = sentence(unlinked(why)); why != "" {
+		first += " Its last run said: " + why
+	}
+	return message{subject: name + " paused after failing", paragraphs: []paragraph{
+		{Text: first},
+		{Text: "Fix what it needs, then resume it from its page:", Link: page},
+	}}
+}
+
+// firstLine is text's first line, cut to a subject's length, or fallback for
+// none.
+func firstLine(text, fallback string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return fallback
+	}
+	if utf8.RuneCountInString(line) > 80 {
+		return string([]rune(line)[:79]) + "…"
+	}
+	return line
 }

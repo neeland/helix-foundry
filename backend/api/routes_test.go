@@ -15,6 +15,7 @@ import (
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	foundryv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/helix/foundry/v1"
@@ -82,6 +83,11 @@ func (r *routeRecorder) GenerateOntology(_ context.Context, req *foundryv1.Gener
 func (r *routeRecorder) GetOntologyGeneration(_ context.Context, req *foundryv1.GetOntologyGenerationRequest) (*foundryv1.OntologyGenerationResponse, error) {
 	r.hit("GetOntologyGeneration", req, req.GetId())
 	return &foundryv1.OntologyGenerationResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryEventPieces(_ context.Context, req *foundryv1.ListFoundryEventPiecesRequest) (*foundryv1.ListFoundryEventPiecesResponse, error) {
+	r.workspaceHit("ListFoundryEventPieces", req.GetWorkspaceId(), req.GetConnectorId()+"/"+req.GetQuery()+"/"+strconv.Itoa(int(req.GetLimit())))
+	return &foundryv1.ListFoundryEventPiecesResponse{}, nil
 }
 
 // workspaceHit records a workspace route, which names no ontology.
@@ -220,6 +226,16 @@ func (r *routeRecorder) SettleFoundryReview(_ context.Context, req *foundryv1.Se
 	return &foundryv1.FoundryReviewDecisionResponse{}, nil
 }
 
+func (r *routeRecorder) BatchSettleFoundryReviews(_ context.Context, req *foundryv1.BatchSettleFoundryReviewsRequest) (*foundryv1.BatchSettleFoundryReviewsResponse, error) {
+	r.hit("BatchSettleFoundryReviews", req, fmt.Sprint(req.GetLoadId(), " ", len(req.GetItems()), " ", req.GetExpectOpen()))
+	return &foundryv1.BatchSettleFoundryReviewsResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryReviews(_ context.Context, req *foundryv1.ListFoundryReviewsRequest) (*foundryv1.ListFoundryReviewsResponse, error) {
+	r.hit("ListFoundryReviews", req, strings.Join(req.GetReviewKeys(), ",")+req.GetPageToken())
+	return &foundryv1.ListFoundryReviewsResponse{}, nil
+}
+
 func (r *routeRecorder) ListFoundryReviewDecisions(_ context.Context, req *foundryv1.ListFoundryReviewDecisionsRequest) (*foundryv1.ListFoundryReviewDecisionsResponse, error) {
 	r.hit("ListFoundryReviewDecisions", req, req.GetPageToken())
 	return &foundryv1.ListFoundryReviewDecisionsResponse{}, nil
@@ -228,6 +244,82 @@ func (r *routeRecorder) ListFoundryReviewDecisions(_ context.Context, req *found
 func (r *routeRecorder) DeleteFoundryReviewDecision(_ context.Context, req *foundryv1.DeleteFoundryReviewDecisionRequest) (*foundryv1.DeleteFoundryReviewDecisionResponse, error) {
 	r.hit("DeleteFoundryReviewDecision", req, req.GetId())
 	return &foundryv1.DeleteFoundryReviewDecisionResponse{}, nil
+}
+
+func (r *routeRecorder) SettleFoundryReviewLabel(_ context.Context, req *foundryv1.SettleFoundryReviewLabelRequest) (*foundryv1.FoundryReviewLabelResponse, error) {
+	r.hit("SettleFoundryReviewLabel", req, fmt.Sprint(req.GetFact().GetFactKey(), req.GetDecisionId(), " ", req.GetVerdict(), " ", req.GetDrawn()))
+	return &foundryv1.FoundryReviewLabelResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryReviewLabels(_ context.Context, req *foundryv1.ListFoundryReviewLabelsRequest) (*foundryv1.ListFoundryReviewLabelsResponse, error) {
+	r.hit("ListFoundryReviewLabels", req, req.GetPageToken())
+	return &foundryv1.ListFoundryReviewLabelsResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryHealFindings(_ context.Context, req *foundryv1.ListFoundryHealFindingsRequest) (*foundryv1.ListFoundryHealFindingsResponse, error) {
+	r.hit("ListFoundryHealFindings", req, "")
+	return &foundryv1.ListFoundryHealFindingsResponse{}, nil
+}
+
+func (r *routeRecorder) DismissFoundryHealFinding(_ context.Context, req *foundryv1.DismissFoundryHealFindingRequest) (*foundryv1.FoundryHealFindingResponse, error) {
+	r.hit("DismissFoundryHealFinding", req, req.GetFingerprint())
+	return &foundryv1.FoundryHealFindingResponse{}, nil
+}
+
+func (r *routeRecorder) CreateFoundryWorkflow(_ context.Context, req *foundryv1.CreateFoundryWorkflowRequest) (*foundryv1.FoundryWorkflowResponse, error) {
+	r.hit("CreateFoundryWorkflow", req, req.GetName()+"/"+req.GetDescription()+"/"+req.GetClientToken())
+	return &foundryv1.FoundryWorkflowResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryWorkflows(_ context.Context, req *foundryv1.ListFoundryWorkflowsRequest) (*foundryv1.ListFoundryWorkflowsResponse, error) {
+	r.hit("ListFoundryWorkflows", req, req.GetPageToken())
+	return &foundryv1.ListFoundryWorkflowsResponse{}, nil
+}
+
+func (r *routeRecorder) GetFoundryWorkflow(_ context.Context, req *foundryv1.GetFoundryWorkflowRequest) (*foundryv1.FoundryWorkflowResponse, error) {
+	r.hit("GetFoundryWorkflow", req, req.GetId())
+	return &foundryv1.FoundryWorkflowResponse{}, nil
+}
+
+func (r *routeRecorder) DeleteFoundryWorkflow(_ context.Context, req *foundryv1.DeleteFoundryWorkflowRequest) (*emptypb.Empty, error) {
+	r.hit("DeleteFoundryWorkflow", req, req.GetId())
+	return &emptypb.Empty{}, nil
+}
+
+func (r *routeRecorder) StartFoundryWorkflowRun(_ context.Context, req *foundryv1.StartFoundryWorkflowRunRequest) (*foundryv1.FoundryWorkflowRunResponse, error) {
+	r.hit("StartFoundryWorkflowRun", req, req.GetWorkflowId()+"/"+req.GetInput()+"/"+req.GetClientToken())
+	return &foundryv1.FoundryWorkflowRunResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryWorkflowRuns(_ context.Context, req *foundryv1.ListFoundryWorkflowRunsRequest) (*foundryv1.ListFoundryWorkflowRunsResponse, error) {
+	r.hit("ListFoundryWorkflowRuns", req, req.GetWorkflowId()+"/"+req.GetPageToken())
+	return &foundryv1.ListFoundryWorkflowRunsResponse{}, nil
+}
+
+func (r *routeRecorder) GetFoundryWorkflowRun(_ context.Context, req *foundryv1.GetFoundryWorkflowRunRequest) (*foundryv1.FoundryWorkflowRunResponse, error) {
+	r.hit("GetFoundryWorkflowRun", req, req.GetWorkflowId()+"/"+req.GetId())
+	return &foundryv1.FoundryWorkflowRunResponse{}, nil
+}
+
+func (r *routeRecorder) FinishFoundryWorkflowRun(_ context.Context, req *foundryv1.FinishFoundryWorkflowRunRequest) (*foundryv1.FoundryWorkflowRunResponse, error) {
+	r.hit("FinishFoundryWorkflowRun", req, req.GetWorkflowId()+"/"+req.GetId()+"/"+req.GetInput()+"/"+req.GetOutput())
+	return &foundryv1.FoundryWorkflowRunResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryWorkflowRunAccesses(_ context.Context, req *foundryv1.ListFoundryWorkflowRunAccessesRequest) (*foundryv1.ListFoundryWorkflowRunAccessesResponse, error) {
+	r.hit("ListFoundryWorkflowRunAccesses", req, fmt.Sprintf("%s/%s/%d", req.GetWorkflowId(), req.GetId(), req.GetAfterSeq()))
+	return &foundryv1.ListFoundryWorkflowRunAccessesResponse{}, nil
+}
+
+func (r *routeRecorder) GetFoundryWorkflowInsights(_ context.Context, req *foundryv1.GetFoundryWorkflowInsightsRequest) (*foundryv1.FoundryWorkflowInsights, error) {
+	r.hit("GetFoundryWorkflowInsights", req, fmt.Sprintf("%s/%d/%s:%s", req.GetWorkflowId(), req.GetDays(),
+		req.GetStartedBy().GetKind(), req.GetStartedBy().GetId()))
+	return &foundryv1.FoundryWorkflowInsights{}, nil
+}
+
+func (r *routeRecorder) AssessFoundryWorkflowRun(_ context.Context, req *foundryv1.AssessFoundryWorkflowRunRequest) (*foundryv1.FoundryWorkflowRunResponse, error) {
+	r.hit("AssessFoundryWorkflowRun", req, req.GetWorkflowId()+"/"+req.GetId())
+	return &foundryv1.FoundryWorkflowRunResponse{}, nil
 }
 
 func (r *routeRecorder) CreateFoundryLoad(_ context.Context, req *foundryv1.CreateFoundryLoadRequest) (*foundryv1.FoundryLoadResponse, error) {
@@ -290,6 +382,32 @@ func (r *routeRecorder) StopFoundryLoadEnrichment(_ context.Context, req *foundr
 	return &foundryv1.FoundryLoadResponse{}, nil
 }
 
+func (r *routeRecorder) ListConnectors(_ context.Context, req *foundryv1.ListConnectorsRequest) (*foundryv1.ListConnectorsResponse, error) {
+	r.workspaceHit("ListConnectors", req.GetWorkspaceId(), fmt.Sprint(req.GetNeedsSignIn()))
+	return &foundryv1.ListConnectorsResponse{}, nil
+}
+
+func (r *routeRecorder) StartConnectorSignIn(_ context.Context, req *foundryv1.StartConnectorSignInRequest) (*foundryv1.ConnectorSignInResponse, error) {
+	r.workspaceHit("StartConnectorSignIn", req.GetWorkspaceId(), req.GetKind()+"/"+req.GetConfig().GetGithub().GetRepos()[0]+"/"+req.GetClientToken())
+	return &foundryv1.ConnectorSignInResponse{}, nil
+}
+
+func (r *routeRecorder) GetConnectorSignIn(_ context.Context, req *foundryv1.GetConnectorSignInRequest) (*foundryv1.ConnectorSignInResponse, error) {
+	r.workspaceHit("GetConnectorSignIn", req.GetWorkspaceId(), req.GetId())
+	return &foundryv1.ConnectorSignInResponse{}, nil
+}
+
+func (r *routeRecorder) AuthorizeConnectorSignIn(_ context.Context, req *foundryv1.AuthorizeConnectorSignInRequest) (
+	*foundryv1.AuthorizeConnectorSignInResponse, error) {
+	r.workspaceHit("AuthorizeConnectorSignIn", req.GetWorkspaceId(), req.GetId()+" "+req.GetReturnTo())
+	return &foundryv1.AuthorizeConnectorSignInResponse{}, nil
+}
+
+func (r *routeRecorder) FinishConnectorSignIn(_ context.Context, req *foundryv1.FinishConnectorSignInRequest) (*foundryv1.ConnectorSignInResponse, error) {
+	r.workspaceHit("FinishConnectorSignIn", req.GetWorkspaceId(), req.GetId()+" "+req.GetConnectCode()+"/"+req.GetError())
+	return &foundryv1.ConnectorSignInResponse{}, nil
+}
+
 func (r *routeRecorder) CreateFoundryEventSourceToken(_ context.Context, req *foundryv1.CreateFoundryEventSourceTokenRequest) (*foundryv1.CreateFoundryEventSourceTokenResponse, error) {
 	r.workspaceHit("CreateFoundryEventSourceToken", req.GetWorkspaceId(), req.GetConnectorId())
 	return &foundryv1.CreateFoundryEventSourceTokenResponse{}, nil
@@ -313,6 +431,27 @@ func (r *routeRecorder) ListFoundryEventBatches(_ context.Context, req *foundryv
 func (r *routeRecorder) GetFoundryUsage(_ context.Context, req *foundryv1.GetFoundryUsageRequest) (*foundryv1.FoundryUsageResponse, error) {
 	r.got = "GetFoundryUsage " + req.GetWorkspaceId()
 	return &foundryv1.FoundryUsageResponse{}, nil
+}
+
+func (r *routeRecorder) ResearchFoundryCompany(_ context.Context, req *foundryv1.ResearchFoundryCompanyRequest) (
+	*foundryv1.ResearchFoundryCompanyResponse, error) {
+	r.workspaceHit("ResearchFoundryCompany", req.GetWorkspaceId(), req.GetDomain())
+	return &foundryv1.ResearchFoundryCompanyResponse{}, nil
+}
+
+func (r *routeRecorder) DraftFoundryGoal(_ context.Context, req *foundryv1.DraftFoundryGoalRequest) (*foundryv1.DraftFoundryGoalResponse, error) {
+	answers := ""
+	for _, a := range req.GetAnswers() {
+		answers += " " + a.GetQuestionId() + "=" + a.GetAnswer()
+	}
+	r.workspaceHit("DraftFoundryGoal", req.GetWorkspaceId(), req.GetResearchId()+answers+" "+req.GetData())
+	return &foundryv1.DraftFoundryGoalResponse{}, nil
+}
+
+func (r *routeRecorder) ListFoundryAutomationSuggestions(_ context.Context, req *foundryv1.ListFoundryAutomationSuggestionsRequest) (
+	*foundryv1.ListFoundryAutomationSuggestionsResponse, error) {
+	r.got = "ListFoundryAutomationSuggestions " + req.GetWorkspaceId() + " " + req.GetOntologyId()
+	return &foundryv1.ListFoundryAutomationSuggestionsResponse{}, nil
 }
 
 func (r *routeRecorder) GetFoundryEnrichment(_ context.Context, req *foundryv1.GetFoundryEnrichmentRequest) (*foundryv1.FoundryEnrichmentResponse, error) {
@@ -366,8 +505,35 @@ func TestFoundryRoutes(t *testing.T) {
 			"GenerateOntology ws-1 ont-1 g c-1:FOUNDRY_EVENT_SOURCE_MODE_STRUCTURED"},
 		{http.MethodGet, o + "/ont-1/generations/g-1", "", "GetOntologyGeneration ws-1 ont-1 g-1"},
 		{http.MethodPost, o + "/ont-1/reviews/r-1:settle", `{"decision":{"resolve":{"notInData":true}}}`, "SettleFoundryReview ws-1 ont-1 r-1"},
+		{http.MethodPost, o + "/ont-1/reviews:batchSettle", `{"loadId":"l-1","items":[{"reviewId":"r-1","decision":{"resolve":{"notInData":true}}}],"expectOpen":true}`,
+			"BatchSettleFoundryReviews ws-1 ont-1 l-1 1 true"},
 		{http.MethodGet, o + "/ont-1/review-decisions?pageToken=d-1", "", "ListFoundryReviewDecisions ws-1 ont-1 d-1"},
+		{http.MethodGet, o + "/ont-1/reviews?reviewKeys=r-1&reviewKeys=r-2", "", "ListFoundryReviews ws-1 ont-1 r-1,r-2"},
+		{http.MethodGet, o + "/ont-1/reviews?pageToken=50", "", "ListFoundryReviews ws-1 ont-1 50"},
 		{http.MethodDelete, o + "/ont-1/review-decisions/d-1", "", "DeleteFoundryReviewDecision ws-1 ont-1 d-1"},
+		{http.MethodPost, o + "/ont-1/reviews/r-1:settle", `{"decision":{"release":{"statementHash":"h"}},"drawn":"random"}`, "SettleFoundryReview ws-1 ont-1 r-1"},
+		{http.MethodPost, o + "/ont-1/review-labels", `{"fact":{"docId":"d","section":1,"start":2,"end":5,"factKey":"f-1"},"verdict":"right","drawn":"random"}`,
+			"SettleFoundryReviewLabel ws-1 ont-1 f-1 right random"},
+		{http.MethodPost, o + "/ont-1/review-labels", `{"decisionId":"d-1","verdict":"wrong","drawn":"recheck"}`,
+			"SettleFoundryReviewLabel ws-1 ont-1 d-1 wrong recheck"},
+		{http.MethodGet, o + "/ont-1/review-labels?pageToken=l-1", "", "ListFoundryReviewLabels ws-1 ont-1 l-1"},
+		{http.MethodGet, o + "/ont-1/heal-findings", "", "ListFoundryHealFindings ws-1 ont-1 "},
+		{http.MethodPost, o + "/ont-1/heal-findings/ab12:dismiss", "{}", "DismissFoundryHealFinding ws-1 ont-1 ab12"},
+		{http.MethodPost, o + "/ont-1/workflows", `{"name":"Triage","description":"tickets","clientToken":"t"}`,
+			"CreateFoundryWorkflow ws-1 ont-1 Triage/tickets/t"},
+		{http.MethodGet, o + "/ont-1/workflows?pageToken=p", "", "ListFoundryWorkflows ws-1 ont-1 p"},
+		{http.MethodGet, o + "/ont-1/workflows/wf-1", "", "GetFoundryWorkflow ws-1 ont-1 wf-1"},
+		{http.MethodGet, o + "/ont-1/workflows:insights?workflowId=wf-1&days=7&startedBy.kind=KIND_USER&startedBy.id=u-1", "",
+			"GetFoundryWorkflowInsights ws-1 ont-1 wf-1/7/KIND_USER:u-1"},
+		{http.MethodGet, o + "/ont-1/workflows:insights", "", "GetFoundryWorkflowInsights ws-1 ont-1 /0/KIND_UNSPECIFIED:"},
+		{http.MethodDelete, o + "/ont-1/workflows/wf-1", "", "DeleteFoundryWorkflow ws-1 ont-1 wf-1"},
+		{http.MethodPost, o + "/ont-1/workflows/wf-1/runs", `{"input":"hi","clientToken":"c"}`, "StartFoundryWorkflowRun ws-1 ont-1 wf-1/hi/c"},
+		{http.MethodGet, o + "/ont-1/workflows/wf-1/runs?pageToken=p", "", "ListFoundryWorkflowRuns ws-1 ont-1 wf-1/p"},
+		{http.MethodGet, o + "/ont-1/workflows/wf-1/runs/r-1", "", "GetFoundryWorkflowRun ws-1 ont-1 wf-1/r-1"},
+		{http.MethodPost, o + "/ont-1/workflows/wf-1/runs/r-1:finish", `{"input":"q","output":"a"}`,
+			"FinishFoundryWorkflowRun ws-1 ont-1 wf-1/r-1/q/a"},
+		{http.MethodGet, o + "/ont-1/workflows/wf-1/runs/r-1/accesses?afterSeq=3", "", "ListFoundryWorkflowRunAccesses ws-1 ont-1 wf-1/r-1/3"},
+		{http.MethodPost, o + "/ont-1/workflows/wf-1/runs/r-1:assess", "{}", "AssessFoundryWorkflowRun ws-1 ont-1 wf-1/r-1"},
 		{http.MethodPost, w + "/documents", `{"name":"a.md","setId":"s-1"}`, "CreateFoundryDocument ws-1 - a.md in s-1"},
 		{http.MethodGet, w + "/documents?setId=s-1&pageToken=p", "", "ListFoundryDocuments ws-1 - s-1/p/"},
 		{http.MethodGet, w + "/documents?ids=d-2&ids=d-1", "", "ListFoundryDocuments ws-1 - //d-2,d-1"},
@@ -384,10 +550,19 @@ func TestFoundryRoutes(t *testing.T) {
 		{http.MethodPatch, w + "/document-sets/s-1", `{"description":""}`, "UpdateFoundryDocumentSet ws-1 - s-1 name=false description=true"},
 		{http.MethodDelete, w + "/document-sets/s-1", "", "DeleteFoundryDocumentSet ws-1 - s-1"},
 		{http.MethodGet, w + "/data-layout", "", "GetFoundryDataLayout ws-1 - "},
+		{http.MethodGet, w + "/connectors?needsSignIn=true", "", "ListConnectors ws-1 - true"},
+		{http.MethodPost, w + "/sign-ins", `{"kind":"github","config":{"github":{"repos":["acme/api"]}},"clientToken":"c"}`,
+			"StartConnectorSignIn ws-1 - github/acme/api/c"},
+		{http.MethodGet, w + "/sign-ins/si-1", "", "GetConnectorSignIn ws-1 - si-1"},
+		{http.MethodPost, w + "/sign-ins/si-1:authorize", `{"returnTo":"https://foundry.test/connect/callback"}`,
+			"AuthorizeConnectorSignIn ws-1 - si-1 https://foundry.test/connect/callback"},
+		{http.MethodPost, w + "/sign-ins/si-1:finish", `{"connectCode":"code-1"}`, "FinishConnectorSignIn ws-1 - si-1 code-1/"},
+		{http.MethodPost, w + "/sign-ins/si-1:finish", `{"error":"access_denied"}`, "FinishConnectorSignIn ws-1 - si-1 /access_denied"},
 		{http.MethodPost, w + "/connectors/c-1/tokens", `{}`, "CreateFoundryEventSourceToken ws-1 - c-1"},
 		{http.MethodGet, w + "/connectors/c-1/tokens", "", "ListFoundryEventSourceTokens ws-1 - c-1"},
 		{http.MethodPost, w + "/connectors/c-1/tokens/t-1:revoke", `{}`, "RevokeFoundryEventSourceToken ws-1 - c-1/t-1"},
 		{http.MethodGet, w + "/connectors/c-1/event-batches?limit=5", "", "ListFoundryEventBatches ws-1 - c-1/5"},
+		{http.MethodGet, w + "/connectors/c-1/pieces?query=long+emails&limit=5", "", "ListFoundryEventPieces ws-1 - c-1/long emails/5"},
 		{http.MethodPut, w + "/data-layout", `{"layout":{"v":1},"expectedRevision":"3"}`, "PutFoundryDataLayout ws-1 - 3 1"},
 		{http.MethodGet, o + "/ont-1/documents?status=review&pageToken=p", "", "ListFoundryOntologyDocuments ws-1 ont-1 review/p"},
 		{http.MethodGet, o + "/ont-1/documents/d-1", "", "GetFoundryOntologyDocument ws-1 ont-1 d-1"},
@@ -412,6 +587,10 @@ func TestFoundryRoutes(t *testing.T) {
 		{http.MethodGet, o + "/ont-1/questions/q-1/events?afterSeq=7", "", "ListFoundryQuestionEvents ws-1 ont-1 q-1/7"},
 		{http.MethodPost, o + "/ont-1/questions/q-1:cancel", `{}`, "CancelFoundryQuestion ws-1 ont-1 q-1"},
 		{http.MethodPost, o + "/ont-1/loads/l-1:stop-enrichment", `{}`, "StopFoundryLoadEnrichment ws-1 ont-1 l-1"},
+		{http.MethodGet, "/v1/workspaces/ws-1/foundry/automation-suggestions?ontologyId=ont-1", "", "ListFoundryAutomationSuggestions ws-1 ont-1"},
+		{http.MethodPost, w + "/company-research", `{"domain":"acme.com"}`, "ResearchFoundryCompany ws-1 - acme.com"},
+		{http.MethodPost, w + "/company-research/r-1:draft-goal", `{"answers":[{"questionId":"q1","answer":"Sales"}],"data":"Stripe"}`,
+			"DraftFoundryGoal ws-1 - r-1 q1=Sales Stripe"},
 		{http.MethodGet, "/v1/workspaces/ws-1/foundry/usage", "", "GetFoundryUsage ws-1"},
 		{http.MethodGet, "/v1/workspaces/ws-1/foundry/enrichment", "", "GetFoundryEnrichment ws-1"},
 		{http.MethodPatch, "/v1/workspaces/ws-1/foundry/enrichment", `{"enabled":true,"monthlyCreditCap":"50000","noticeVersion":"2026-10"}`,

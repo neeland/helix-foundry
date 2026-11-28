@@ -3,6 +3,8 @@ package ai
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/helixdb/helix-foundry/backend/ontologyagent"
@@ -50,21 +52,85 @@ func DraftFailure(r Resolved, f ontologyagent.ModelFailure) Copy {
 	return Copy{Message: p + " is unavailable; Helix will retry"}
 }
 
-// AskFailure words a question whose model call failed with f, on r. Helix's
-// Claude says what questions always said, as DraftFailure does for drafts. A
-// failed question is never retried, so Permanent says only whose it is.
+// AskFailure words a question whose model call failed with f, on r. On
+// Helix's Claude each failure says what it is (askCopy): the agent has
+// already retried a busy provider, so one still busy says to try again; a
+// request the model rejected (unsupported) is Helix's bug, said so rather
+// than "ask again", which would send the same request; and the key's and
+// account's failures are Helix's to fix. A timeout is a model call that
+// stopped sending output, or never answered, twice (the agent tries a stalled
+// one once more), on any provider; the workspace's own names it, in a full
+// sentence the site shows as written (a custom server's label is its
+// lowercase host). A failed question is never retried, so Permanent says only
+// whose it is.
 func AskFailure(r Resolved, f ontologyagent.ModelFailure) Copy {
 	const unavailable = "the model could not be reached; ask again"
 	switch {
 	case f == ontologyagent.ModelRefused:
 		return Copy{Message: "the model declined to answer; ask another way", Permanent: true}
 	case r.houseCopy():
-		return house(unavailable, f)
+		return house(askCopy(f), f)
+	case f == ontologyagent.ModelTimeout:
+		return Copy{Message: r.Label() + " stopped responding; ask again."}
 	}
 	if c, ok := own(r, r.Settings.Models.Ask.Name, f); ok {
 		return c
 	}
 	return Copy{Message: unavailable}
+}
+
+// askCopy is Helix's Claude's copy for a question that failed with f.
+func askCopy(f ontologyagent.ModelFailure) string {
+	switch f {
+	case ontologyagent.ModelUnavailable, ontologyagent.ModelRateLimited:
+		return "the model provider is busy; try again in a minute"
+	case ontologyagent.ModelTimeout:
+		return "the model provider stopped responding; ask again"
+	case ontologyagent.ModelMalformed:
+		return "the model's answer couldn't be read; ask again"
+	case ontologyagent.ModelTruncated, ontologyagent.ModelContextTooLong:
+		return "the question needed more room than the model has; ask something narrower"
+	case ontologyagent.ModelAuth, ontologyagent.ModelPermission, ontologyagent.ModelNotFound, ontologyagent.ModelQuota:
+		return "Helix's model account can't take questions right now; on-call has been told, so try again later"
+	}
+	return houseBug + ", not your question; on-call has been told"
+}
+
+// houseBug is what Helix's Claude says of a request its model rejected: a
+// request Helix built, which the same question would send again.
+const houseBug = "Helix sent the model a request it rejected. That's a bug in Helix"
+
+// AssessFailure words a workflow run's assessment whose model call failed
+// with f, on r, as AskFailure does a question's. An assessment is retried
+// unless Permanent.
+func AssessFailure(r Resolved, f ontologyagent.ModelFailure) Copy {
+	const unavailable = "the model could not be reached; Helix will retry"
+	switch {
+	case f == ontologyagent.ModelRefused:
+		return Copy{Message: "the model declined to assess this run", Permanent: true}
+	case r.houseCopy():
+		return house(assessCopy(f), f)
+	}
+	if c, ok := own(r, r.Settings.Models.Ask.Name, f); ok {
+		return c
+	}
+	return Copy{Message: unavailable}
+}
+
+// assessCopy is Helix's Claude's copy for an assessment that failed with f,
+// which Helix retries.
+func assessCopy(f ontologyagent.ModelFailure) string {
+	switch f {
+	case ontologyagent.ModelUnavailable, ontologyagent.ModelRateLimited, ontologyagent.ModelTimeout:
+		return "the model provider is busy; Helix will retry"
+	case ontologyagent.ModelMalformed:
+		return "the model's answer couldn't be read; Helix will retry"
+	case ontologyagent.ModelAuth, ontologyagent.ModelPermission, ontologyagent.ModelNotFound, ontologyagent.ModelQuota:
+		return "Helix's model account can't take this right now; on-call has been told, and Helix will retry"
+	case ontologyagent.ModelTruncated, ontologyagent.ModelContextTooLong:
+		return "the run was too large for the model to assess; on-call has been told, and Helix will retry"
+	}
+	return houseBug + "; on-call has been told, and Helix will retry"
 }
 
 // DocumentFailure words a document whose extraction failed with f, on r.
@@ -182,4 +248,100 @@ func ResolveFailure(err error) Copy {
 	default:
 		return Copy{Message: "AI settings can't be read; Helix will retry"}
 	}
+}
+
+// rereadFailures are the model failures that pass without anyone fixing a
+// document: the provider's quota or account, which Helix's on-call or the
+// workspace's owner restores, and a busy provider. Foundry reads the
+// documents they left unread again on its own (store.QueueFoundryReread);
+// any other failure waits for the next job into the load or a new load.
+var rereadFailures = []ontologyagent.ModelFailure{
+	ontologyagent.ModelQuota, ontologyagent.ModelAuth, ontologyagent.ModelPermission, ontologyagent.ModelNotFound,
+	ontologyagent.ModelUnavailable, ontologyagent.ModelRateLimited, ontologyagent.ModelTimeout,
+}
+
+// RereadFailures are rereadFailures as the classes a load's rows record.
+func RereadFailures() []string {
+	out := make([]string, len(rereadFailures))
+	for i, f := range rereadFailures {
+		out[i] = string(f)
+	}
+	return out
+}
+
+// Rereads reports whether Foundry reads again on its own a document the
+// model failed with f; "" is a failure recorded before Foundry kept its
+// class, which it reads again too: the engine marks every model failure
+// retryable.
+func Rereads(f ontologyagent.ModelFailure) bool {
+	return f == "" || slices.Contains(rereadFailures, f)
+}
+
+// UnreadReason says in a few words why the model left a load's documents
+// unread, by the class of most of them (UnreadFailure): "provider quota" in
+// "ready, 9 documents not read (provider quota)".
+func UnreadReason(f ontologyagent.ModelFailure) string {
+	switch f {
+	case ontologyagent.ModelQuota:
+		return "provider quota"
+	case ontologyagent.ModelAuth, ontologyagent.ModelPermission, ontologyagent.ModelNotFound, ontologyagent.ModelPrivateHost,
+		ontologyagent.ModelChanged:
+		return "provider account"
+	case ontologyagent.ModelUnavailable, ontologyagent.ModelRateLimited, ontologyagent.ModelTimeout:
+		return "provider busy"
+	case ontologyagent.ModelContextTooLong, ontologyagent.ModelTruncated:
+		return "too long for the model"
+	case ontologyagent.ModelRefused:
+		return "model declined"
+	case "":
+		return "model failed"
+	}
+	return "model error"
+}
+
+// UnreadFailure is the class a load's unread documents are told by, failed
+// counting them by class: the most common of those Foundry reads again on
+// its own (Rereads), when any is, so the reason agrees with the re-read the
+// load shows; else the most common. A tie goes to the first in name order,
+// so it never depends on map order. "" when failed is empty, or the class
+// chosen was recorded before Foundry kept it.
+func UnreadFailure(failed map[string]int) ontologyagent.ModelFailure {
+	var best string
+	n, passes := -1, false
+	for _, f := range slices.Sorted(maps.Keys(failed)) {
+		c, p := failed[f], Rereads(ontologyagent.ModelFailure(f))
+		if p && !passes || p == passes && c > n {
+			best, n, passes = f, c, p
+		}
+	}
+	return ontologyagent.ModelFailure(best)
+}
+
+// UnreadMessage is what a load job says of a load whose documents the model
+// left unread: unread of them, by the class most failed with (f), none of
+// the rest read when read is 0. A load with none read failed, and a new
+// load reads them; one with some read is partial, and Foundry reads the
+// rest again on its own when f passes (Rereads).
+func UnreadMessage(unread, read int, f ontologyagent.ModelFailure) string {
+	why := map[string]string{
+		"provider quota":         "the model provider's quota or credit ran out",
+		"provider account":       "the model provider refused the account or its models",
+		"provider busy":          "the model provider was busy",
+		"too long for the model": "they were too long for the model",
+		"model declined":         "the model declined them",
+		"model failed":           "the model failed",
+		"model error":            "the model rejected the request",
+	}[UnreadReason(f)]
+	docs, were := "documents", "weren't"
+	if unread == 1 {
+		docs, were = "document", "wasn't"
+	}
+	if read == 0 {
+		return fmt.Sprintf("none of the load's documents could be read (%d %s): %s; start a new load to read them", unread, docs, why)
+	}
+	then := "the next load reads them"
+	if Rereads(f) {
+		then = "Helix reads them again on its own while the load is current"
+	}
+	return fmt.Sprintf("%d %s %s read: %s; %s", unread, docs, were, why, then)
 }
